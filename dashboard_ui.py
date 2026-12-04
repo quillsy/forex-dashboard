@@ -27,8 +27,8 @@ def render_header(ui, base="USD", quote="EUR"):
                "--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;")
     ui.markdown('<style>:root{' + palette + '}</style><div class="fx-topbar"><div class="fx-brand">FX <span>/</span> Fundamentals</div>'
                 '<div class="fx-theme" aria-label="Darstellung">'
-                f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_self" aria-label="Dunkle Darstellung" title="Dunkle Darstellung">{moon}</a>'
-                f'<a href="{escape(theme_url(url, "light"), quote=True)}" target="_self" aria-label="Helle Darstellung" title="Helle Darstellung">{sun}</a>'
+                f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_top" aria-label="Dunkle Darstellung" title="Dunkle Darstellung">{moon}</a>'
+                f'<a href="{escape(theme_url(url, "light"), quote=True)}" target="_top" aria-label="Helle Darstellung" title="Helle Darstellung">{sun}</a>'
                 '</div></div>', unsafe_allow_html=True)
 
 
@@ -301,7 +301,7 @@ button {
     border-bottom:1px solid var(--fx-line);
     text-align:right;
     padding:12px 9px;
-    min-width:80px
+    min-width:96px
 }
 .fx-table tbody th {
     font-size:.76rem;
@@ -446,5 +446,8 @@ h1 {
 
 }
 
+[data-testid="stSidebar"] h1 { font-size:1.1rem!important; letter-spacing:-.3px!important; }
+[data-testid="stSidebar"] h3 { font-size:.85rem!important; }
+@media(max-width:900px) { .fx-summary { grid-template-columns:repeat(2,1fr); } }
 </style>
 """
