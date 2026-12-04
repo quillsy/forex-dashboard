@@ -180,12 +180,14 @@ class DashboardAppearanceTests(unittest.TestCase):
         ui.context.url = 'https://example.streamlit.app/?fx_base=USD'
         render_header(ui, 'CAD', 'JPY')
         markup = ui.markdown.call_args.args[0]
-        self.assertEqual(markup.count('target="_top"'), 2)
+        self.assertEqual(markup.count('target="_blank"'), 2)
         self.assertNotIn('target="_self"', markup)
+        self.assertNotIn('target="_top"', markup)
+        self.assertEqual(markup.count('rel="noopener noreferrer"'), 2)
         self.assertIn('fx_base=CAD', markup)
         self.assertIn('fx_quote=JPY', markup)
-        self.assertIn('aria-label="Helle Darstellung"', markup)
-        self.assertIn('aria-label="Dunkle Darstellung"', markup)
+        self.assertIn('aria-label="Helle Darstellung (neuer Tab)"', markup)
+        self.assertIn('aria-label="Dunkle Darstellung (neuer Tab)"', markup)
         self.assertNotIn('fx_base=USD', markup)
 
     def test_new_overview_hides_unqualified_values_and_escapes_periods(self):
