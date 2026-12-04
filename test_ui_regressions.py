@@ -180,6 +180,8 @@ class DashboardAppearanceTests(unittest.TestCase):
         ui.context.url = 'https://example.streamlit.app/?fx_base=USD'
         render_header(ui, 'CAD', 'JPY')
         markup = ui.markdown.call_args.args[0]
+        self.assertEqual(markup.count('target="_top"'), 2)
+        self.assertNotIn('target="_self"', markup)
         self.assertIn('fx_base=CAD', markup)
         self.assertIn('fx_quote=JPY', markup)
         self.assertIn('aria-label="Helle Darstellung"', markup)
