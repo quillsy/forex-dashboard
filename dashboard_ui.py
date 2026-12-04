@@ -3,6 +3,102 @@ from html import escape
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
+CURRENCY_NAMES = {
+    'USD': 'US-Dollar', 'EUR': 'Euro', 'GBP': 'Britisches Pfund',
+    'JPY': 'Japanischer Yen', 'CHF': 'Schweizer Franken',
+    'CAD': 'Kanadischer Dollar', 'AUD': 'Australischer Dollar',
+    'NZD': 'Neuseeland-Dollar',
+}
+
+
+def _table_text(value):
+    """Plain display text only. Never change the supplied observations."""
+    import re
+    import pandas as pd
+    if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
+        return '—'
+    text = str(value)
+    text = re.sub(r'[\U0001F1E6-\U0001F1FF]', '', text)
+    for icon in ('🟢', '🟡', '🔴', '⚪', '⚠️'):
+        text = text.replace(icon, '')
+    return text.strip() or '—'
+
+
+def _table_cell(value, column):
+    import re
+    text = _table_text(value)
+    safe = escape(text).replace('\r\n', '\n').replace('\r', '\n').replace('\n', '<br>')
+    if str(column) in ('Währung', 'Currency') and text in CURRENCY_NAMES:
+        return '<b class="fx-currency-code">' + safe + '</b><small>' + CURRENCY_NAMES[text] + '</small>'
+    if text in ('—', 'N/A'):
+        return '<span class="fx-unavailable">' + safe + '</span>'
+    if re.search(r'status|freshness|aktualität|tendenz|klassifikation', str(column), re.I):
+        canonical = text.upper()
+        state = ('good' if canonical in ('VALID', 'FRESH', 'GEPRÜFT', 'VERFÜGBAR', 'NORMAL', 'BULLISH', 'STARKES WACHSTUM')
+                 else 'warning' if canonical.startswith(('GESPERRT', 'UNAVAILABLE', 'INSUFFICIENT',
+                                                        'NICHT ', 'AGING', 'RECHTE ', 'UNVOLLSTÄNDIG', 'ERHÖHT', 'MODERAT'))
+                 else 'error' if canonical.startswith(('FAILED', 'STALE', 'FEHLER', 'BEARISH', 'SCHWÄCHE'))
+                 else 'neutral')
+        return '<span class="fx-table-status fx-table-status-' + state + '">' + safe + '</span>'
+    return safe
+
+
+def render_table(ui, data, *, title='Datentabelle', key, page_size=50, **options):
+    """Read-only table skin plus the unchanged native table for search/export.
+
+    No columns are dropped. Pagination limits only the HTML view; the native
+    tools retain the complete original input, including its values and labels.
+    """
+    import re
+    import pandas as pd
+    frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    columns = list(frame.columns)
+    aliases = {'Currency': 'Währung', 'Central Bank': 'Zentralbank', 'Policy Instrument': 'Zinsinstrument',
+               'Previous Rate': 'Vorheriger Zins', 'Rate Effective': 'Wirksam ab',
+               'Last Decision': 'Letzte Entscheidung', 'Verification Status': 'Verifikationsstatus',
+               'Last Verified': 'Zuletzt geprüft', 'Source': 'Quelle', 'Freshness': 'Aktualität',
+               'Change': 'Veränderung', 'OECD Expectations': 'OECD-Erwartungen'}
+    page = 0
+    if len(frame) > page_size:
+        page = ui.selectbox(title + ' · Zeilen', range((len(frame) + page_size - 1) // page_size),
+                            format_func=lambda i: f'{i * page_size + 1}–{min((i + 1) * page_size, len(frame))} von {len(frame)}',
+                            key=key + '_page')
+        if type(page) is not int or page < 0 or page * page_size >= len(frame):
+            page = 0
+    start = page * page_size
+    view = frame.iloc[start:start + page_size]
+    numeric = []
+    for index, column in enumerate(columns):
+        values = [_table_text(value) for value in frame.iloc[:, index]]
+        values = [value for value in values if value not in ('—', 'N/A', 'Unbekannt', 'Pending')]
+        numeric.append(bool(re.search(r'score|perzentil|rendite|quote|pmi|wachstum|divergenz|^wert$|^gewicht|^return|^entry|^faktoren$|abdeckung', str(column), re.I))
+                       or (bool(values) and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?\s*(?:%|pp|pts|/\d+)?', value)
+                                                for value in values)))
+    headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + '>'
+                       + escape(aliases.get(str(column), str(column))) + '</th>'
+                       for i, column in enumerate(columns))
+    body = []
+    for row in view.itertuples(index=False, name=None):
+        cells = []
+        for index, (column, value) in enumerate(zip(columns, row)):
+            tag = 'th' if index == 0 else 'td'
+            attrs = ' scope="row"' if index == 0 else ''
+            if numeric[index]:
+                attrs += ' class="fx-number"'
+            cells.append('<' + tag + attrs + '>' + _table_cell(value, column) + '</' + tag + '>')
+        body.append('<tr>' + ''.join(cells) + '</tr>')
+    if not body:
+        body.append('<tr><td colspan="' + str(max(1, len(columns))) + '">Keine Einträge vorhanden.</td></tr>')
+    ui.markdown('<div class="fx-data-table-wrap" role="region" tabindex="0" aria-label="' + escape(title, quote=True)
+                + '"><table class="fx-data-table"><caption class="fx-sr-only">' + escape(title)
+                + '</caption><thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
+                unsafe_allow_html=True)
+    if len(frame) > page_size:
+        ui.caption(f'Zeilen {start + 1}–{min(start + page_size, len(frame))} von {len(frame)} · Alle {len(columns)} Spalten. Vollständige Suche und Export in den Tabellenwerkzeugen.')
+    with ui.expander(title + ' · Suche, Sortierung und CSV', expanded=False):
+        ui.dataframe(data, **options)
+
+
 def theme_url(url, mode):
     """Use Streamlit's supported embedded theme preference on the same origin."""
     parts = urlsplit(url if isinstance(url, str) else "/")
@@ -22,9 +118,9 @@ def render_header(ui, base="USD", quote="EUR"):
     url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
     moon = '<svg viewBox="0 0 24 24"><path d="M20.2 14.2A8.5 8.5 0 0 1 9.8 3.8 8.5 8.5 0 1 0 20.2 14.2Z"/></svg>'
     sun = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'
-    palette = ("--fx-good:#397863;--fx-amber:#8b6a2f;--fx-red:#ab4f4a;"
+    palette = ("--fx-good:#397863;--fx-amber:#8b6a2f;--fx-red:#ab4f4a;--fx-table-bg:#ffffff;--fx-table-line:#e0e2e5;"
                if ui.context.theme.type == "light" else
-               "--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;")
+               "--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;--fx-table-bg:#101214;--fx-table-line:#272a2e;")
     ui.markdown('<style>:root{' + palette + '}</style><div class="fx-topbar"><div class="fx-brand">FX <span>/</span> Fundamentals</div>'
                 '<div class="fx-theme" aria-label="Darstellung">'
                 f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_blank" rel="noopener noreferrer" aria-label="Dunkle Darstellung (neuer Tab)" title="Dunkle Darstellung (neuer Tab)">{moon}</a>'
@@ -44,7 +140,7 @@ def render_overview(ui, overview, rows, base, quote):
     for item in overview:
         currency = item['Währung']
         coverage[currency] = item['Gewichtete CORE-Abdeckung']
-        cells = [f'<th scope="row">{escape(currency)}</th>']
+        cells = [f'<th scope="row"><b class="fx-currency-code">{escape(currency)}</b><small>{escape(CURRENCY_NAMES.get(currency, currency))}</small></th>']
         for factor, label in columns:
             value = item[label]
             row = next(r for r in rows if r['Währung'] == currency and r['Faktor'] == factor)
@@ -56,7 +152,7 @@ def render_overview(ui, overview, rows, base, quote):
                 state = 'fx-provisional' if provisional else 'fx-verified'
                 status = 'Amtlich vorläufig' if provisional else 'Geprüft'
                 cells.append(f'<td>{escape(number)}<small class="{state}" title="{status}">'
-                             f'<span aria-label="{status}">●</span> {escape(period)}</small></td>')
+                             f'{escape(period)}<span class="fx-sr-only"> · {status}</span></small></td>')
         cells.append(f'<td class="fx-count">{escape(item["Faktoren"])}</td>')
         cells.append(f'<td class="fx-coverage">{escape(item["Gewichtete CORE-Abdeckung"])}</td>')
         selected = ' class="fx-selected"' if currency in (base, quote) else ''
@@ -537,6 +633,50 @@ h1 {
     [data-testid="stMetric"] { padding:12px; }
     [role="tabpanel"] h2 { font-size:1.2rem!important; }
     .fx-bias { padding:15px!important; }
+}
+
+/* Approved plain tables: neutral values, horizontal rules, separate raw tools. */
+.fx-data-table-wrap {
+    width:100%; overflow:auto; max-height:650px;
+    border:1px solid var(--fx-table-line,var(--fx-line));
+    border-radius:4px; background:var(--fx-table-bg,var(--fx-surface));
+    padding:0 16px; margin:.2rem 0 .4rem;
+}
+.fx-data-table { width:100%; border:0!important; border-collapse:separate; border-spacing:0; font-size:.78rem; font-variant-numeric:tabular-nums; }
+.fx-data-table thead th {
+    position:sticky; top:0; z-index:1; text-align:left; font-size:.66rem;
+    font-weight:400; letter-spacing:.2px; color:var(--fx-muted);
+    background:var(--fx-table-bg,var(--fx-bg)); border:0;
+    border-bottom:1px solid var(--fx-table-line,var(--fx-line));
+    padding:13px 10px; white-space:nowrap;
+}
+.fx-data-table tbody td,.fx-data-table tbody th {
+    text-align:left; vertical-align:middle; font-weight:400; line-height:1.6;
+    padding:13px 10px; border:0; border-bottom:1px solid var(--fx-table-line,var(--fx-line));
+    min-width:90px; max-width:32rem; overflow-wrap:anywhere; color:var(--fx-text);
+}
+.fx-data-table tbody tr:last-child > * { border-bottom:0; }
+.fx-data-table tbody tr:hover { background:var(--fx-surface); }
+.fx-data-table .fx-number { text-align:right; white-space:nowrap; }
+.fx-data-table small,.fx-table tbody th small { display:block; font-size:.65rem; line-height:1.5; color:var(--fx-muted); margin-top:5px; font-weight:400; }
+.fx-currency-code { font-size:.77rem; letter-spacing:.5px; font-weight:600; }
+.fx-table-status { display:inline-block; padding:3px 7px; border-radius:3px; font-size:.65rem; line-height:1.5; color:var(--fx-muted); background:var(--fx-surface); }
+.fx-table-status-good { color:var(--fx-good); background:color-mix(in srgb,var(--fx-good) 8%,transparent); }
+.fx-table-status-warning { color:var(--fx-amber); background:color-mix(in srgb,var(--fx-amber) 8%,transparent); }
+.fx-table-status-error { color:var(--fx-red); background:color-mix(in srgb,var(--fx-red) 8%,transparent); }
+.fx-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.fx-table-wrap { padding:0 16px; border:1px solid var(--fx-table-line,var(--fx-line)); border-radius:4px; background:var(--fx-table-bg,var(--fx-surface)); }
+.fx-table td { min-width:75px; padding:14px 10px; }
+.fx-table th { padding:13px 10px; }
+.fx-table .fx-verified { color:var(--fx-muted); }
+.fx-table tbody th { min-width:115px; }
+.fx-table tbody th small { max-width:135px; }
+[data-testid="stSidebar"] .fx-data-table-wrap { padding:0 8px; max-height:320px; }
+[data-testid="stSidebar"] .fx-data-table { font-size:.7rem; }
+[data-testid="stSidebar"] .fx-data-table thead th { font-size:.63rem; }
+@media(max-width:640px) {
+    .fx-data-table-wrap { padding:0 8px; }
+    .fx-data-table tbody td,.fx-data-table tbody th { padding:11px 8px; }
 }
 </style>
 """
