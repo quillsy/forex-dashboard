@@ -1,0 +1,450 @@
+"""Presentation for the existing verified collector data. No data acquisition."""
+from html import escape
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+
+def theme_url(url, mode):
+    """Use Streamlit's supported embedded theme preference on the same origin."""
+    parts = urlsplit(url if isinstance(url, str) else "/")
+    params = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+              if key not in ('embed', 'embed_options')]
+    params.extend([('embed', 'true'), ('embed_options', 'show_toolbar'),
+                   ('embed_options', 'show_padding'), ('embed_options', mode + '_theme')])
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+
+
+def render_header(ui, base="USD", quote="EUR"):
+    url = ui.context.url
+    parts = urlsplit(url if isinstance(url, str) else "/")
+    params = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
+              if key not in ("fx_base", "fx_quote")]
+    params.extend([("fx_base", base), ("fx_quote", quote)])
+    url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+    moon = '<svg viewBox="0 0 24 24"><path d="M20.2 14.2A8.5 8.5 0 0 1 9.8 3.8 8.5 8.5 0 1 0 20.2 14.2Z"/></svg>'
+    sun = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'
+    palette = ("--fx-good:#397863;--fx-amber:#8b6a2f;--fx-red:#ab4f4a;"
+               if ui.context.theme.type == "light" else
+               "--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;")
+    ui.markdown('<style>:root{' + palette + '}</style><div class="fx-topbar"><div class="fx-brand">FX <span>/</span> Fundamentals</div>'
+                '<div class="fx-theme" aria-label="Darstellung">'
+                f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_self" aria-label="Dunkle Darstellung" title="Dunkle Darstellung">{moon}</a>'
+                f'<a href="{escape(theme_url(url, "light"), quote=True)}" target="_self" aria-label="Helle Darstellung" title="Helle Darstellung">{sun}</a>'
+                '</div></div>', unsafe_allow_html=True)
+
+
+def render_overview(ui, overview, rows, base, quote):
+    """Format the caller's already-qualified rows, retaining missing values."""
+    available = sum(row['Status'] == 'Verfügbar' for row in rows)
+    columns = [('Geldpolitik', '2J-Rendite (%)'), ('Inflation', 'Inflation (% zum Vorjahr)'),
+               ('Arbeitsmarkt', 'Arbeitslosenquote (%)'), ('PMI', 'PMI (Index)'),
+               ('GDP', 'Reales GDP (% zum Vorjahr)')]
+    headings = ['Währung', '2J (%)', 'Inflation YoY (%)', 'Arbeitsmarkt (%)', 'PMI', 'BIP YoY (%)', 'Faktoren', 'CORE-Abdeckung']
+    body = []
+    coverage = {}
+    for item in overview:
+        currency = item['Währung']
+        coverage[currency] = item['Gewichtete CORE-Abdeckung']
+        cells = [f'<th scope="row">{escape(currency)}</th>']
+        for factor, label in columns:
+            value = item[label]
+            row = next(r for r in rows if r['Währung'] == currency and r['Faktor'] == factor)
+            if value == '—':
+                cells.append('<td class="fx-unavailable">—<small>Gesperrt</small></td>')
+            else:
+                number, _, period = value.partition(' · ')
+                provisional = row['Veröffentlichungsstatus'] == 'Amtlich vorläufig'
+                state = 'fx-provisional' if provisional else 'fx-verified'
+                status = 'Amtlich vorläufig' if provisional else 'Geprüft'
+                cells.append(f'<td>{escape(number)}<small class="{state}" title="{status}">'
+                             f'<span aria-label="{status}">●</span> {escape(period)}</small></td>')
+        cells.append(f'<td class="fx-count">{escape(item["Faktoren"])}</td>')
+        cells.append(f'<td class="fx-coverage">{escape(item["Gewichtete CORE-Abdeckung"])}</td>')
+        selected = ' class="fx-selected"' if currency in (base, quote) else ''
+        body.append('<tr' + selected + '>' + ''.join(cells) + '</tr>')
+    reasons = []
+    for currency in (base, quote):
+        missing = [row['Faktor'] for row in rows if row['Währung'] == currency and row['Status'] != 'Verfügbar']
+        reasons.append(f'<p><strong>{escape(currency)}</strong> {escape(", ".join(missing) or "Vollständig geprüft")}</p>')
+    complete = base != quote and coverage.get(base) == coverage.get(quote) == '100%'
+    pair_label = 'Daten vollständig' if complete else 'Signal gesperrt'
+    table = ('<div class="fx-table-wrap"><table class="fx-table"><thead><tr>'
+             + ''.join(f'<th scope="col">{escape(label)}</th>' for label in headings)
+             + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>')
+    ui.markdown('<div class="fx-summary"><div><label>Geprüfte Faktoren</label>'
+                f'<strong class="fx-good">{available}<small> / 40</small></strong></div>'
+                f'<div><label>Gesperrte Faktoren</label><strong class="fx-amber">{40 - available}</strong></div>'
+                '<div><label>Universum</label><strong>8<small> Währungen</small></strong></div>'
+                '<div><label>Paarfreigabe</label><p>100 % je Währung erforderlich</p></div></div>'
+                '<div class="fx-workspace"><section><div class="fx-section-title">Fundamentaldaten</div>' + table
+                + '<p class="fx-note">Wert · Referenzperiode. Abdeckung ist keine Trefferwahrscheinlichkeit.</p></section>'
+                '<aside class="fx-pair"><div class="fx-eyebrow">Paaranalyse</div>'
+                f'<div class="fx-pair-title">{escape(base)} <span>/</span> {escape(quote)}</div>'
+                f'<div class="fx-pair-state {"fx-complete" if complete else ""}">{pair_label}</div>'
+                f'<p>{escape(base)} · {escape(coverage.get(base, "—"))} Abdeckung</p>'
+                f'<p>{escape(quote)} · {escape(coverage.get(quote, "—"))} Abdeckung</p>'
+                '<hr><div class="fx-eyebrow">Faktorenstatus</div>' + ''.join(reasons)
+                + '<p class="fx-note">Währungen in der Seitenleiste wählen. Signal und Divergenz stehen in der Paaranalyse.</p></aside></div>',
+                unsafe_allow_html=True)
+
+
+
+CSS = """
+<style>
+:root  {
+    --fx-text:currentColor;
+    --fx-bg:transparent;
+    --fx-surface:rgba(128,128,128,.07);
+    --fx-muted:color-mix(in srgb,var(--fx-text) 64%,var(--fx-bg));
+    --fx-line:color-mix(in srgb,var(--fx-text) 17%,var(--fx-bg));
+    --fx-good:#619c85;
+    --fx-amber:#ad8e58;
+    --fx-red:#bd7471
+}
+
+html,body,button,input,textarea,select,[data-testid="stMarkdownContainer"],h1,h2,h3,h4  {
+    font-family:Arial,Helvetica,sans-serif!important
+}
+
+h1  {
+    font-weight:600!important;
+    font-size:2rem!important;
+    letter-spacing:-1px!important;
+    padding-top:.3rem!important
+}
+h2  {
+    font-size:1.28rem!important;
+    font-weight:600!important
+}
+h3 {
+    font-size:1rem!important;
+    font-weight:500!important
+}
+
+.stMainBlockContainer  {
+    max-width:1580px;
+    padding-top:4.5rem;
+    padding-bottom:2rem
+}
+[data-testid="stVerticalBlock"] {
+    gap:.7rem
+}
+[data-testid="stSidebar"] {
+    border-right:1px solid var(--fx-line)
+}
+
+[data-testid="stCaptionContainer"] {
+    color:var(--fx-muted);
+    opacity:1;
+    font-size:.73rem
+}
+[data-testid="stMetricValue"] {
+    font-size:1.5rem!important;
+    font-weight:400!important;
+    font-variant-numeric:tabular-nums
+}
+[data-testid="stMetricLabel"] {
+    color:var(--fx-muted);
+    font-size:.72rem
+}
+
+[data-baseweb="tab-list"] {
+    gap:1.4rem;
+    border-bottom:1px solid var(--fx-line)
+}
+[data-baseweb="tab"] {
+    font-size:.76rem;
+    padding-left:0;
+    padding-right:0
+}
+[data-baseweb="tab-highlight"] {
+    background:var(--fx-text);
+    height:2px
+}
+
+[data-testid="stAlert"] {
+    border-radius:3px;
+    font-size:.8rem
+}
+[data-testid="stAlert"] p {
+    font-size:.8rem
+}
+button {
+    border-radius:4px!important
+}
+[data-testid="stExpander"] {
+    border-color:var(--fx-line)!important;
+    border-radius:3px!important
+}
+
+.fx-topbar {
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    border-bottom:1px solid var(--fx-line);
+    padding:0 0 18px;
+    margin:0 0 22px
+}
+.fx-brand {
+    font-size:1.16rem;
+    font-weight:600;
+    letter-spacing:-.6px
+}
+.fx-brand span {
+    color:var(--fx-muted)
+}
+.fx-theme {
+    display:flex;
+    border:1px solid var(--fx-line);
+    padding:3px;
+    border-radius:4px;
+    gap:3px
+}
+.fx-theme a {
+    width:30px;
+    height:28px;
+    display:grid;
+    place-items:center;
+    color:var(--fx-text);
+    border-radius:2px
+}
+.fx-theme a:hover {
+    background:var(--fx-surface)
+}
+.fx-theme svg {
+    width:16px;
+    height:16px;
+    fill:none;
+    stroke:currentColor;
+    stroke-width:1.6;
+    stroke-linecap:round;
+    stroke-linejoin:round
+}
+.fx-theme a:focus-visible {
+    outline:2px solid currentColor;
+    outline-offset:3px
+}
+
+.fx-summary {
+    display:grid;
+    grid-template-columns:repeat(4,1fr);
+    gap:22px;
+    border-top:1px solid var(--fx-line);
+    border-bottom:1px solid var(--fx-line);
+    padding:19px 0;
+    margin:16px 0 22px
+}
+.fx-summary label,.fx-eyebrow {
+    display:block;
+    color:var(--fx-muted);
+    text-transform:uppercase;
+    font-size:.61rem;
+    letter-spacing:1px
+}
+.fx-summary strong {
+    display:block;
+    font-size:1.7rem;
+    font-weight:400;
+    margin-top:8px;
+    font-variant-numeric:tabular-nums
+}
+.fx-summary small {
+    font-size:.85rem;
+    color:var(--fx-muted)
+}
+.fx-summary p {
+    font-size:.74rem;
+    margin-top:15px
+}
+.fx-good,.fx-verified {
+    color:var(--fx-good)
+}
+.fx-amber,.fx-provisional,.fx-unavailable {
+    color:var(--fx-amber)
+}
+
+.fx-workspace {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) 230px;
+    gap:30px
+}
+.fx-section-title {
+    font-size:.79rem;
+    margin:5px 0 19px
+}
+.fx-table-wrap {
+    overflow-x:auto
+}
+.fx-table {
+    width:100%;
+    border:0!important;
+    border-collapse:collapse;
+    font-size:.77rem;
+    font-variant-numeric:tabular-nums
+}
+.fx-table th {
+    border:0;
+    border-bottom:1px solid var(--fx-line);
+    text-align:right;
+    font-size:.59rem;
+    letter-spacing:.3px;
+    font-weight:400;
+    color:var(--fx-muted);
+    padding:10px 9px;
+    white-space:nowrap
+}
+.fx-table th:first-child {
+    text-align:left;
+    padding-left:0
+}
+.fx-table td {
+    border:0;
+    border-bottom:1px solid var(--fx-line);
+    text-align:right;
+    padding:12px 9px;
+    min-width:80px
+}
+.fx-table tbody th {
+    font-size:.76rem;
+    font-weight:600;
+    color:var(--fx-text)
+}
+.fx-table small {
+    display:block;
+    font-size:.55rem;
+    line-height:1.5;
+    margin-top:5px;
+    max-width:150px
+}
+.fx-table .fx-count {
+    color:var(--fx-muted);
+    font-size:.66rem
+}
+.fx-coverage {
+    color:var(--fx-text)
+}
+.fx-selected {
+    background:var(--fx-surface)
+}
+.fx-pair {
+    border-left:1px solid var(--fx-line);
+    padding-left:24px;
+    padding-top:5px
+}
+.fx-pair-title {
+    font-size:1.55rem;
+    font-weight:400;
+    margin:23px 0
+}
+.fx-pair-title span {
+    color:var(--fx-muted)
+}
+.fx-pair-state {
+    color:var(--fx-red);
+    border-left:2px solid var(--fx-red);
+    background:color-mix(in srgb,var(--fx-red) 10%,var(--fx-bg));
+    padding:10px;
+    font-size:.73rem;
+    margin-bottom:20px
+}
+.fx-pair-state.fx-complete {
+    color:var(--fx-good);
+    border-color:var(--fx-good)
+}
+.fx-pair p {
+    font-size:.7rem;
+    color:var(--fx-muted);
+    line-height:1.7
+}
+.fx-pair hr {
+    border:0;
+    border-top:1px solid var(--fx-line);
+    margin:22px 0
+}
+.fx-note {
+    font-size:.62rem!important;
+    color:var(--fx-muted);
+    line-height:1.7;
+    margin-top:15px
+}
+.fx-pair strong {
+    font-weight:500;
+    color:var(--fx-text)
+}
+
+.metric-card-custom,.news-card-custom,.news-card {
+    background:var(--fx-surface);
+    border:1px solid var(--fx-line);
+    border-radius:4px;
+    padding:14px;
+    margin-bottom:12px
+}
+.metric-label,.news-meta-custom,.news-meta {
+    color:var(--fx-muted);
+    font-size:.7rem
+}
+.metric-value {
+    font-size:1.5rem;
+    color:var(--fx-text);
+    font-variant-numeric:tabular-nums
+}
+.source-tag {
+    font-size:.6rem;
+    color:var(--fx-muted)
+}
+.source-tag-live {
+    color:var(--fx-good)
+}
+.news-title,.news-title-custom {
+    color:var(--fx-text)!important;
+    font-size:.9rem
+}
+.news-desc {
+    color:var(--fx-muted);
+    font-size:.8rem
+}
+
+@media(max-width:1100px) {
+    .fx-workspace {
+    grid-template-columns:1fr
+}
+.fx-pair {
+    border-left:0;
+    border-top:1px solid var(--fx-line);
+    padding:18px 0
+}
+.fx-pair-title {
+    margin:12px 0
+}
+.fx-pair p {
+    display:inline-block;
+    margin-right:18px
+}
+.fx-pair hr {
+    margin:14px 0
+}
+
+}
+
+@media(max-width:640px) {
+    .stMainBlockContainer {
+    padding-left:1rem;
+    padding-right:1rem
+}
+h1 {
+    font-size:1.6rem!important
+}
+.fx-summary {
+    grid-template-columns:repeat(2,1fr);
+    gap:16px
+}
+.fx-table td {
+    padding:10px 6px
+}
+.fx-brand {
+    font-size:1rem
+}
+
+}
+
+</style>
+"""
