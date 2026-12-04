@@ -1165,16 +1165,12 @@ def checkout_revision():
         return unknown
 
 
-def render_status(st, authorized=False):
+def render_status(st, authorized=False, base="USD", quote="EUR"):
     data = load()
     checked = timestamp(data.get("completed_at"))
     now = now_utc()
     completed = checked is not None and checked <= now
     st.caption("LIVE-ANALYSE · G8 · Fundamentaler Horizont: 1–2 Wochen")
-    st.info("This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.")
-    st.caption("Nutzungsbedingungen dieser Anwendung: Mit der Nutzung stimmen Nutzer den "
-               "[FRED® API Terms of Use](https://fred.stlouisfed.org/docs/api/terms_of_use.html) zu. "
-               "Rechte an einzelnen, über FRED abgerufenen Datenreihen sind getrennt zu prüfen.")
     if not completed:
         st.error("Noch kein geprüfter Live-Datensatz vorhanden. Paar-Signale sind gesperrt.")
     elif now - checked >= timedelta(hours=1):
@@ -1182,9 +1178,7 @@ def render_status(st, authorized=False):
         st.warning("Letzter abgeschlossener Datenabruf: " + checked.strftime("%d.%m.%Y %H:%M UTC")
                    + f" · Alter: {age_minutes} Minuten. Die Aktualität wird je Faktor geprüft; abgelaufene Freigaben sind gesperrt.")
     else:
-        st.info("Zentraler Datenabruf: " + checked.strftime("%d.%m.%Y %H:%M UTC") + " · Ziel: neue Veröffentlichungen binnen einer Stunde berücksichtigen.")
-    weights = "/".join(str(weight) for weight in FACTORS.values())
-    st.caption(f"Die Gesamtzahl zählt geprüfte Faktoren; die CORE-Abdeckung je Währung summiert deren Modellgewichte ({weights}). Beides ist keine Trefferwahrscheinlichkeit. Kontext und historische Detailansichten können unvollständig sein; der Live-Datenstatus unten ist maßgeblich.")
+        st.caption("Zentraler Datenabruf: " + checked.strftime("%d.%m.%Y %H:%M UTC") + " · Ziel: neue Veröffentlichungen binnen einer Stunde berücksichtigen.")
     rows = []
     for currency in CURRENCIES:
         for factor in FACTORS:
@@ -1245,7 +1239,7 @@ def render_status(st, authorized=False):
                    "[BLS Copyright Information, geprüft am 02.10.2026](https://www.bls.gov/opub/copyright-information.htm).")
     if retained:
         st.warning("Einzelne Quellen konnten zuletzt nicht bestätigt werden. Ihre gespeicherten Werte bleiben nur innerhalb der bestehenden Freigabefrist nutzbar; Details stehen in der Quellentabelle.")
-    st.markdown("**Verfügbare Fundamentaldaten je Währung**")
+
     overview = []
     labels = {"Geldpolitik": "2J-Rendite (%)", "Inflation": "Inflation (% zum Vorjahr)",
               "Arbeitsmarkt": "Arbeitslosenquote (%)", "PMI": "PMI (Index)", "GDP": "Reales GDP (% zum Vorjahr)"}
@@ -1262,9 +1256,19 @@ def render_status(st, authorized=False):
             if item[label] != "—" and factor == "Inflation" and currency in ("EUR", "CHF"):
                 item[label] += " · HICP · EA21 fix" if currency == "EUR" else " · HICP"
         overview.append(item)
-    st.dataframe(overview, hide_index=True, use_container_width=True)
+    from dashboard_ui import render_overview
+    render_overview(st, overview, rows, base, quote)
+    with st.expander("Fundamentaldaten · Tabellenansicht und CSV-Export", expanded=False):
+        st.dataframe(overview, hide_index=True, use_container_width=True)
     st.caption("Wert · Referenzperiode. Einzelne geprüfte Daten bleiben unabhängig von der Paar-Freigabe sichtbar. — bedeutet fehlend, ungeprüft oder aktuell nicht freigegeben. Arbeitsmarkt-Messzeiträume und Quellen stehen unten; die britische Quote misst drei Monate, CHF und NZD ein Quartal. Keine Handelssignale aus dieser Tabelle ableiten.")
+    st.caption("This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.")
+    st.caption("Nutzungsbedingungen dieser Anwendung: Mit der Nutzung stimmen Nutzer den "
+               "[FRED® API Terms of Use](https://fred.stlouisfed.org/docs/api/terms_of_use.html) zu. "
+               "Rechte an einzelnen, über FRED abgerufenen Datenreihen sind getrennt zu prüfen.")
     with st.expander("Datenstatus und Quellen · alle 40 CORE-Faktoren", expanded=False):
+        weights = "/".join(str(weight) for weight in FACTORS.values())
+        st.caption(f"Die Gesamtzahl zählt geprüfte Faktoren; die CORE-Abdeckung je Währung summiert deren Modellgewichte ({weights}). Beides ist keine Trefferwahrscheinlichkeit. Kontext und historische Detailansichten können unvollständig sein; der Live-Datenstatus unten ist maßgeblich.")
+
         revision = checkout_revision()
         source_match = revision["tracked_sources_match"]
         match_label = "übereinstimmend" if source_match is True else "abweichend" if source_match is False else "unbekannt"
@@ -1302,7 +1306,7 @@ def render_status(st, authorized=False):
         st.caption("Eurostat-Daten: Quelle Eurostat, Abrufzeit siehe Tabelle. CORE-Scores sind eigene Berechnungen; Eurostat ist für diese Berechnungen nicht verantwortlich.")
         st.caption("Schweizer HICP/HVPI: Bundesamt für Statistik (BFS), Datensatztitel und Originaldatei siehe Quellentabelle; Nutzung mit Quellenangabe (OPEN-BY). Scores sind eigene Berechnungen.")
         st.caption("Quartals-Arbeitsmarkt: Bundesamt für Statistik, Erwerbslosenquote gemäss ILO ([Nutzung mit Quellenangabe](https://opendata.swiss/terms-of-use#terms_by)). Originalquellen stehen in der Tabelle. Scores und Darstellungsänderungen sind eigene Berechnungen.")
-    with st.expander("Sperrgründe je Währung", expanded=True):
+    with st.expander("Sperrgründe je Währung", expanded=False):
         blocked = []
         for currency in CURRENCIES:
             reasons = []
