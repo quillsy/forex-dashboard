@@ -27,8 +27,8 @@ def render_header(ui, base="USD", quote="EUR"):
                "--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;")
     ui.markdown('<style>:root{' + palette + '}</style><div class="fx-topbar"><div class="fx-brand">FX <span>/</span> Fundamentals</div>'
                 '<div class="fx-theme" aria-label="Darstellung">'
-                f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_top" aria-label="Dunkle Darstellung" title="Dunkle Darstellung">{moon}</a>'
-                f'<a href="{escape(theme_url(url, "light"), quote=True)}" target="_top" aria-label="Helle Darstellung" title="Helle Darstellung">{sun}</a>'
+                f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_blank" rel="noopener noreferrer" aria-label="Dunkle Darstellung (neuer Tab)" title="Dunkle Darstellung (neuer Tab)">{moon}</a>'
+                f'<a href="{escape(theme_url(url, "light"), quote=True)}" target="_blank" rel="noopener noreferrer" aria-label="Helle Darstellung (neuer Tab)" title="Helle Darstellung (neuer Tab)">{sun}</a>'
                 '</div></div>', unsafe_allow_html=True)
 
 
