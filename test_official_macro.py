@@ -194,7 +194,8 @@ class StatCanCpiContractTests(unittest.TestCase):
             core.update(datetime=Clock, pd=pd, requests=requests, FRED_KEY='test-only',
                         get_statcan_cpi_data=Mock(return_value=(frame, checked, True)),
                         get_ons_cpi_data=Mock(), get_statsnz_cpi_data=Mock())
-            with patch.dict(os.environ, {'FX_COLLECTOR': '1'}):
+            with patch.dict(os.environ, {'FX_COLLECTOR': '1'}), \
+                 patch.object(pd.Timestamp, 'now', return_value=pd.Timestamp(checked)):
                 detail = core['compute_currency_details']('CAD', checked.date().isoformat(),
                     include_context=False, factors_to_refresh=('Inflation',))
             calls = core['get_statcan_cpi_data'].call_args_list
@@ -218,14 +219,16 @@ class StatCanCpiContractTests(unittest.TestCase):
             self.assertTrue(full_live)
             self.assertEqual(len(full), 300)
             core['get_statcan_cpi_data'].return_value = (full, checked, True)
-            with patch.dict(os.environ, {'FX_COLLECTOR': '0'}):
+            with patch.dict(os.environ, {'FX_COLLECTOR': '0'}), \
+                 patch.object(pd.Timestamp, 'now', return_value=pd.Timestamp(checked)):
                 core['use_live_core_cache'] = lambda *args: False
                 full_detail = core['compute_currency_details']('CAD', checked.date().isoformat(),
                     include_context=False, factors_to_refresh=('Inflation',))
             self.assertEqual(full_detail, detail)
             self.assertEqual(core['get_statcan_cpi_data'].call_args.kwargs,
                              {'propagate_transport': False, 'latest_periods': 300})
-            with patch.dict(os.environ, {'FX_COLLECTOR': '1'}):
+            with patch.dict(os.environ, {'FX_COLLECTOR': '1'}), \
+                 patch.object(pd.Timestamp, 'now', return_value=pd.Timestamp(checked)):
                 core['get_cpi_yoy_details']('CAD', '2026-10-01')
             self.assertEqual(core['get_statcan_cpi_data'].call_args.kwargs,
                              {'propagate_transport': False, 'latest_periods': 300})

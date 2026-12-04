@@ -157,5 +157,60 @@ class CurrencyHistoryDisplay(unittest.TestCase):
                 self.assertEqual(row['PMI (20%)'], 'N/A')
 
 
+
+
+class DashboardAppearanceTests(unittest.TestCase):
+    def test_theme_links_preserve_origin_path_and_pair_without_old_theme_options(self):
+        from dashboard_ui import theme_url
+        from urllib.parse import urlsplit, parse_qs
+        url = theme_url('https://example.streamlit.app/~/+/?fx_base=JPY&fx_quote=CHF&embed_options=dark_theme#source', 'light')
+        parts = urlsplit(url)
+        self.assertEqual(parts.netloc, 'example.streamlit.app')
+        self.assertEqual(parts.path, '/~/+/')
+        self.assertEqual(parts.fragment, 'source')
+        params = parse_qs(parts.query)
+        self.assertEqual(params['fx_base'], ['JPY'])
+        self.assertEqual(params['fx_quote'], ['CHF'])
+        self.assertEqual(params['embed_options'], ['show_toolbar', 'show_padding', 'light_theme'])
+
+    def test_header_uses_accessible_theme_links_and_current_pair(self):
+        from dashboard_ui import render_header
+        from unittest.mock import Mock
+        ui = Mock()
+        ui.context.url = 'https://example.streamlit.app/?fx_base=USD'
+        render_header(ui, 'CAD', 'JPY')
+        markup = ui.markdown.call_args.args[0]
+        self.assertIn('fx_base=CAD', markup)
+        self.assertIn('fx_quote=JPY', markup)
+        self.assertIn('aria-label="Helle Darstellung"', markup)
+        self.assertIn('aria-label="Dunkle Darstellung"', markup)
+        self.assertNotIn('fx_base=USD', markup)
+
+    def test_new_overview_hides_unqualified_values_and_escapes_periods(self):
+        from dashboard_ui import render_overview
+        from unittest.mock import Mock
+        overview = []
+        rows = []
+        for currency in ('USD', 'EUR'):
+            item = {'Währung': currency, 'Faktoren': '4/5', 'Gewichtete CORE-Abdeckung': '80%'}
+            for factor, label in [('Geldpolitik','2J-Rendite (%)'), ('Inflation','Inflation (% zum Vorjahr)'),
+                                  ('Arbeitsmarkt','Arbeitslosenquote (%)'), ('PMI','PMI (Index)'),
+                                  ('GDP','Reales GDP (% zum Vorjahr)')]:
+                item[label] = '—' if factor == 'PMI' else '3.50 · <img src=x onerror=alert(1)>'
+                rows.append({'Währung':currency,'Faktor':factor,'Status':'Gesperrt' if factor=='PMI' else 'Verfügbar',
+                             'Veröffentlichungsstatus':'Amtlich vorläufig' if factor=='Inflation' else 'Keine Vorläufigkeitskennzeichnung gemeldet'})
+            overview.append(item)
+        original = copy.deepcopy((overview, rows))
+        ui = Mock()
+        render_overview(ui, overview, rows, 'USD', 'EUR')
+        markup = ui.markdown.call_args.args[0]
+        self.assertIn('Signal gesperrt', markup)
+        self.assertIn('fx-provisional', markup)
+        self.assertIn('&lt;img', markup)
+        self.assertNotIn('<img', markup)
+        self.assertEqual((overview, rows), original)
+        ui.dataframe.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

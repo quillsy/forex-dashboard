@@ -494,9 +494,8 @@ class LiveDataTests(unittest.TestCase):
         st = MagicMock()
         with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=NOW):
             live.render_status(st)
-        infos = [call.args[0] for call in st.info.call_args_list]
         captions = [call.args[0] for call in st.caption.call_args_list]
-        self.assertIn('This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.', infos)
+        self.assertIn('This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.', captions)
         self.assertTrue(any('FRED® API Terms of Use' in text and 'Mit der Nutzung' in text for text in captions))
         self.assertTrue(any('This service uses API functions from e-Stat, however its contents are not guaranteed by government.' in text for text in captions))
         self.assertTrue(any('Adapted from Statistics Canada, Consumer Price Index, monthly, not seasonally adjusted, 2026-08.' in text for text in captions))

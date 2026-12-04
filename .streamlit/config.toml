@@ -1,7 +1,16 @@
-# Public appearance settings only. Credentials belong in ignored secrets.toml.
+# Presentation only; credentials belong in excluded secrets.toml.
 [theme]
 base = "dark"
-primaryColor = "#e2b13c"
-backgroundColor = "#070708"
-secondaryBackgroundColor = "#0c0c0e"
-textColor = "#f0f0f5"
+font = "sans serif"
+
+[theme.dark]
+primaryColor = "#8c929a"
+backgroundColor = "#0b0c0d"
+secondaryBackgroundColor = "#181a1d"
+textColor = "#e3e3e3"
+
+[theme.light]
+primaryColor = "#606973"
+backgroundColor = "#fafafa"
+secondaryBackgroundColor = "#edeef0"
+textColor = "#25272a"
