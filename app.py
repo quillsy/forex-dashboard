@@ -865,7 +865,7 @@ def refresh_all_verified_policy_rates(fred_key=None):
 
 
 # ----------------- Dashboard appearance -----------------
-from dashboard_ui import CSS as DASHBOARD_CSS, render_header
+from dashboard_ui import CSS as DASHBOARD_CSS, render_header, render_table, plain_text
 st.markdown(DASHBOARD_CSS, unsafe_allow_html=True)
 
 # ----------------- Load API Keys from Env & Secrets -----------------
@@ -4355,7 +4355,7 @@ def get_live_labour_display_row(curr, info, target_date=None):
     observation = get_macro_observation_details(curr, "Arbeitsmarkt", target_date)
     value = finite_number(observation.get("value"))
     return {
-        "Währung": f"{info['flag']} {curr}",
+        "Währung": f"{curr}",
         "Arbeitslosenquote": f"{value:.2f}%" if value is not None else "N/A",
         "Quelle": observation.get("source") or "Nicht verfügbar",
         "Referenzperiode": observation.get("reference_period") or observation.get("date") or "Unbekannt",
@@ -6737,7 +6737,7 @@ def render_articles_grid(articles_list):
             if art.get('urlToImage'):
                 img_html = f'<img src="{art["urlToImage"]}" referrerpolicy="no-referrer" onerror="this.onerror=null; this.src=\'{fallback_img}\';" style="width:100%; height:130px; object-fit:cover; border-radius:6px; margin-bottom:10px; border: 1px solid var(--fx-line);">'
             else:
-                img_html = f'<div style="width:100%; height:130px; background-color:var(--fx-surface); border-radius:6px; margin-bottom:10px; display:flex; justify-content:center; align-items:center; border: 1px solid var(--fx-line);"><span style="font-size:2rem;">📊</span></div>'
+                img_html = f'<div style="width:100%; height:130px; background-color:var(--fx-surface); border-radius:6px; margin-bottom:10px; display:flex; justify-content:center; align-items:center; border: 1px solid var(--fx-line);"><span style="font-size:1rem;">News</span></div>'
                 
             desc_str = art.get('description', '')
             if not desc_str:
@@ -6854,7 +6854,7 @@ cot_live_rows = None
 if not getattr(st, "_mock_mode", False):
     with st.sidebar:
         st.title("Analyse-Einstellungen")
-        demo_mode_chk = st.checkbox("🧪 Demo Mode (Mock-Daten aktiv)", value=False, key="demo_mode_chk")
+        demo_mode_chk = st.checkbox('Demo Mode (Mock-Daten aktiv)', value=False, key="demo_mode_chk")
         st.markdown("### Währungspaar")
         preferred_base = st.query_params.get("fx_base", "USD")
         base_index = list(CURRENCIES).index(preferred_base) if preferred_base in CURRENCIES else 0
@@ -6866,15 +6866,15 @@ if not getattr(st, "_mock_mode", False):
         
         invalid_pair = (base_curr == quote_curr)
         if invalid_pair:
-            st.error("⚠️ Basis- und Quote-Währung dürfen nicht identisch sein.")
+            st.error('Basis- und Quote-Währung dürfen nicht identisch sein.')
             
         show_all_pairs = st.checkbox("Alle Paare anzeigen (inkl. Neutral)", value=False, key="show_all_pairs_chk")
-        with st.expander("🔒 Betreiberzugang", expanded=False):
+        with st.expander('Betreiberzugang', expanded=False):
             if load_api_key("DASHBOARD_OPERATOR_PASSWORD"):
                 st.text_input("Betreiber-Passwort", type="password", key="operator_password")
             else:
                 st.caption("Bearbeitungsfunktionen sind gesperrt. Betreiberzugang ist nicht eingerichtet.")
-        st.button("🔄 System-Cache leeren", on_click=st.cache_data.clear, disabled=not operator_is_authorized())
+        st.button('System-Cache leeren', on_click=st.cache_data.clear, disabled=not operator_is_authorized())
         
         st.markdown("---")
         st.markdown("### Verifizierte Leitzinsen")
@@ -6904,17 +6904,17 @@ if not getattr(st, "_mock_mode", False):
                 "Last Verified": pol.get("verified_at", "N/A"),
                 "Source": pol.get("primary_source", "Central Bank")
             })
-        st.dataframe(pd.DataFrame(table_rows), hide_index=True)
+        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy")
 
-        if st.button("🔄 Gemeinsamen Datensatz neu anzeigen"):
+        if st.button('Gemeinsamen Datensatz neu anzeigen'):
             st.rerun()
         st.caption("Offizielle Leitzinsen werden ausschließlich vom zentralen Collector geprüft. Die gemeinsame Ablage wird höchstens alle fünf Minuten abgerufen.")
 
-        with st.expander("🚨 Advanced / Emergency Manual Override", expanded=False):
+        with st.expander('Advanced / Emergency Manual Override', expanded=False):
             st.caption("Standard: AUS. Manuelle Werte sind als Override gekennzeichnet. Der Live-CORE verwendet weiterhin den zentral geprüften Collector-Datensatz.")
             emergency_on = st.checkbox("Manuelles Emergency-Override aktivieren", value=False, key="emergency_manual_rates_override", disabled=not operator_is_authorized())
             if emergency_on and operator_is_authorized():
-                st.warning("🔴 MANUAL POLICY RATE OVERRIDE ACTIVE – Manuelle Leitzinswerte sind aktiv. Der Live-CORE liest den zentral geprüften Datensatz.")
+                st.warning('MANUAL POLICY RATE OVERRIDE ACTIVE – Manuelle Leitzinswerte sind aktiv. Der Live-CORE liest den zentral geprüften Datensatz.')
                 st.number_input("European Central Bank (EUR) %", min_value=0.0, max_value=15.0, key="manual_rate_EUR", value=2.25, step=0.05)
                 st.number_input("Federal Reserve (USD) %", min_value=0.0, max_value=15.0, key="manual_rate_USD", value=3.50, step=0.05)
                 st.number_input("Bank of England (GBP) %", min_value=0.0, max_value=15.0, key="manual_rate_GBP", value=3.75, step=0.05)
@@ -6924,16 +6924,16 @@ if not getattr(st, "_mock_mode", False):
                 st.number_input("Reserve Bank of Australia (AUD) %", min_value=0.0, max_value=15.0, key="manual_rate_AUD", value=4.35, step=0.05)
                 st.number_input("Reserve Bank of New Zealand (NZD) %", min_value=0.0, max_value=15.0, key="manual_rate_NZD", value=2.50, step=0.05)
         
-        with st.expander("📅 COT-Status", expanded=False):
+        with st.expander('COT-Status', expanded=False):
             cot_live_rows = get_live_cot_rows()
             usable_count = sum(row["status"] == "VALID" for row in cot_live_rows)
             st.write(f"**Berichtsdatum zulässig:** {usable_count}/8 Währungen")
             st.caption("As-of ist der Positionsstichtag. Veröffentlichungszeit und neuester veröffentlichter Stand sind nicht geprüft; der bestehende Abruf-Cache bleibt aktiv.")
-            st.dataframe(pd.DataFrame(cot_live_rows)[[
-                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]], hide_index=True)
+            render_table(st, pd.DataFrame(cot_live_rows)[[
+                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar")
     
         if operator_is_authorized():
-            with st.expander("🔑 API-Konfiguration", expanded=False):
+            with st.expander('API-Konfiguration', expanded=False):
                 st.caption("Schlüssel vorhanden bedeutet nur konfiguriert. Verbindung, Nutzungsrechte und verbleibendes Kontingent werden damit nicht bestätigt.")
                 for key_name, configured in (
                     ("FRED_API_KEY", FRED_KEY),
@@ -6943,9 +6943,9 @@ if not getattr(st, "_mock_mode", False):
                     ("ESTAT_APP_ID", ESTAT_APP_ID),
                 ):
                     st.write(f"{key_name}: {'Konfiguriert; Verbindung ungeprüft' if configured else 'Nicht konfiguriert'}")
-                st.write(f"EODHD: gespeicherter Abrufstatus · {get_eodhd_status_label()}")
+                st.write(f"EODHD: gespeicherter Abrufstatus · {plain_text(get_eodhd_status_label())}")
 
-            with st.expander("📝 Streamlit Secrets Anleitung", expanded=False):
+            with st.expander('Streamlit Secrets Anleitung', expanded=False):
                 st.markdown("""
                 Wenn die App auf Streamlit Cloud läuft, tragen Sie Keys im Dashboard unter **Settings -> Secrets** ein:
                 ```toml
@@ -7002,10 +7002,10 @@ if not getattr(st, "_mock_mode", False):
     revalidate_open_live_view(time.monotonic())
     live_data.render_status(st, operator_is_authorized(), base_curr, quote_curr)
     if st.session_state.get("demo_mode_chk", False):
-        st.warning("⚠️ **DEMO MODE ACTIVE – DATA IS NOT REAL (using mock data)**")
+        st.warning('**DEMO MODE ACTIVE – DATA IS NOT REAL (using mock data)**')
     
     if invalid_pair:
-        st.error("⚠️ **Ungültiges Währungspaar ausgewählt:** Basis- und Kurswährung müssen unterschiedlich sein. Bitte wählen Sie zwei verschiedene G10-Währungen in der Sidebar aus (z. B. USD/EUR).")
+        st.error('**Ungültiges Währungspaar ausgewählt:** Basis- und Kurswährung müssen unterschiedlich sein. Bitte wählen Sie zwei verschiedene G10-Währungen in der Sidebar aus (z. B. USD/EUR).')
     else:
         base_details_raw = compute_currency_details(base_curr, None)
         quote_details_raw = compute_currency_details(quote_curr, None)
@@ -7014,7 +7014,7 @@ if not getattr(st, "_mock_mode", False):
         pair_completeness = (base_comp + quote_comp) / 2.0
         
         if pair_completeness < 100.0:
-            st.warning(f"⚠️ **CORE-Datenabdeckung: {base_curr} {base_comp:.0f}% · {quote_curr} {quote_comp:.0f}%**. "
+            st.warning(f" **CORE-Datenabdeckung: {base_curr} {base_comp:.0f}% · {quote_curr} {quote_comp:.0f}%**. "
                        f"Fehlend bei {base_curr}: {', '.join(base_details_raw.get('_missing', [])) or 'keine'}; "
                        f"bei {quote_curr}: {', '.join(quote_details_raw.get('_missing', [])) or 'keine'}. "
                        "Abdeckung ist keine Trefferwahrscheinlichkeit.")
@@ -8152,11 +8152,11 @@ if not getattr(st, "_mock_mode", False):
     # ----------------- TAB 1: CURRENCY STRENGTH OVERVIEW -----------------
     with tab1, st.container(border=True):
         st.header("Währungsstärke")
-        st.caption("Primäre fundamentale Stärkeanalyse der 8 G8-Währungen (Strongest ➔ Weakest). Identifizieren Sie divergierende Währungen für die anschließende Paarbildung.")
+        st.caption("Primäre fundamentale Stärkeanalyse der 8 G8-Währungen (Strongest  Weakest). Identifizieren Sie divergierende Währungen für die anschließende Paarbildung.")
         
         with st.expander("Analyseablauf", expanded=False):
-            st.info("💡 **3-Schritte Fundamentalanalyse Workflow:**\n"
-                    "1. **Einzelwährungen analysieren:** Stärkste Währung (🟢 Bullish) und schwächste Währung (🔴 Bearish) im Ranking identifizieren.\n"
+            st.info(" **3-Schritte Fundamentalanalyse Workflow:**\n"
+                    "1. **Einzelwährungen analysieren:** Stärkste Währung ( Bullish) und schwächste Währung ( Bearish) im Ranking identifizieren.\n"
                     "2. **Paaranalyse öffnen:** Starke Basis gegen schwache Quote auswählen. Ein Paar-Signal wird erst bei 100% CORE-Abdeckung beider Währungen freigegeben.\n"
                     "3. **Manuelle News-Prüfung:** Vor Trade-Einstieg manuelle Prüfung wichtiger Wirtschaftsdaten auf Forex Factory im Tab *News-Termine*.")
 
@@ -8203,16 +8203,16 @@ if not getattr(st, "_mock_mode", False):
         m_col1, m_col2, m_col3, m_col4 = st.columns(4)
         with m_col1:
             if strongest_c != "N/A":
-                st.metric("🟢 Stärkste Währung (BASE CORE)", f"{CURRENCIES[strongest_c]['flag']} {strongest_c} ({g8_data[strongest_c]['core']:+.1f})")
+                st.metric("Stärkste Währung (BASE CORE)", f"{strongest_c} ({g8_data[strongest_c]['core']:+.1f})")
             else:
-                st.metric("🟢 Stärkste Währung (BASE CORE)", "N/A (Insufficient Data)")
+                st.metric("Stärkste Währung (BASE CORE)", "N/A (Insufficient Data)")
         with m_col2:
             if weakest_c != "N/A":
-                st.metric("🔴 Schwächste Währung (BASE CORE)", f"{CURRENCIES[weakest_c]['flag']} {weakest_c} ({g8_data[weakest_c]['core']:+.1f})")
+                st.metric("Schwächste Währung (BASE CORE)", f"{weakest_c} ({g8_data[weakest_c]['core']:+.1f})")
             else:
-                st.metric("🔴 Schwächste Währung (BASE CORE)", "N/A (Insufficient Data)")
+                st.metric("Schwächste Währung (BASE CORE)", "N/A (Insufficient Data)")
         with m_col3:
-            st.metric("Globale Marktphase", f"{global_regime} (VIX: {vix:.1f})" if vix is not None else global_regime)
+            st.metric("Globale Marktphase", plain_text(f"{global_regime} (VIX: {vix:.1f})" if vix is not None else global_regime))
         with m_col4:
             st.metric("Modell-Baseline", "35/20/20/20/5 (Yield/CPI/Lab/PMI/GDP)")
             
@@ -8223,7 +8223,7 @@ if not getattr(st, "_mock_mode", False):
         if plot_keys:
             fig_rank = go.Figure(go.Bar(
                 x=[g8_data[k]["core"] for k in reversed(plot_keys)],
-                y=[f"{CURRENCIES[k]['flag']} {k}" for k in reversed(plot_keys)],
+                y=[f"{k}" for k in reversed(plot_keys)],
                 orientation='h',
                 marker=dict(
                     color=[('#397863' if st.context.theme.type == 'light' else '#81b8a4') if g8_data[k]["core"] >= 20.0 else ('#ab4f4a' if st.context.theme.type == 'light' else '#d18c89') if g8_data[k]["core"] <= -20.0 else ('#8b6a2f' if st.context.theme.type == 'light' else '#d2b37d') for k in reversed(plot_keys)]
@@ -8232,7 +8232,7 @@ if not getattr(st, "_mock_mode", False):
                 textposition='outside'
             ))
             fig_rank.update_layout(
-                title="<b>BASE CORE Ranking (Strongest ➔ Weakest)</b>",
+                title="<b>BASE CORE · Rangfolge</b>",
                 paper_bgcolor='rgba(0,0,0,0)',
                 plot_bgcolor='rgba(0,0,0,0)',
                 font=dict(family="Arial, Helvetica, sans-serif", color="#363b42" if st.context.theme.type == "light" else "#d9dde1", size=12),
@@ -8243,7 +8243,7 @@ if not getattr(st, "_mock_mode", False):
             )
             st.plotly_chart(fig_rank, use_container_width=True)
         else:
-            st.warning("⚠️ Keine ausreichenden Daten zur Erstellung des Rankings vorhanden (Coverage < 50%).")
+            st.warning('Keine ausreichenden Daten zur Erstellung des Rankings vorhanden (Coverage < 50%).')
             
         st.subheader("Kennzahlen im Vergleich")
         table_rows = []
@@ -8273,7 +8273,7 @@ if not getattr(st, "_mock_mode", False):
             
             table_rows.append({
                 "Rang": f"#{rank_idx}" if d["core"] is not None else "—",
-                "Währung": f"{CURRENCIES[curr]['flag']} {curr}",
+                "Währung": f"{curr}",
                 "CORE Score": f"{d['core']:+.1f}" if d['core'] is not None else "N/A",
                 "CORE-Abdeckung": f"{comp:.0f}%",
                 total_score_label: f"{d['score']:+.1f}" if d['score'] is not None else "N/A",
@@ -8289,7 +8289,7 @@ if not getattr(st, "_mock_mode", False):
             })
             
         df_curr_summary = pd.DataFrame(table_rows)
-        st.dataframe(df_curr_summary, hide_index=True, use_container_width=True)
+        render_table(st, df_curr_summary, hide_index=True, use_container_width=True, title='Währungsrangliste', key="fx_table_ranking")
         
         st.write("")
         st.markdown("---")
@@ -8303,7 +8303,7 @@ if not getattr(st, "_mock_mode", False):
         f_score_d, reg_d, core_d, corr_d, cats_d = compute_currency_professional_score_and_regime(sel_curr_fund)
         details_f = cats_d
         
-        st.write(f"### Detaillierte Kennzahlen für {CURRENCIES[sel_curr_fund]['flag']} {sel_curr_fund} ({CURRENCIES[sel_curr_fund]['name']})")
+        st.write(f"### Detaillierte Kennzahlen für {sel_curr_fund} ({CURRENCIES[sel_curr_fund]['name']})")
         
         col_fd1, col_fd2, col_fd3, col_fd4, col_fd5 = st.columns(5)
         with col_fd1:
@@ -8354,8 +8354,8 @@ if not getattr(st, "_mock_mode", False):
             # that source/date to the independently verified policy rate.
             raw_metrics[0]["Quelle"] = "Verified Policy Rate Center"
             raw_metrics[0]["Bezugsdatum"] = "Siehe Policy Rate Center"
-            st.dataframe(pd.DataFrame(raw_metrics)[["Kategorie", "Wert", "Status", "Modell-Score", "Quelle", "Bezugsdatum"]],
-                         hide_index=True, use_container_width=True)
+            render_table(st, pd.DataFrame(raw_metrics)[["Kategorie", "Wert", "Status", "Modell-Score", "Quelle", "Bezugsdatum"]],
+                         hide_index=True, use_container_width=True, title='Rohdaten & Indikatoren', key="fx_table_raw_core")
     
             st.subheader("Trend & Momentum")
             if use_live_core_cache():
@@ -8376,7 +8376,7 @@ if not getattr(st, "_mock_mode", False):
                 {"Faktor": "GDP Trend Points", "Wert": f"{gdp_trend_pts:+.1f} pts" if gdp_trend_pts is not None else "N/A"},
                 {"Faktor": "Gesamte Trend-Korrektur (Trend Score)", "Wert": f"{details_f['_trend_score']:+.2f}" if details_f.get('_trend_score') is not None and details_f.get('_context_status') != "NOT_COLLECTED" else "N/A"}
             ]
-            st.dataframe(pd.DataFrame(trend_metrics), hide_index=True, use_container_width=True)
+            render_table(st, pd.DataFrame(trend_metrics), hide_index=True, use_container_width=True, title='Trend & Momentum', key="fx_table_trends")
             
         with col_deep2, st.container(border=True):
             st.subheader("Modell & Gewichtung")
@@ -8389,7 +8389,7 @@ if not getattr(st, "_mock_mode", False):
             st.write(f"- **Trend-Faktoren (Trend Score):** `{details_f['_trend_score']:+.1f}`" if context_checked and details_f.get('_trend_score') is not None else "- **Trend-Faktoren (Trend Score):** `N/A`")
             st.write(f"- **Surprise-Faktoren (Surprise Score):** `{details_f['_surprise_score']:+.1f}`" if context_checked and details_f.get('_surprise_score') is not None else "- **Surprise-Faktoren (Surprise Score):** `N/A`")
             st.write(f"- **Positionierungs- & Context-Score:** `{corr_d:+.1f}`" if context_checked and corr_d is not None else "- **Positionierungs- & Context-Score:** `N/A`")
-            st.write(f"- **Markt-Regime:** `{reg_d}`")
+            st.write(f"- **Markt-Regime:** `{plain_text(reg_d)}`")
             st.write(f"- **Model Version:** `{CURRENT_MODEL_VERSION}` (Schema: `2.0`)")
             
             st.subheader("Aktualität & Datenqualität")
@@ -8397,14 +8397,14 @@ if not getattr(st, "_mock_mode", False):
             freshness_map = details_f.get("_freshness", {})
             for factor, status in freshness_map.items():
                 badge_color = "🟢" if normalized_freshness(status) == "FRESH" else "🟡" if normalized_freshness(status) == "AGING" else "🔴"
-                st.write(f"- **{factor} Freshness:** {badge_color} `{status}`")
+                st.write(f"- **{factor} Freshness:** `{plain_text(status)}`")
                 
             if details_f.get("_missing"):
-                st.warning(f"⚠️ Fehlende/Stale Faktoren: {', '.join(details_f.get('_missing'))}")
+                st.warning(f" Fehlende/Stale Faktoren: {', '.join(details_f.get('_missing'))}")
             elif any(normalized_freshness(status) == "AGING" for status in freshness_map.values()):
-                st.warning("🟡 Alle CORE-Faktoren verfügbar; einzelne Beobachtungen sind AGING. Die Datumsangaben oben beachten.")
+                st.warning('Alle CORE-Faktoren verfügbar; einzelne Beobachtungen sind AGING. Die Datumsangaben oben beachten.')
             else:
-                st.success("🟢 Alle CORE-Faktoren vollständig und innerhalb ihrer Aktualitätsgrenzen.")
+                st.success('Alle CORE-Faktoren vollständig und innerhalb ihrer Aktualitätsgrenzen.')
     
             st.subheader("Ergänzender Kontext")
             y5_det = get_yield_details(sel_curr_fund, YIELD_5Y_SERIES, FRED_KEY)
@@ -8489,7 +8489,7 @@ if not getattr(st, "_mock_mode", False):
             src_5y_str = y5_det["source"] if y5_det else "5Y YIELD UNAVAILABLE"
             
             bond_rows.append({
-                "Währung": f"{info['flag']} {curr}",
+                "Währung": f"{curr}",
                 "Status (2Y)": status_2y,
                 "Status (5Y)": status_5y,
                 "2Y Rendite": y2_str,
@@ -8504,7 +8504,7 @@ if not getattr(st, "_mock_mode", False):
             })
             
         df_bonds = pd.DataFrame(bond_rows)
-        st.dataframe(df_bonds, hide_index=True, use_container_width=True)
+        render_table(st, df_bonds, hide_index=True, use_container_width=True, title='Renditen & Laufzeiten', key="fx_table_bonds")
     
     # ----------------- TAB 4: INFLATION / CPI -----------------
     with tab4, st.container(border=True):
@@ -8530,7 +8530,7 @@ if not getattr(st, "_mock_mode", False):
             oecd_str = f"{oecd_val:.1f} (% Saldo)" if oecd_val is not None else "N/A"
             
             cpi_rows.append({
-                "Währung": f"{info['flag']} {curr}",
+                "Währung": f"{curr}",
                 "Inflation YoY": inflation_yoy_str,
                 "Change": cpi_change_str,
                 "Trend": cpi_trend_str,
@@ -8539,7 +8539,7 @@ if not getattr(st, "_mock_mode", False):
                 "OECD Expectations": oecd_str
             })
             
-        st.dataframe(pd.DataFrame(cpi_rows), hide_index=True, use_container_width=True)
+        render_table(st, pd.DataFrame(cpi_rows), hide_index=True, use_container_width=True, title='Inflation', key="fx_table_inflation")
     
     # ----------------- TAB 5: LABOUR MARKET -----------------
     with tab5, st.container(border=True):
@@ -8551,7 +8551,7 @@ if not getattr(st, "_mock_mode", False):
         for curr, info in CURRENCIES.items():
             unemp_rows.append(get_live_labour_display_row(curr, info, today_s))
             
-        st.dataframe(pd.DataFrame(unemp_rows), hide_index=True, use_container_width=True)
+        render_table(st, pd.DataFrame(unemp_rows), hide_index=True, use_container_width=True, title='Arbeitsmarkt', key="fx_table_labour")
     
     # ----------------- TAB 6: PMI (MANUFACTURING & SERVICES) -----------------
     with tab6, st.container(border=True):
@@ -8568,22 +8568,22 @@ if not getattr(st, "_mock_mode", False):
                 s_str = f"{s_val:.1f} ({'Expansion' if s_val >= 50 else 'Kontraktion'})" if s_val is not None else "N/A"
                 
                 rows.append({
-                    "Währung": f"{CURRENCIES.get(code, {}).get('flag', '')} {code}",
+                    "Währung": f"{code}",
                     "Manufacturing PMI": m_str,
                     "Services PMI": s_str,
                     "Datenquelle": "S&P Global / ISM"
                 })
-            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+            render_table(st, pd.DataFrame(rows), hide_index=True, use_container_width=True, title='PMI-Werte', key="fx_table_pmi_values")
         else:
             if use_live_core_cache():
                 st.info("PMI-Werte sind für den Live-CORE derzeit gesperrt, bis Datenidentität und öffentliche Nutzungsrechte bestätigt sind.")
                 pmi_rows = []
                 for curr, info in CURRENCIES.items():
                     detail = live_data.details(curr)
-                    pmi_rows.append({"Währung": f"{info['flag']} {curr}",
+                    pmi_rows.append({"Währung": f"{curr}",
                                      "Status": "Geprüft" if detail.get("PMI") is not None else "Gesperrt",
                                      "Grund": detail.get("_blocking_reasons", {}).get("PMI") or "—"})
-                st.dataframe(pd.DataFrame(pmi_rows), hide_index=True, use_container_width=True)
+                render_table(st, pd.DataFrame(pmi_rows), hide_index=True, use_container_width=True, title='PMI-Datenstatus', key="fx_table_pmi_status")
             else:
                 st.info("PMI Daten zur Zeit nicht geladen.")
     
@@ -8598,14 +8598,14 @@ if not getattr(st, "_mock_mode", False):
             gdp_observation = get_macro_observation_details(curr, "GDP", today_s)
             g_val = finite_number(gdp_observation.get("value"))
             gdp_rows.append({
-                "Währung": f"{info['flag']} {curr}",
+                "Währung": f"{curr}",
                 "Reales BIP-Wachstum (YoY)": f"{g_val:.2f}%" if g_val is not None else "N/A",
                 "Klassifikation": "N/A" if g_val is None else "🟢 Starkes Wachstum" if g_val > 2.0 else "🟡 Moderat" if g_val > 0.5 else "🔴 Schwäche",
                 "Quelle": gdp_observation.get("source") or "Nicht verfügbar",
                 "Referenzperiode": gdp_observation.get("reference_period") or gdp_observation.get("date") or "Unbekannt",
                 "Aktualität": gdp_observation.get("freshness") or "UNAVAILABLE",
             })
-        st.dataframe(pd.DataFrame(gdp_rows), hide_index=True, use_container_width=True)
+        render_table(st, pd.DataFrame(gdp_rows), hide_index=True, use_container_width=True, title='Reales BIP', key="fx_table_gdp")
     
     # ----------------- TAB 8: MARKET REGIME & MACRO FACTORS -----------------
     with tab8, st.container(border=True):
@@ -8635,7 +8635,7 @@ if not getattr(st, "_mock_mode", False):
         col_reg1, col_reg2 = st.columns([1, 2])
         with col_reg1:
             st.metric("Aktueller VIX Index", f"{vix:.2f}" if vix is not None else "Nicht verfügbar")
-            st.metric("Regime-Einstufung", current_regime)
+            st.metric("Regime-Einstufung", plain_text(current_regime))
         with col_reg2:
             st.markdown("### Einordnung der Marktphase")
             st.write(regime_desc)
@@ -8650,38 +8650,38 @@ if not getattr(st, "_mock_mode", False):
         for c in ["AUD", "CAD", "NZD", "USD", "EUR", "GBP", "JPY", "CHF"]:
             c_score, _, _, corr_val, c_details = compute_currency_professional_score_and_regime(c)
             com_rows.append({
-                "Währung": f"{CURRENCIES[c]['flag']} {c}",
+                "Währung": f"{c}",
                 "Struktur-Korrekturfaktor": ("N/A" if c_details.get("_context_status") == "NOT_COLLECTED"
                                             else format_score(corr_val)),
                 "Typ": "Rohstoffwährung" if c in ["AUD", "CAD", "NZD"] else "Sicherer Hafen" if c in ["USD", "CHF", "JPY"] else "Standard"
             })
-        st.dataframe(pd.DataFrame(com_rows), hide_index=True, use_container_width=True)
+        render_table(st, pd.DataFrame(com_rows), hide_index=True, use_container_width=True, title='Rohstoffkontext', key="fx_table_context")
     
     # ----------------- TAB 9: MANUAL NEWS CHECK -----------------
     with tab9, st.container(border=True):
         st.header("Wirtschaftskalender & News")
         st.caption("Manuelle Vor-Trade-Prüfung wichtiger Marktereignisse. Automatische News-APIs fließen nicht in die Signalberechnung ein.")
         
-        st.warning("⚠️ **Wichtiger Hinweis:** News-APIs wurden vollständig aus der Signal- und CORE-Berechnung entfernt (0% Einfluss). Bitte prüfen Sie anstehende High-Impact-Termine vor jedem Trade-Einstieg manuell auf **Forex Factory**.")
+        st.warning('**Wichtiger Hinweis:** News-APIs wurden vollständig aus der Signal- und CORE-Berechnung entfernt (0% Einfluss). Bitte prüfen Sie anstehende High-Impact-Termine vor jedem Trade-Einstieg manuell auf **Forex Factory**.')
         
         st.markdown("""
         ### Prüfung vor dem Einstieg
         
         Vor der Ausführung eines Trades auf Basis der Fundamentaldaten sollten folgende Schritte manuell auf [Forex Factory](https://www.forexfactory.com/calendar) geprüft werden:
         
-        1. 🔴 **Red-Folder Events (High Impact):**
+        1.  **Red-Folder Events (High Impact):**
            - Steht in den nächsten 24 Stunden eine Zinsentscheidung (FOMC, EZB, BoE, BoJ, SNB, BoC, RBA, RBNZ) für die beteiligten Währungen an?
            - Werden heute wichtige Inflationsdaten (CPI, PPI, PCE) veröffentlicht?
            - Stehen wichtige Arbeitsmarktdaten (z. B. US Non-Farm Payrolls, Arbeitslosenquote) an?
-        2. 🗣️ **Zentralbank-Reden & Pressekonferenzen:**
+        2.  **Zentralbank-Reden & Pressekonferenzen:**
            - Gibt es Reden von Zentralbank-Präsidenten (Powell, Lagarde, Bailey, Ueda)?
-        3. ⚡ **Ungeplante geopolitische / globale Risiken:**
+        3.  **Ungeplante geopolitische / globale Risiken:**
            - Gibt es plötzliche Krisen oder Marktverwerfungen, die das globale Sentiment dominieren?
            
         > *„Fundamental stark vs. schwach gibt die fundamentale Richtung vor – der Wirtschaftskalender liefert das Timing und schützt vor Slippage bei News-Events.“*
         """)
         
-        st.info("🔗 **Direktlink zum Kalender:** [Forex Factory Economic Calendar](https://www.forexfactory.com/calendar)")
+        st.info('**Direktlink zum Kalender:** [Forex Factory Economic Calendar](https://www.forexfactory.com/calendar)')
     
     # ----------------- TAB 10: FX PAIR DIVERGENCE ANALYZER -----------------
     with tab10, st.container(border=True):
@@ -8695,7 +8695,7 @@ if not getattr(st, "_mock_mode", False):
             quote_sel = st.selectbox("Quote-Währung (Quote)", list(CURRENCIES.keys()), index=1, key="pair_div_quote")
             
         if base_sel == quote_sel:
-            st.warning("⚠️ Bitte wählen Sie zwei unterschiedliche Währungen aus.")
+            st.warning('Bitte wählen Sie zwei unterschiedliche Währungen aus.')
         else:
             b_score, b_reg, b_core, b_corr, b_details = compute_currency_professional_score_and_regime(base_sel)
             q_score, q_reg, q_core, q_corr, q_details = compute_currency_professional_score_and_regime(quote_sel)
@@ -8707,7 +8707,7 @@ if not getattr(st, "_mock_mode", False):
                 
             badge_name, badge_color, sig_val, s_code = get_pair_signal_and_badge(base_sel, quote_sel)
             
-            st.write(f"### Paar-Divergenz: {CURRENCIES[base_sel]['flag']} {base_sel} vs {CURRENCIES[quote_sel]['flag']} {quote_sel}")
+            st.write(f"### Paar-Divergenz: {base_sel} vs {quote_sel}")
             render_bias_box(sig_val, base_sel, quote_sel, b_core, q_core, s_code)
             if s_code == "INSUFFICIENT DATA":
                 blocked_rows = []
@@ -8726,13 +8726,13 @@ if not getattr(st, "_mock_mode", False):
                                                  "Sperrgrund": reason})
                 st.subheader("Sperrgründe für dieses Paar")
                 if blocked_rows:
-                    st.dataframe(blocked_rows, hide_index=True, use_container_width=True)
+                    render_table(st, blocked_rows, hide_index=True, use_container_width=True, title='Sperrgründe für dieses Paar', key="fx_table_pair_blocks")
                 else:
                     st.caption("Die CORE-Freigabe wurde beim Lesen neu bewertet. Bitte die Ansicht aktualisieren.")
             
             col_pb1, col_pb2 = st.columns(2)
             with col_pb1:
-                st.subheader(f"{CURRENCIES[base_sel]['flag']} {base_sel} Faktoren")
+                st.subheader(f"{base_sel} Faktoren")
                 st.metric("BASE CORE Score", f"{b_core:+.1f}" if b_core is not None else "N/A",
                           delta=None if b_details.get("_context_status") == "NOT_COLLECTED" else f"Regime: {b_reg}")
                 b_score_label = "Score (nur CORE; Context nicht geprüft)" if b_details.get("_context_status") == "NOT_COLLECTED" else "Gesamt/Kontext-Score"
@@ -8743,7 +8743,7 @@ if not getattr(st, "_mock_mode", False):
                 st.write(f"- PMI: `{format_score(b_details.get('PMI', 0.0))}`")
                 st.write(f"- GDP: `{format_score(b_details.get('GDP', 0.0))}`")
             with col_pb2:
-                st.subheader(f"{CURRENCIES[quote_sel]['flag']} {quote_sel} Faktoren")
+                st.subheader(f"{quote_sel} Faktoren")
                 st.metric("BASE CORE Score", f"{q_core:+.1f}" if q_core is not None else "N/A",
                           delta=None if q_details.get("_context_status") == "NOT_COLLECTED" else f"Regime: {q_reg}")
                 q_score_label = "Score (nur CORE; Context nicht geprüft)" if q_details.get("_context_status") == "NOT_COLLECTED" else "Gesamt/Kontext-Score"
@@ -8759,9 +8759,9 @@ if not getattr(st, "_mock_mode", False):
         st.header("Positionierung · COT")
         st.caption("COT-Kontext: automatisch bis zu 156 eindeutige Wochenberichte, mindestens fünf. As-of ist der Positionsstichtag; Veröffentlichungszeit und neuester veröffentlichter Stand sind nicht geprüft.")
         
-        st.info("ℹ️ **TradingView Notice:** COT is externally monitored via TradingView. Manuelle Korrekturen sind ausschließlich im geschützten Betreiberzugang möglich.")
+        st.info("ℹ **TradingView Notice:** COT is externally monitored via TradingView. Manuelle Korrekturen sind ausschließlich im geschützten Betreiberzugang möglich.")
         
-        with st.expander("📝 Manuelle COT-Daten eingeben / aktualisieren"):
+        with st.expander('Manuelle COT-Daten eingeben / aktualisieren'):
             st.caption("Manuelle externe Kontextwerte werden nicht automatisch nachgerechnet oder verifiziert. Ein Quellenlink bestätigt keine Nutzungsrechte oder Signalqualität.")
             m_curr = st.selectbox("Währung:", list(CURRENCIES.keys()), key="cot_m_curr_new")
             m_pos = st.selectbox("Positionierung:", ["Bullish", "Bearish", "Neutral"], key="cot_m_pos_new")
@@ -8771,7 +8771,7 @@ if not getattr(st, "_mock_mode", False):
             m_date = st.date_input("Berichtsdatum (As-of):", min_value=cot_today - timedelta(days=10), max_value=cot_today, key="cot_m_date_new")
             m_source = st.text_input("Herkunft (öffentlicher HTTPS-Link ohne Zugangsdaten):", max_chars=500, key="cot_m_source_new")
             
-            if st.button("💾 Manuellen COT-Eintrag speichern", key="save_m_cot_btn_new", disabled=not operator_is_authorized()) and operator_is_authorized():
+            if st.button('Manuellen COT-Eintrag speichern', key="save_m_cot_btn_new", disabled=not operator_is_authorized()) and operator_is_authorized():
                 try:
                     save_manual_cot_entry(m_curr, m_pos, m_net, m_perc, m_date.strftime("%Y-%m-%d"), source_reference=m_source)
                 except ValueError as error:
@@ -8783,16 +8783,16 @@ if not getattr(st, "_mock_mode", False):
         st.subheader("COT-Perzentile & Datenstatus")
         if cot_live_rows is None:
             cot_live_rows = get_live_cot_rows()
-        st.dataframe(pd.DataFrame(cot_live_rows)[[
+        render_table(st, pd.DataFrame(cot_live_rows)[[
             "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]],
-            hide_index=True, use_container_width=True)
+            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main")
     
     # ----------------- TAB 12: LIVE SIGNAL HISTORY & OUTCOMES -----------------
     with tab12, st.container(border=True):
         st.header("Signalhistorie & Ergebnisse")
         st.caption("Dauerhafte Aufzeichnung und Analyse von echten Live-Snapshots (Einzelwährungen & Währungspaare) zur empirischen Evaluierung.")
         
-        st.warning("⚠️ **Wichtiger Hinweis:** Die Live-Datensammlung dient Beobachtungszwecken. Statistische Ergebnisse beweisen keine Kausalität und Modelle werden nicht automatisch optimiert.")
+        st.warning('**Wichtiger Hinweis:** Die Live-Datensammlung dient Beobachtungszwecken. Statistische Ergebnisse beweisen keine Kausalität und Modelle werden nicht automatisch optimiert.')
         
         signals_data = load_live_signals()
         
@@ -8834,7 +8834,7 @@ if not getattr(st, "_mock_mode", False):
                     c_rows = [currency_snapshot_history_row(s_id, s)
                               for s_id, s in curr_snapshots.items()]
                     df_c_hist = pd.DataFrame(c_rows).sort_values("Datum", ascending=False)
-                    st.dataframe(df_c_hist, hide_index=True, use_container_width=True)
+                    render_table(st, df_c_hist, hide_index=True, use_container_width=True, title='Währungsstände', key="fx_table_currency_history")
                 else:
                     st.info("Noch keine Einzelwährungs-Snapshots vorhanden.")
                     
@@ -8862,7 +8862,7 @@ if not getattr(st, "_mock_mode", False):
                             "Return 20D": f"{ret20:+.2f}%" if ret20 is not None else "N/A" if s.get("outcome_status") == "INVALID" else "Pending"
                         })
                     df_eval = pd.DataFrame(eval_rows).sort_values("Datum", ascending=False)
-                    st.dataframe(df_eval, hide_index=True, use_container_width=True)
+                    render_table(st, df_eval, hide_index=True, use_container_width=True, title='Paarergebnisse', key="fx_table_pair_history")
                 else:
                     st.info("Noch keine Paar-Snapshots vorhanden.")
                     
@@ -8938,7 +8938,7 @@ if not getattr(st, "_mock_mode", False):
                     {"API / Datenquelle": "World Bank Indicator API", "Status": "Öffentliche Quelle (Verbindung ungeprüft)"},
                     {"API / Datenquelle": "OECD Consumer Expectations", "Status": "Öffentliche Quelle (Verbindung ungeprüft)"}
                 ]
-                st.dataframe(pd.DataFrame(api_health), hide_index=True, use_container_width=True)
-                st.caption("🛡️ News-APIs (Finnhub, NewsAPI, StockData, Benzinga News) sind dauerhaft deaktiviert (0% Einfluss auf Fundamentalanalyse).")
+                render_table(st, pd.DataFrame(api_health), hide_index=True, use_container_width=True, title='Anbieterstatus', key="fx_table_api_status")
+                st.caption('News-APIs (Finnhub, NewsAPI, StockData, Benzinga News) sind dauerhaft deaktiviert (0% Einfluss auf Fundamentalanalyse).')
             else:
                 st.info("Technische Anbieterinformationen sind im geschützten Betreiberzugang verfügbar. Aktuelle Werte, Quellen und Sperrgründe stehen oben im Live-Datenstatus.")

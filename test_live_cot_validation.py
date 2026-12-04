@@ -726,7 +726,8 @@ class ActualLiveCOTUITests(unittest.TestCase):
             ns["load_live_manual_cot"].side_effect = ValueError("PRIVATE_PATH_MUST_NOT_LEAK")
         rows = ns["get_live_cot_rows"](NOW)
         ui = MagicMock()
-        ns.update(st=ui, cot_live_rows=None, get_live_cot_rows=Mock(return_value=rows))
+        from dashboard_ui import render_table
+        ns.update(st=ui, cot_live_rows=None, get_live_cot_rows=Mock(return_value=rows), render_table=render_table)
         assignments = [node for node in ast.walk(TREE) if isinstance(node, ast.Assign)
                        and any(isinstance(target, ast.Name) and target.id == "cot_live_rows"
                                for target in node.targets)
@@ -737,7 +738,7 @@ class ActualLiveCOTUITests(unittest.TestCase):
                     and any(isinstance(item.context_expr, ast.Call)
                             and item.context_expr.args
                             and isinstance(item.context_expr.args[0], ast.Constant)
-                            and item.context_expr.args[0].value == "📅 COT-Status"
+                            and item.context_expr.args[0].value == "COT-Status"
                             for item in node.items)]
         self.assertEqual(len(sidebars), 1)
         exec(compile(ast.Module(body=sidebars, type_ignores=[]), "<cot-sidebar-ui>", "exec"), ns)
