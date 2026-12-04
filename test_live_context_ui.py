@@ -115,7 +115,7 @@ class LiveContextTests(unittest.TestCase):
         end = next(index for index, node in enumerate(tab.body) if isinstance(node, ast.Expr)
                    and isinstance(node.value, ast.Call) and node.value.args
                    and isinstance(node.value.args[0], ast.Constant)
-                   and node.value.args[0].value == '🏦 Bond Market & 2Y Benchmark Yields')
+                   and node.value.args[0].value == 'Renditen & Laufzeiten')
         figure, bar, ui = Mock(), Mock(), Mock()
         ns = {'pd': pd, 'st': ui, 'go': SimpleNamespace(Figure=Mock(return_value=figure), Bar=bar),
               'CURRENCIES': {'USD': {'wb_code': 'USA', 'name': 'US Dollar'},

@@ -449,5 +449,93 @@ h1 {
 [data-testid="stSidebar"] h1 { font-size:1.1rem!important; letter-spacing:-.3px!important; }
 [data-testid="stSidebar"] h3 { font-size:.85rem!important; }
 @media(max-width:900px) { .fx-summary { grid-template-columns:repeat(2,1fr); } }
+
+[role="tabpanel"] :not(pre) > code { color:var(--fx-text); background:var(--fx-surface); }
+/* Shared workspace styling: main views, nested tabs and operator controls. */
+[data-testid="stTabs"] { margin-top:1.2rem; }
+[data-testid="stTabs"] [data-baseweb="tab-list"] {
+    gap:1.1rem; padding:0 0 .45rem; background:transparent;
+}
+[data-testid="stTabs"] [data-baseweb="tab"] {
+    color:var(--fx-muted); height:2.4rem; font-weight:400;
+}
+[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {
+    color:var(--fx-text); font-weight:600;
+}
+[role="tabpanel"] { padding-top:1.3rem; }
+[role="tabpanel"] h2 {
+    font-size:1.4rem!important; font-weight:500!important;
+    letter-spacing:-.4px!important; padding:0 0 .5rem!important;
+}
+[role="tabpanel"] h3 {
+    font-size:.95rem!important; letter-spacing:-.1px!important;
+    font-weight:500!important; padding-top:.75rem!important;
+}
+[role="tabpanel"] [data-testid="stMarkdownContainer"] p,
+[role="tabpanel"] [data-testid="stMarkdownContainer"] li {
+    font-size:.84rem; line-height:1.65;
+}
+[role="tabpanel"] [data-testid="stCaptionContainer"] p {
+    font-size:.74rem; line-height:1.65;
+}
+[data-testid="stMetric"] {
+    border:1px solid var(--fx-line); border-radius:4px;
+    background:var(--fx-surface); padding:14px 16px; height:100%;
+}
+[data-testid="stMetricLabel"] { font-size:.71rem; }
+[data-testid="stMetricValue"] { letter-spacing:-.5px; }
+[role="tabpanel"] [data-testid="stMetricValue"] p { font-size:1.45rem!important; font-weight:400; }
+[role="tabpanel"] [data-testid="stMetricLabel"] p { font-size:.71rem!important; }
+[data-testid="stMetricValue"] > div { white-space:normal; overflow-wrap:anywhere; }
+[data-testid="stDataFrame"], [data-testid="stTable"] {
+    border:1px solid var(--fx-line); border-radius:4px;
+}
+[data-testid="stPlotlyChart"] {
+    border:1px solid var(--fx-line); border-radius:4px;
+    padding:.3rem; background:var(--fx-surface);
+}
+[data-testid="stSelectbox"] label, [data-testid="stMultiSelect"] label,
+[data-testid="stTextInput"] label, [data-testid="stNumberInput"] label {
+    font-size:.73rem; color:var(--fx-muted);
+}
+[data-testid="stTextInput"] input, [data-testid="stNumberInput"] input {
+    font-variant-numeric:tabular-nums;
+}
+[data-testid="stButton"] button, [data-testid="stDownloadButton"] button {
+    border:1px solid var(--fx-line); min-height:2.3rem;
+    font-weight:400; font-size:.78rem;
+}
+[data-testid="stButton"] button:hover:enabled,
+[data-testid="stDownloadButton"] button:hover:enabled {
+    color:var(--fx-text); border-color:currentColor;
+}
+[data-testid="stExpander"] summary { padding:.7rem .85rem; }
+[data-testid="stExpander"] summary p { font-size:.77rem; }
+[data-testid="stAlert"] { border:1px solid var(--fx-line); }
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
+[data-testid="stSidebar"] label { font-size:.75rem; }
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+    font-size:.67rem; line-height:1.6;
+}
+[data-testid="stSidebar"] h3 {
+    text-transform:uppercase; letter-spacing:.6px!important;
+    font-size:.7rem!important; color:var(--fx-muted);
+    margin-top:.8rem;
+}
+.fx-bias { margin:.6rem 0 1rem!important; }
+.fx-bias h2 { font-size:1.2rem!important; }
+@media(max-width:900px) {
+    [role="tabpanel"] [data-testid="stHorizontalBlock"] {
+        flex-wrap:wrap; gap:.8rem;
+    }
+    [role="tabpanel"] [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+        min-width:min(100%,240px); flex:1 1 240px;
+    }
+}
+@media(max-width:640px) {
+    [data-testid="stMetric"] { padding:12px; }
+    [role="tabpanel"] h2 { font-size:1.2rem!important; }
+    .fx-bias { padding:15px!important; }
+}
 </style>
 """
