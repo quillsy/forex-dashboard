@@ -190,6 +190,27 @@ class DashboardAppearanceTests(unittest.TestCase):
         self.assertIn('aria-label="Dunkle Darstellung (neuer Tab)"', markup)
         self.assertNotIn('fx_base=USD', markup)
 
+    def test_bias_card_remains_a_single_html_block_with_missing_or_valid_signal(self):
+        from unittest.mock import Mock
+        tree = ast.parse(Path(__file__).with_name('app.py').read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == 'render_bias_box')
+        ui = Mock()
+        namespace = {'st': ui}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), '<bias-card>', 'exec'), namespace)
+        for value, signal, expected in ((None, 'INSUFFICIENT DATA', 'INSUFFICIENT DATA'),
+                                        (42.5, 'SB', 'STRONG BUY')):
+            with self.subTest(signal=signal):
+                namespace['render_bias_box'](value, 'USD', 'EUR', None, None, signal)
+                markup = ui.markdown.call_args.args[0]
+                # Blank lines inside multiline style attributes terminate Markdown's
+                # HTML block and expose CSS as code instead of drawing the card.
+                self.assertNotIn('\n', markup)
+                self.assertTrue(markup.startswith('<div class="fx-bias"'))
+                self.assertIn(expected, markup)
+                self.assertIn('N/A' if value is None else '+42.5', markup)
+                self.assertNotIn('#0c0c0e', markup)
+
     def test_new_overview_hides_unqualified_values_and_escapes_periods(self):
         from dashboard_ui import render_overview
         from unittest.mock import Mock
