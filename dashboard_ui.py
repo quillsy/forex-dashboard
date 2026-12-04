@@ -147,11 +147,12 @@ h3 {
     font-size:.72rem
 }
 
-[data-baseweb="tab-list"] {
+[role="tablist"] {
     gap:1.4rem;
     border-bottom:1px solid var(--fx-line)
 }
-[data-baseweb="tab"] {
+[role="tab"] p { font-size:.76rem!important; line-height:1.3; }
+[role="tab"] {
     font-size:.76rem;
     padding-left:0;
     padding-right:0
@@ -453,13 +454,13 @@ h1 {
 [role="tabpanel"] :not(pre) > code { color:var(--fx-text); background:var(--fx-surface); }
 /* Shared workspace styling: main views, nested tabs and operator controls. */
 [data-testid="stTabs"] { margin-top:1.2rem; }
-[data-testid="stTabs"] [data-baseweb="tab-list"] {
+[data-testid="stTabs"] [role="tablist"] {
     gap:1.1rem; padding:0 0 .45rem; background:transparent;
 }
-[data-testid="stTabs"] [data-baseweb="tab"] {
+[data-testid="stTabs"] [role="tab"] {
     color:var(--fx-muted); height:2.4rem; font-weight:400;
 }
-[data-testid="stTabs"] [data-baseweb="tab"][aria-selected="true"] {
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] {
     color:var(--fx-text); font-weight:600;
 }
 [role="tabpanel"] { padding-top:1.3rem; }
