@@ -36,7 +36,7 @@ st.set_page_config(
     page_title="Institutional Forex Fundamental Dashboard",
     page_icon="⚖️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="collapsed"
 )
 
 # ----------------- AUTOMATED VERIFIED G8 POLICY RATE ENGINE -----------------
@@ -864,143 +864,9 @@ def refresh_all_verified_policy_rates(fred_key=None):
         return cache
 
 
-# ----------------- Dashboard card styling -----------------
-st.markdown("""
-<style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Roboto+Mono:wght@400;700&display=swap');
-    
-    /* General overrides */
-    html, body, [class*="css"] {
-        font-family: 'Inter', sans-serif !important;
-    }
-    
-    /* Native surfaces and text follow the selected Streamlit theme. */
-    h1, h2, h3, h4, h5, h6 {
-        font-family: 'Inter', sans-serif !important;
-        font-weight: 600 !important;
-    }
-    /* Source periods and status captions need full theme-text contrast. */
-    [data-testid="stCaptionContainer"] {
-        opacity: 1;
-    }
-    
-    /* Card design */
-    .metric-card-custom {
-        background-color: #0c0c0e;
-        border: 1px solid #1f2026;
-        border-radius: 6px;
-        padding: 16px;
-        margin-bottom: 12px;
-    }
-    
-    .metric-label {
-        font-size: 0.72rem;
-        text-transform: uppercase;
-        color: #7d7d8a;
-        font-weight: 600;
-        letter-spacing: 0.5px;
-    }
-    
-    .metric-value {
-        font-size: 1.6rem;
-        font-weight: 700;
-        color: #f0f0f5;
-        margin: 4px 0;
-        font-family: 'Roboto Mono', monospace;
-    }
-    
-    .source-tag {
-        font-family: 'Roboto Mono', monospace;
-        font-size: 0.62rem;
-        color: #8c8c9a;
-        background-color: rgba(255, 255, 255, 0.02);
-        border: 1px solid #1f2026;
-        padding: 1px 5px;
-        border-radius: 3px;
-        display: inline-block;
-        margin-top: 4px;
-    }
-    
-    .source-tag-live {
-        color: #10b981;
-        background-color: rgba(16, 185, 129, 0.04);
-        border: 1px solid rgba(16, 185, 129, 0.15);
-    }
-    
-    /* News Ticker Card Style (Bottom) */
-    .news-card-custom {
-        background-color: #0c0c0e;
-        border: 1px solid #1f2026;
-        border-radius: 6px;
-        padding: 14px;
-        margin-bottom: 12px;
-        transition: border-color 0.2s, background-color 0.2s;
-    }
-    .news-card-custom:hover {
-        border-color: #e2b13c;
-        background-color: #111114;
-    }
-    .news-title-custom {
-        font-size: 0.9rem;
-        font-weight: 600;
-        color: #f0f0f5 !important;
-        text-decoration: none;
-        display: block;
-        margin-bottom: 4px;
-    }
-    .news-title-custom:hover {
-        color: #e2b13c !important;
-        text-decoration: underline;
-    }
-    .news-meta-custom {
-        font-size: 0.7rem;
-        color: #7d7d8a;
-        margin-bottom: 6px;
-    }
-
-    /* News & Research Hub - Full Card style (Grid) */
-    .news-card {
-        background-color: #0c0c0e;
-        border: 1px solid #1f2026;
-        border-radius: 6px;
-        padding: 16px;
-        margin-bottom: 15px;
-        transition: border-color 0.2s, background-color 0.2s;
-        height: 420px;
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-    }
-    .news-card:hover {
-        border-color: #e2b13c;
-        background-color: #111114;
-    }
-    .news-title {
-        font-size: 0.95rem;
-        font-weight: 600;
-        color: #f0f0f5 !important;
-        margin-bottom: 6px;
-        text-decoration: none;
-        display: block;
-        line-height: 1.35;
-    }
-    .news-title:hover {
-        color: #e2b13c !important;
-        text-decoration: underline;
-    }
-    .news-meta {
-        font-size: 0.72rem;
-        color: #7d7d8a;
-        margin-bottom: 8px;
-    }
-    .news-desc {
-        font-size: 0.82rem;
-        color: #b2b2be;
-        margin-bottom: 8px;
-        line-height: 1.4;
-    }
-</style>
-""", unsafe_allow_html=True)
+# ----------------- Dashboard appearance -----------------
+from dashboard_ui import CSS as DASHBOARD_CSS, render_header
+st.markdown(DASHBOARD_CSS, unsafe_allow_html=True)
 
 # ----------------- Load API Keys from Env & Secrets -----------------
 def load_api_key(name, alt_names=None):
@@ -6991,8 +6857,12 @@ if not getattr(st, "_mock_mode", False):
         st.title("⚙️ Dashboard-Einstellungen")
         demo_mode_chk = st.checkbox("🧪 Demo Mode (Mock-Daten aktiv)", value=False, key="demo_mode_chk")
         st.markdown("### 💱 Währungspaar wählen")
-        base_curr = st.selectbox("Basiswährung (Base)", options=list(CURRENCIES.keys()), index=0)
-        quote_curr = st.selectbox("Quote-Währung (Quote)", options=list(CURRENCIES.keys()), index=1)
+        preferred_base = st.query_params.get("fx_base", "USD")
+        base_index = list(CURRENCIES).index(preferred_base) if preferred_base in CURRENCIES else 0
+        base_curr = st.selectbox("Basiswährung (Base)", options=list(CURRENCIES.keys()), index=base_index)
+        preferred_quote = st.query_params.get("fx_quote", "EUR")
+        quote_index = list(CURRENCIES).index(preferred_quote) if preferred_quote in CURRENCIES else 1
+        quote_curr = st.selectbox("Quote-Währung (Quote)", options=list(CURRENCIES.keys()), index=quote_index)
         selected_pair = f"{base_curr}/{quote_curr}"
         
         invalid_pair = (base_curr == quote_curr)
@@ -7115,7 +6985,8 @@ if not getattr(st, "_mock_mode", False):
             latest_close = itick_data["close"] if itick_data else 0.0
     
     # ----------------- 5. HEADER SECTION -----------------
-    st.title("FX Fundamental Dashboard")
+    render_header(st, base_curr, quote_curr)
+    st.title("Fundamentaler Überblick")
     if not check_demo_active():
         sync_status = LIVE_SNAPSHOT_REFRESH.get("outcome")
         if sync_status == "UPDATED":
@@ -7130,7 +7001,7 @@ if not getattr(st, "_mock_mode", False):
         refresh_live_view_if_due(rendered_at)
 
     revalidate_open_live_view(time.monotonic())
-    live_data.render_status(st, operator_is_authorized())
+    live_data.render_status(st, operator_is_authorized(), base_curr, quote_curr)
     if st.session_state.get("demo_mode_chk", False):
         st.warning("⚠️ **DEMO MODE ACTIVE – DATA IS NOT REAL (using mock data)**")
     
@@ -8284,11 +8155,12 @@ if not getattr(st, "_mock_mode", False):
         st.header("🏆 Currency Strength & Fundamental Overview")
         st.caption("Primäre fundamentale Stärkeanalyse der 8 G8-Währungen (Strongest ➔ Weakest). Identifizieren Sie divergierende Währungen für die anschließende Paarbildung.")
         
-        st.info("💡 **3-Schritte Fundamentalanalyse Workflow:**\n"
-                "1. **Einzelwährungen analysieren:** Stärkste Währung (🟢 Bullish) und schwächste Währung (🔴 Bearish) im Ranking identifizieren.\n"
-                "2. **Paaranalyse öffnen:** Starke Basis gegen schwache Quote auswählen. Ein Paar-Signal wird erst bei 100% CORE-Abdeckung beider Währungen freigegeben.\n"
-                "3. **Manuelle News-Prüfung:** Vor Trade-Einstieg manuelle Prüfung wichtiger Wirtschaftsdaten auf Forex Factory im Tab *📅 Manual News Check*.")
-                
+        with st.expander("Analyseablauf", expanded=False):
+            st.info("💡 **3-Schritte Fundamentalanalyse Workflow:**\n"
+                    "1. **Einzelwährungen analysieren:** Stärkste Währung (🟢 Bullish) und schwächste Währung (🔴 Bearish) im Ranking identifizieren.\n"
+                    "2. **Paaranalyse öffnen:** Starke Basis gegen schwache Quote auswählen. Ein Paar-Signal wird erst bei 100% CORE-Abdeckung beider Währungen freigegeben.\n"
+                    "3. **Manuelle News-Prüfung:** Vor Trade-Einstieg manuelle Prüfung wichtiger Wirtschaftsdaten auf Forex Factory im Tab *📅 Manual News Check*.")
+
         # Compute scores for all 8 currencies
         g8_data = {}
         for curr in CURRENCIES.keys():
@@ -8364,7 +8236,7 @@ if not getattr(st, "_mock_mode", False):
                 title="<b>BASE CORE Ranking (Strongest ➔ Weakest)</b>",
                 paper_bgcolor='rgba(0,0,0,0)',
                 plot_bgcolor='rgba(0,0,0,0)',
-                font=dict(color="#d1d5db", size=12),
+                font=dict(family="Arial, Helvetica, sans-serif", color="#363b42" if st.context.theme.type == "light" else "#d9dde1", size=12),
                 xaxis=dict(showgrid=True, gridcolor='rgba(128,128,128,0.1)', zeroline=True, zerolinecolor='#4b5563'),
                 yaxis=dict(showgrid=False),
                 height=340,
