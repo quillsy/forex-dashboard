@@ -11,16 +11,45 @@ CURRENCY_NAMES = {
 }
 
 
+def plain_text(value):
+    """Remove decorative Unicode pictograms only at the presentation boundary."""
+    import re
+    if not isinstance(value, str):
+        return value
+    clean = re.sub(r'[\U0001F1E6-\U0001F1FF\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0E\uFE0F\u200D\u20E3]', '', value)
+    return clean.strip() if clean != value else value
+
+
+def _native_table_data(data):
+    """Keep values/types, removing pictograms in a separate display copy only."""
+    import pandas as pd
+    if isinstance(data, pd.DataFrame):
+        changes = [(r, c, plain_text(value)) for r in range(len(data)) for c in range(len(data.columns))
+                   if isinstance(value := data.iat[r, c], str) and plain_text(value) != value]
+        if not changes:
+            return data
+        result = data.copy(deep=True)
+        for r, c, value in changes:
+            if isinstance(result.iloc[:, c].dtype, pd.CategoricalDtype):
+                result.isetitem(c, result.iloc[:, c].astype(object))
+            result.iat[r, c] = value
+        return result
+    if isinstance(data, list):
+        clean = [_native_table_data(value) for value in data]
+        return data if all(a is b for a, b in zip(data, clean)) else clean
+    if isinstance(data, dict):
+        clean = {key: _native_table_data(value) for key, value in data.items()}
+        return data if all(clean[key] is value for key, value in data.items()) else clean
+    return plain_text(data)
+
+
 def _table_text(value):
     """Plain display text only. Never change the supplied observations."""
     import re
     import pandas as pd
     if value is None or (pd.api.types.is_scalar(value) and pd.isna(value)):
         return '—'
-    text = str(value)
-    text = re.sub(r'[\U0001F1E6-\U0001F1FF]', '', text)
-    for icon in ('🟢', '🟡', '🔴', '⚪', '⚠️'):
-        text = text.replace(icon, '')
+    text = plain_text(str(value))
     return text.strip() or '—'
 
 
@@ -47,7 +76,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=50, **options
     """Read-only table skin plus the unchanged native table for search/export.
 
     No columns are dropped. Pagination limits only the HTML view; the native
-    tools retain the complete original input, including its values and labels.
+    tools retain the complete original values; decorative Unicode pictograms are removed in a display copy.
     """
     import re
     import pandas as pd
@@ -96,7 +125,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=50, **options
     if len(frame) > page_size:
         ui.caption(f'Zeilen {start + 1}–{min(start + page_size, len(frame))} von {len(frame)} · Alle {len(columns)} Spalten. Vollständige Suche und Export in den Tabellenwerkzeugen.')
     with ui.expander(title + ' · Suche, Sortierung und CSV', expanded=False):
-        ui.dataframe(data, **options)
+        ui.dataframe(_native_table_data(data), **options)
 
 
 def theme_url(url, mode):
@@ -653,11 +682,11 @@ h1 {
 .fx-data-table tbody td,.fx-data-table tbody th {
     text-align:left; vertical-align:middle; font-weight:400; line-height:1.6;
     padding:13px 10px; border:0; border-bottom:1px solid var(--fx-table-line,var(--fx-line));
-    min-width:90px; max-width:32rem; overflow-wrap:anywhere; color:var(--fx-text);
+    min-width:160px; max-width:32rem; overflow-wrap:normal; word-break:normal; color:var(--fx-text);
 }
 .fx-data-table tbody tr:last-child > * { border-bottom:0; }
 .fx-data-table tbody tr:hover { background:var(--fx-surface); }
-.fx-data-table .fx-number { text-align:right; white-space:nowrap; }
+.fx-data-table .fx-number { text-align:right; white-space:nowrap; min-width:100px; }
 .fx-data-table small,.fx-table tbody th small { display:block; font-size:.65rem; line-height:1.5; color:var(--fx-muted); margin-top:5px; font-weight:400; }
 .fx-currency-code { font-size:.77rem; letter-spacing:.5px; font-weight:600; }
 .fx-table-status { display:inline-block; padding:3px 7px; border-radius:3px; font-size:.65rem; line-height:1.5; color:var(--fx-muted); background:var(--fx-surface); }
