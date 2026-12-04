@@ -67,7 +67,7 @@ def render_overview(ui, overview, rows, base, quote):
         reasons.append(f'<p><strong>{escape(currency)}</strong> {escape(", ".join(missing) or "Vollständig geprüft")}</p>')
     complete = base != quote and coverage.get(base) == coverage.get(quote) == '100%'
     pair_label = 'Daten vollständig' if complete else 'Signal gesperrt'
-    table = ('<div class="fx-table-wrap"><table class="fx-table"><thead><tr>'
+    table = ('<div class="fx-table-wrap" role="region" aria-label="Fundamentaldaten" tabindex="0"><table class="fx-table"><thead><tr>'
              + ''.join(f'<th scope="col">{escape(label)}</th>' for label in headings)
              + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>')
     ui.markdown('<div class="fx-summary"><div><label>Geprüfte Faktoren</label>'
@@ -285,7 +285,7 @@ button {
     border:0;
     border-bottom:1px solid var(--fx-line);
     text-align:right;
-    font-size:.59rem;
+    font-size:.62rem;
     letter-spacing:.3px;
     font-weight:400;
     color:var(--fx-muted);
@@ -310,7 +310,7 @@ button {
 }
 .fx-table small {
     display:block;
-    font-size:.55rem;
+    font-size:.65rem;
     line-height:1.5;
     margin-top:5px;
     max-width:150px
