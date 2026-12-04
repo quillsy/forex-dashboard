@@ -237,5 +237,104 @@ class DashboardAppearanceTests(unittest.TestCase):
         ui.dataframe.assert_not_called()
 
 
+class ApprovedTableTests(unittest.TestCase):
+    def test_table_escapes_cells_headers_and_preserves_complete_input(self):
+        import pandas as pd
+        from unittest.mock import MagicMock
+        from dashboard_ui import render_table
+        frame = pd.DataFrame({'Währung': ['USD'], '<img src=x onerror=alert(1)>': ['<script>bad()</script>'],
+                              'Quelle': ['https://example.test/?x=<unsafe>'], 'Wert': [0.0]})
+        original = frame.copy(deep=True)
+        ui = MagicMock()
+        render_table(ui, frame, title='Quellen <test>', key='escape', hide_index=True)
+        markup = ui.markdown.call_args.args[0]
+        self.assertNotIn('<script>', markup)
+        self.assertNotIn('<img', markup)
+        self.assertIn('&lt;script&gt;', markup)
+        self.assertIn('&lt;img', markup)
+        self.assertIn('0.0', markup)
+        self.assertIn('US-Dollar', markup)
+        self.assertIn('Quellen &lt;test&gt;', markup)
+        self.assertIs(ui.dataframe.call_args.args[0], frame)
+        pd.testing.assert_frame_equal(frame, original)
+
+    def test_zero_missing_and_decorations_do_not_change_status_words(self):
+        from unittest.mock import MagicMock
+        from dashboard_ui import render_table
+        ui = MagicMock()
+        rows = [{'Währung': '🇺🇸 USD', 'Wert': 0, 'Status': '🟢 FRESH'},
+                {'Währung': 'EUR', 'Wert': None, 'Status': '🔴 UNAVAILABLE'}]
+        original = copy.deepcopy(rows)
+        render_table(ui, rows, key='missing')
+        markup = ui.markdown.call_args.args[0]
+        self.assertNotIn('🇺🇸', markup)
+        self.assertNotIn('🟢', markup)
+        self.assertIn('>0.0</td>', markup)
+        self.assertIn('FRESH', markup)
+        self.assertIn('UNAVAILABLE', markup)
+        self.assertIn('fx-unavailable', markup)
+        self.assertIn('fx-table-status-warning', markup)
+        self.assertEqual(rows, original)
+        self.assertIs(ui.dataframe.call_args.args[0], rows)
+
+    def test_pagination_exposes_later_rows_and_retains_all_rows_for_tools(self):
+        from unittest.mock import MagicMock
+        from dashboard_ui import render_table
+        ui = MagicMock()
+        ui.selectbox.return_value = 2
+        rows = [{'Datensatz': i, 'Quelle': 'Originalquelle ' + str(i)} for i in range(120)]
+        render_table(ui, rows, title='Historie', key='pagination', hide_index=True)
+        markup = ui.markdown.call_args.args[0]
+        self.assertIn('Originalquelle 100', markup)
+        self.assertIn('Originalquelle 119', markup)
+        self.assertNotIn('Originalquelle 99<', markup)
+        self.assertIn('Zeilen 101–120 von 120', ui.caption.call_args.args[0])
+        self.assertIs(ui.dataframe.call_args.args[0], rows)
+        self.assertEqual(ui.selectbox.call_args.kwargs['key'], 'pagination_page')
+
+    def test_all_columns_and_long_metadata_remain_accessible(self):
+        from unittest.mock import MagicMock
+        from dashboard_ui import render_table
+        ui = MagicMock()
+        rows = [{f'Feld {i}': 'Wert ' + str(i) for i in range(30)}]
+        rows[0]['Veröffentlichungsbeleg'] = 'Zeile eins\nZeile zwei'
+        render_table(ui, rows, key='wide')
+        markup = ui.markdown.call_args.args[0]
+        self.assertIn('Feld 29', markup)
+        self.assertIn('Wert 29', markup)
+        self.assertIn('Zeile eins<br>Zeile zwei', markup)
+        self.assertIn('tabindex="0"', markup)
+        self.assertIn('scope="col"', markup)
+        ui.selectbox.assert_not_called()
+
+    def test_real_streamlit_pagination_changes_view_without_reducing_export_data(self):
+        code = ("import streamlit as st\n"
+                "from dashboard_ui import render_table\n"
+                "rows = [{'Datensatz': i, 'Quelle': 'Originalquelle ' + str(i)} for i in range(120)]\n"
+                "render_table(st, rows, title='Historie', key='actual_pagination', hide_index=True)\n")
+        app = AppTest.from_string(code).run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(len(app.dataframe[0].value), 120)
+        app.selectbox[0].set_value(2).run()
+        self.assertEqual(len(app.exception), 0)
+        markup = next(item.value for item in app.markdown if 'fx-data-table' in item.value)
+        self.assertIn('Originalquelle 100', markup)
+        self.assertIn('Originalquelle 119', markup)
+        self.assertNotIn('Originalquelle 99<', markup)
+        self.assertEqual(len(app.dataframe[0].value), 120)
+
+    def test_empty_and_duplicate_column_names_do_not_fail(self):
+        import pandas as pd
+        from unittest.mock import MagicMock
+        from dashboard_ui import render_table
+        ui = MagicMock()
+        render_table(ui, [], key='empty')
+        self.assertIn('Keine Einträge', ui.markdown.call_args.args[0])
+        render_table(ui, pd.DataFrame([[0, 1]], columns=['Wert', 'Wert']), key='duplicates')
+        markup = ui.markdown.call_args.args[0]
+        self.assertIn('>0</th>', markup)
+        self.assertIn('>1</td>', markup)
+
+
 if __name__ == '__main__':
     unittest.main()

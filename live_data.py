@@ -1256,7 +1256,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR"):
             if item[label] != "—" and factor == "Inflation" and currency in ("EUR", "CHF"):
                 item[label] += " · HICP · EA21 fix" if currency == "EUR" else " · HICP"
         overview.append(item)
-    from dashboard_ui import render_overview
+    from dashboard_ui import render_overview, render_table
     render_overview(st, overview, rows, base, quote)
     with st.expander("Fundamentaldaten · Tabellenansicht und CSV-Export", expanded=False):
         st.dataframe(overview, hide_index=True, use_container_width=True)
@@ -1279,7 +1279,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR"):
                    "dieser Abgleich ändert keine Daten- oder Signal-Freigabe.")
         st.caption("Quellentermine können neue Veröffentlichungen oder bereits angekündigte wirksame Änderungen betreffen. "
                    "Die Aktualitätsprüfung kann früher fällig sein.")
-        st.dataframe(rows, hide_index=True, use_container_width=True)
+        render_table(st, rows, hide_index=True, use_container_width=True, title='Datenstatus und Quellen', key="fx_table_source_details")
         st.caption("This service uses API functions from e-Stat, however its contents are not guaranteed by government. "
                    "[e-Stat credit](https://www.e-stat.go.jp/api/en/api-info/credit/)")
         for factor, (title, table_id) in STATCAN_PRODUCTS.items():
@@ -1319,7 +1319,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR"):
             if reasons:
                 blocked.append({"Währung": currency, "Sperrgründe": "; ".join(reasons)})
         if blocked:
-            st.dataframe(blocked, hide_index=True, use_container_width=True)
+            render_table(st, blocked, hide_index=True, use_container_width=True, title='Sperrgründe je Währung', key="fx_table_currency_blocks")
         else:
             st.caption("Alle 40 Faktoren sind aktuell freigegeben.")
     if authorized:
@@ -1375,7 +1375,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR"):
                                       "Limit": "25 Anfragen/Tag (BLS API v1 ohne Registrierung)" if host == "api.bls.gov" else "Unbekannt",
                                       "Rücksetzung": "Unbekannt",
                                       "Nachweis": "BLS API FAQ; Restbudget nicht bestätigt" if host == "api.bls.gov" else "Lokal gezählte Abrufe; kein bestätigtes Anbieter-Restbudget"})
-            st.dataframe(provider_rows, hide_index=True, use_container_width=True)
+            render_table(st, provider_rows, hide_index=True, use_container_width=True, title='Anbieter & Kontingente', key="fx_table_provider_budget")
             st.caption("Die letzte Inhaltsmeldung kann aus einem früheren Lauf stammen und bezieht sich auf einen einzelnen Abruf. "
                        "Ohne gespeicherten Zeitpunkt bleibt ihr Alter unbekannt. Ein erfolgreicher HTTP-Abruf bestätigt keine gültigen Fachdaten.")
             st.caption("Anbieter-Reservierungen sind kumulativ und enthalten abgeschlossene sowie unbestätigte Versuche; "
