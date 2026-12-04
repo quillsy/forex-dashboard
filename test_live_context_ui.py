@@ -41,7 +41,8 @@ class LiveContextTests(unittest.TestCase):
         calls=[n for n in ast.walk(TREE) if isinstance(n,ast.Call) and isinstance(n.func,ast.Attribute) and n.func.attr=='metric'
                and n.args and isinstance(n.args[0],ast.Constant) and n.args[0].value in labels]
         self.assertEqual(len(calls),2)
-        ns={'st':Mock(),'vix':None,'global_regime':'Unbekannt'}
+        from dashboard_ui import plain_text
+        ns={'st':Mock(),'vix':None,'global_regime':'Unbekannt','plain_text':plain_text}
         for call in calls:
             exec(compile(ast.fix_missing_locations(ast.Module(body=[ast.Expr(value=call)],type_ignores=[])),'<ui-metric>','exec'),ns)
         self.assertEqual(ns['st'].metric.call_count,2)
