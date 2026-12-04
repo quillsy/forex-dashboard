@@ -738,7 +738,7 @@ class ActualLiveCOTUITests(unittest.TestCase):
                     and any(isinstance(item.context_expr, ast.Call)
                             and item.context_expr.args
                             and isinstance(item.context_expr.args[0], ast.Constant)
-                            and item.context_expr.args[0].value == "📅 COT-Status"
+                            and item.context_expr.args[0].value == "COT-Status"
                             for item in node.items)]
         self.assertEqual(len(sidebars), 1)
         exec(compile(ast.Module(body=sidebars, type_ignores=[]), "<cot-sidebar-ui>", "exec"), ns)

@@ -51,18 +51,18 @@ class UIRegressions(unittest.TestCase):
                     self.assertGreater(len(missing_trends), 0)
                     self.assertEqual(set(missing_trends), {'N/A'})
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
-                    self.assertNotIn('🔑 API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertNotIn('📝 Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
                     self.assertFalse(any('API / Datenquelle' in e.value.columns for e in app.dataframe))
                     app.sidebar.text_input[0].set_value('incorrect-operator-password-2026').run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
-                    self.assertNotIn('🔑 API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertNotIn('📝 Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
                     self.assertFalse(any('API / Datenquelle' in e.value.columns for e in app.dataframe))
                     app.sidebar.text_input[0].set_value('fixture-operator-password-2026').run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
-                    self.assertIn('🔑 API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertIn('📝 Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
+                    self.assertIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
                     self.assertEqual(sum('API / Datenquelle' in e.value.columns for e in app.dataframe), 1)
                     configuration = '\n'.join(element.value for element in app.sidebar.markdown)
                     self.assertIn('FRED_API_KEY: Konfiguriert; Verbindung ungeprüft', configuration)
@@ -70,8 +70,8 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
                     app.sidebar.text_input[0].set_value('').run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
-                    self.assertNotIn('🔑 API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertNotIn('📝 Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
                     self.assertFalse(any('API / Datenquelle' in e.value.columns for e in app.dataframe))
                     Path('.policy_rates_cache.json').write_text('{}')
                     app.sidebar.selectbox[1].set_value('USD').run()
@@ -275,7 +275,9 @@ class ApprovedTableTests(unittest.TestCase):
         self.assertIn('fx-unavailable', markup)
         self.assertIn('fx-table-status-warning', markup)
         self.assertEqual(rows, original)
-        self.assertIs(ui.dataframe.call_args.args[0], rows)
+        displayed = ui.dataframe.call_args.args[0]
+        self.assertEqual(displayed[0], {'Währung': 'USD', 'Wert': 0, 'Status': 'FRESH'})
+        self.assertEqual(displayed[1], {'Währung': 'EUR', 'Wert': None, 'Status': 'UNAVAILABLE'})
 
     def test_pagination_exposes_later_rows_and_retains_all_rows_for_tools(self):
         from unittest.mock import MagicMock
@@ -306,6 +308,27 @@ class ApprovedTableTests(unittest.TestCase):
         self.assertIn('tabindex="0"', markup)
         self.assertIn('scope="col"', markup)
         ui.selectbox.assert_not_called()
+
+    def test_plain_text_preserves_numbers_and_status_words(self):
+        from dashboard_ui import plain_text
+        self.assertEqual(plain_text('🟢 VERIFIED'), 'VERIFIED')
+        self.assertEqual(plain_text('🇯🇵 JPY'), 'JPY')
+        self.assertEqual(plain_text('Risk-Off 🛡️'), 'Risk-Off')
+        self.assertEqual(plain_text('0️⃣'), '0')
+        self.assertEqual(plain_text('−1.25 % → +0.00 %'), '−1.25 % → +0.00 %')
+        self.assertIsNone(plain_text(None))
+        self.assertEqual(plain_text(0), 0)
+
+    def test_native_copy_removes_emojis_without_mutating_categories_or_numbers(self):
+        import pandas as pd
+        from dashboard_ui import _native_table_data
+        original = pd.DataFrame({'Status': pd.Categorical(['🟢 FRESH', '🔴 UNAVAILABLE']),
+                                 'Wert': [0.0, -1.25]})
+        before = original.copy(deep=True)
+        displayed = _native_table_data(original)
+        self.assertEqual(displayed['Status'].tolist(), ['FRESH', 'UNAVAILABLE'])
+        self.assertEqual(displayed['Wert'].tolist(), [0.0, -1.25])
+        pd.testing.assert_frame_equal(original, before)
 
     def test_real_streamlit_pagination_changes_view_without_reducing_export_data(self):
         code = ("import streamlit as st\n"
