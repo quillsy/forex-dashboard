@@ -8237,7 +8237,7 @@ if not getattr(st, "_mock_mode", False):
                 plot_bgcolor='rgba(0,0,0,0)',
                 font=dict(family="Arial, Helvetica, sans-serif", color="#363b42" if st.context.theme.type == "light" else "#d9dde1", size=12),
                 xaxis=dict(showgrid=True, gridcolor='rgba(128,128,128,0.1)', zeroline=True, zerolinecolor='#4b5563'),
-                yaxis=dict(showgrid=False),
+                yaxis=dict(showgrid=False, tickangle=0),
                 height=340,
                 margin=dict(l=20, r=20, t=40, b=20)
             )
@@ -8433,7 +8433,7 @@ if not getattr(st, "_mock_mode", False):
             }
             
         df_rates_plot = pd.DataFrame([
-            {"Zentralbank": f"{curr} ({CURRENCIES[curr]['name']})", "Zinssatz": data["rate"],
+            {"Zentralbank": curr, "Zinssatz": data["rate"],
              "Change": data["bps_change"], "Quelle": data["source"]}
             for curr, data in rates_data.items()
         ])
@@ -8458,7 +8458,7 @@ if not getattr(st, "_mock_mode", False):
             paper_bgcolor='rgba(0,0,0,0)',
             plot_bgcolor='rgba(0,0,0,0)',
             font=dict(family="Arial, Helvetica, sans-serif", color="#363b42" if st.context.theme.type == "light" else "#d9dde1", size=12),
-            xaxis=dict(showgrid=False, linecolor="rgba(128,128,128,0.2)"),
+            xaxis=dict(showgrid=False, tickangle=0, linecolor="rgba(128,128,128,0.2)"),
             yaxis=dict(showgrid=True, gridcolor='rgba(128,128,128,0.12)', linecolor="rgba(128,128,128,0.2)"),
             height=300,
             margin=dict(l=10, r=10, t=40, b=10)
