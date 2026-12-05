@@ -1,4 +1,5 @@
 """Offline checks for USD BLS bulletin proof and FRED period gating."""
+from test_table_support import render_status_for_test
 import tempfile
 import unittest
 import os
@@ -339,8 +340,8 @@ class BlsBulletinTests(unittest.TestCase):
         data = {"completed_at": NOW.isoformat(), "currencies": {"USD": {"Arbeitsmarkt": record}}}
         with patch.object(live_data, "load", return_value=data), \
              patch.object(live_data, "now_utc", return_value=NOW):
-            live_data.render_status(st)
-        rows = st.dataframe.call_args_list[1].args[0]
+            render_status_for_test(st)
+        rows = st.table_inputs.call_args_list[1].args[0]
         labor = next(row for row in rows if row["Währung"] == "USD" and row["Faktor"] == "Arbeitsmarkt")
         self.assertEqual(labor["Veröffentlicht"],
                          state["embargo_ends_at"] + " (Embargo-Ende; Uploadzeit unbekannt)")
@@ -990,7 +991,7 @@ class BlsCollectorTests(unittest.TestCase):
         st = MagicMock()
         with patch.object(live_data, "load", return_value=self.last_dataset), \
              patch.object(live_data, "now_utc", return_value=NOW):
-            live_data.render_status(st)
+            render_status_for_test(st)
         captions = " ".join(str(call.args[0]) for call in st.caption.call_args_list)
         self.assertIn("BLS.gov cannot vouch for the data", captions)
         self.assertIn("BLS API Terms of Service", captions)
@@ -1086,8 +1087,8 @@ class BlsCollectorTests(unittest.TestCase):
             with patch.object(live_data, "load", return_value=data), \
                  patch.object(live_data, "now_utc", return_value=NOW), \
                  patch.object(live_data, "selected_live_directory", return_value=folder):
-                live_data.render_status(st, authorized=True)
-        provider_rows = st.dataframe.call_args_list[-1].args[0]
+                render_status_for_test(st, authorized=True)
+        provider_rows = st.table_inputs.call_args_list[-1].args[0]
         self.assertEqual(provider_rows[0]["Limit"], "25 Anfragen/Tag (BLS API v1 ohne Registrierung)")
         self.assertEqual(provider_rows[0]["Restkontingent"], "Unbekannt")
         captions = " ".join(str(call.args[0]) for call in st.caption.call_args_list)
@@ -1124,18 +1125,18 @@ class OperatorRequestStateDisplayTests(unittest.TestCase):
             with patch.object(live_data, "load", return_value=self.dataset() if data is None else data), \
                  patch.object(live_data, "now_utc", return_value=self.AT), \
                  patch.object(live_data, "selected_live_directory", return_value=folder):
-                live_data.render_status(st, authorized=authorized)
+                render_status_for_test(st, authorized=authorized)
         return st
 
     def row(self, **fields):
-        return self.render(provider=self.provider(**fields)).dataframe.call_args_list[-1].args[0][0]
+        return self.render(provider=self.provider(**fields)).table_inputs.call_args_list[-1].args[0][0]
 
     def captions(self, **kwargs):
         return " ".join(str(call.args[0]) for call in self.render(**kwargs).caption.call_args_list)
 
     def test_returned_http_error_is_local_completion_without_quota_confirmation(self):
         st = self.render()
-        row = st.dataframe.call_args_list[-1].args[0][0]
+        row = st.table_inputs.call_args_list[-1].args[0][0]
         self.assertEqual(row["Letzter Abrufstatus"], "HTTP_403")
         self.assertEqual(row["Heute lokal abgeschlossen (UTC)"], 1)
         self.assertEqual(row["Heute lokal reserviert (UTC)"], 1)
@@ -1153,7 +1154,7 @@ class OperatorRequestStateDisplayTests(unittest.TestCase):
         content_at = (self.AT - timedelta(hours=3)).isoformat()
         st = self.render(provider=self.provider(status='SUCCESS',
                          data_status='OFFICIAL_OUTAGE_PAGE', data_status_at=content_at))
-        row = st.dataframe.call_args_list[-1].args[0][0]
+        row = st.table_inputs.call_args_list[-1].args[0][0]
         self.assertEqual(row['Letzter Abrufstatus'], 'SUCCESS')
         self.assertEqual(row['Letzte Inhaltsmeldung'], 'OFFICIAL_OUTAGE_PAGE')
         self.assertEqual(row['Zeitpunkt der Inhaltsmeldung'], content_at)
@@ -1211,7 +1212,7 @@ class OperatorRequestStateDisplayTests(unittest.TestCase):
         legacy = self.provider()
         for field in ("requests_reserved_utc_day", "requests_uncertain_utc_day", "usage_complete", "prior_usage_uncertain"):
             legacy.pop(field)
-        row = self.render(provider=legacy).dataframe.call_args_list[-1].args[0][0]
+        row = self.render(provider=legacy).table_inputs.call_args_list[-1].args[0][0]
         self.assertEqual(row["Heute lokal abgeschlossen (UTC)"], 1)
         self.assertEqual(row["Heute lokal reserviert (UTC)"], "Unbekannt")
         self.assertEqual(row["Heute unbestätigt (UTC)"], "Unbekannt")
@@ -1224,7 +1225,7 @@ class OperatorRequestStateDisplayTests(unittest.TestCase):
     def test_malformed_provider_entry_has_unknown_daily_counts(self):
         for entry in ("INVALID", [], 1):
             with self.subTest(entry=entry):
-                row = self.render(provider=entry).dataframe.call_args_list[-1].args[0][0]
+                row = self.render(provider=entry).table_inputs.call_args_list[-1].args[0][0]
                 for column in self.DAILY_COLUMNS.values():
                     self.assertEqual(row[column], "Unbekannt")
                 self.assertEqual(row["Lokale Zählervollständigkeit"], "Unbekannt")

@@ -726,7 +726,10 @@ class ActualLiveCOTUITests(unittest.TestCase):
             ns["load_live_manual_cot"].side_effect = ValueError("PRIVATE_PATH_MUST_NOT_LEAK")
         rows = ns["get_live_cot_rows"](NOW)
         ui = MagicMock()
-        from dashboard_ui import render_table
+        from dashboard_ui import render_table as real_render_table
+        def render_table(target, data, **options):
+            target.table_inputs(data)
+            return real_render_table(target, data, **options)
         ns.update(st=ui, cot_live_rows=None, get_live_cot_rows=Mock(return_value=rows), render_table=render_table)
         assignments = [node for node in ast.walk(TREE) if isinstance(node, ast.Assign)
                        and any(isinstance(target, ast.Name) and target.id == "cot_live_rows"
@@ -755,8 +758,8 @@ class ActualLiveCOTUITests(unittest.TestCase):
         ns["get_live_cot_rows"].assert_called_once_with()
         ns["get_cot_signal"].assert_not_called()
         ns["get_latest_cot_percentile"].assert_not_called()
-        self.assertEqual(ui.dataframe.call_count, 2)
-        displayed = [call.args[0] for call in ui.dataframe.call_args_list]
+        self.assertEqual(ui.table_inputs.call_count, 2)
+        displayed = [call.args[0] for call in ui.table_inputs.call_args_list]
         for table in displayed:
             self.assertIsInstance(table, pd.DataFrame)
             self.assertEqual(len(table), 8)

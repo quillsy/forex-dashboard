@@ -1,4 +1,5 @@
 import os
+from test_table_support import render_status_for_test
 import subprocess
 import tempfile
 import unittest
@@ -135,8 +136,9 @@ class CheckoutRevisionTests(unittest.TestCase):
             ui = MagicMock()
             with patch.object(live, "load", return_value=data), \
                  patch.object(live, "checkout_revision", return_value=revision):
-                live.render_status(ui)
-            displays.append(ui.dataframe.call_args_list)
+                render_status_for_test(ui)
+            self.assertGreaterEqual(ui.table_inputs.call_count, 3)
+            displays.append(ui.table_inputs.call_args_list)
             captions = "\n".join(call.args[0] for call in ui.caption.call_args_list)
             self.assertIn("kein Nachweis des bereits geladenen Prozesscodes", captions)
             self.assertIn("ändert keine Daten- oder Signal-Freigabe", captions)
