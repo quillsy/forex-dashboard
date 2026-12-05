@@ -8327,7 +8327,7 @@ if not getattr(st, "_mock_mode", False):
             if use_live_core_cache():
                 observations = {factor: live_core_observation_for_display(details_f, factor)
                                 for factor in CORE_FACTOR_WEIGHTS}
-                st.caption("Gesperrte Live-Werte bleiben ausgeblendet. Quelle und Bezugsdatum dienen nur der Diagnose; der Sperrgrund steht in der Statusspalte.")
+                st.caption("Gesperrte Live-Werte bleiben ausgeblendet. Quelle und Bezugsdatum dienen nur der Diagnose; der Sperrgrund steht in der Statusangabe.")
             rate_val = observations.get("Geldpolitik", {}).get("policy_rate")
             y2_val = observations.get("Geldpolitik", {}).get("yield_2y")
             cpi_val = observations.get("Inflation", {}).get("value")
@@ -8835,7 +8835,7 @@ if not getattr(st, "_mock_mode", False):
                     c_rows = [currency_snapshot_history_row(s_id, s)
                               for s_id, s in curr_snapshots.items()]
                     df_c_hist = pd.DataFrame(c_rows).sort_values("Datum", ascending=False)
-                    render_table(st, df_c_hist, hide_index=True, use_container_width=True, title='Währungsstände', key="fx_table_currency_history")
+                    render_table(st, df_c_hist, hide_index=True, use_container_width=True, title='Währungsstände', key="fx_table_currency_history", primary_columns=("Währung", "BASE CORE"))
                 else:
                     st.info("Noch keine Einzelwährungs-Snapshots vorhanden.")
                     
@@ -8863,7 +8863,7 @@ if not getattr(st, "_mock_mode", False):
                             "Return 20D": f"{ret20:+.2f}%" if ret20 is not None else "N/A" if s.get("outcome_status") == "INVALID" else "Pending"
                         })
                     df_eval = pd.DataFrame(eval_rows).sort_values("Datum", ascending=False)
-                    render_table(st, df_eval, hide_index=True, use_container_width=True, title='Paarergebnisse', key="fx_table_pair_history")
+                    render_table(st, df_eval, hide_index=True, use_container_width=True, title='Paarergebnisse', key="fx_table_pair_history", primary_columns=("FX-Paar", "Signal"))
                 else:
                     st.info("Noch keine Paar-Snapshots vorhanden.")
                     

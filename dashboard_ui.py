@@ -125,26 +125,6 @@ def render_csv(ui, data, *, key):
                        mime='text/csv', key=key + '_csv', on_click='ignore')
 
 
-def _column_width(column, numeric):
-    import re
-    name = str(column)
-    if name in ('Währung', 'Currency'):
-        return 160
-    if numeric:
-        return 140
-    if re.search(r'grund|hinweis|warnung|beleg|datensatz|herkunft|nachweis', name, re.I):
-        return 380
-    if re.search(r'quelle|source|instrument|messzeitraum', name, re.I):
-        return 280
-    if re.search(r'datum|date|periode|geprüft|abruf|veröffentlicht|wirksam|entscheidung', name, re.I):
-        return 220
-    return 200
-
-
-def _fixed_cell(inner, full_text):
-    return '<div class="fx-fixed-cell" title="' + escape(full_text, quote=True) + '">' + inner + '</div>'
-
-
 def _record_markup(shown, columns, displayed, aliases, title):
     """Readable records: the key value stays beside its label, with wrapping facts."""
     records = []
@@ -166,14 +146,17 @@ def _record_markup(shown, columns, displayed, aliases, title):
             + (''.join(records) or '<p>Keine Einträge vorhanden.</p>') + '</section>')
 
 
-def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, layout="table", **options):
-    """Fixed read-only layout; no spreadsheet grid or size settings are exposed."""
+def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, layout="records", primary_columns=None, **options):
+    """Responsive read-only records, with complete original details and exports."""
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
-    if layout not in ("table", "records"):
+    if layout != "records":
         raise ValueError("Invalid presentation layout")
     columns = list(frame.columns)
     displayed = list(range(len(columns))) if display_columns is None else list(display_columns)
+    if primary_columns is not None:
+        primary = [columns.index(name) for name in primary_columns]
+        displayed = primary + [index for index in displayed if index not in primary]
     if any(type(index) is not int or not 0 <= index < len(columns) for index in displayed):
         raise ValueError('Invalid presentation column index')
     aliases = {'Aktueller Live-Zins': 'Live-Zins', 'Currency': 'Währung', 'Central Bank': 'Zentralbank', 'Policy Instrument': 'Zinsinstrument',
@@ -200,31 +183,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
             page = 0
     start = page * page_size
     shown = view.iloc[start:start + page_size]
-    if layout == "records":
-        ui.markdown(_record_markup(shown, columns, displayed, aliases, title), unsafe_allow_html=True)
-    else:
-        numeric = [_numeric_table_column(frame, i) for i in range(len(columns))]
-        widths = [_column_width(columns[i], numeric[i]) for i in displayed]
-        colgroup = '<colgroup>' + ''.join('<col style="width:' + str(width) + 'px">' for width in widths) + '</colgroup>'
-        headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + ' title="' + escape(str(columns[i]), quote=True) + '">'
-                           + escape(aliases.get(str(columns[i]), str(columns[i]))) + '</th>' for i in displayed)
-        body = []
-        for row in shown.itertuples(index=False, name=None):
-            cells = []
-            for position, index in enumerate(displayed):
-                column, value = columns[index], row[index]
-                tag = 'th' if position == 0 else 'td'
-                attrs = ' scope="row"' if position == 0 else ''
-                if numeric[index]:
-                    attrs += ' class="fx-number"'
-                cells.append('<' + tag + attrs + '>' + _fixed_cell(_table_cell(value, column), _table_text(value)) + '</' + tag + '>')
-            body.append('<tr>' + ''.join(cells) + '</tr>')
-        if not body:
-            body.append('<tr><td colspan="' + str(max(1, len(displayed))) + '"><div class="fx-fixed-cell">Keine Einträge vorhanden.</div></td></tr>')
-        ui.markdown('<div class="fx-data-table-wrap" role="region" tabindex="0" aria-label="' + escape(title, quote=True)
-                    + '"><table class="fx-data-table' + (' fx-compact-table' if display_columns is not None else '') + '" style="width:' + str(sum(widths) or 400) + 'px"><caption class="fx-sr-only">' + escape(title)
-                    + '</caption>' + colgroup + '<thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
-                    unsafe_allow_html=True)
+    ui.markdown(_record_markup(shown, columns, displayed, aliases, title), unsafe_allow_html=True)
     if len(view) > page_size or query.strip():
         ui.caption(f'Zeilen {start + 1 if len(view) else 0}–{min(start + page_size, len(view))} von {len(view)} · {len(frame)} insgesamt. CSV enthält alle Daten.')
     if display_columns is not None:
@@ -278,46 +237,49 @@ def render_overview(ui, overview, rows, base, quote):
     columns = [('Geldpolitik', '2J-Rendite (%)'), ('Inflation', 'Inflation (% zum Vorjahr)'),
                ('Arbeitsmarkt', 'Arbeitslosenquote (%)'), ('PMI', 'PMI (Index)'),
                ('GDP', 'Reales GDP (% zum Vorjahr)')]
-    headings = ['Währung', '2J (%)', 'Inflation YoY (%)', 'Arbeitsmarkt (%)', 'PMI', 'BIP YoY (%)', 'Faktoren', 'CORE-Abdeckung']
-    heading_labels = {'Arbeitsmarkt (%)': 'Arbeitslos (%)', 'CORE-Abdeckung': 'CORE (%)'}
     body = []
     coverage = {}
+    labels = {'Geldpolitik': '2J-Rendite (%)', 'Inflation': 'Inflation YoY (%)',
+              'Arbeitsmarkt': 'Arbeitslosenquote (%)', 'PMI': 'PMI (Index)', 'GDP': 'BIP YoY (%)'}
     for item in overview:
         currency = item['Währung']
         coverage[currency] = item['Gewichtete CORE-Abdeckung']
-        cells = ['<th scope="row">' + _fixed_cell(_table_cell(currency, 'Währung'), currency) + '</th>']
+        facts = []
         for factor, label in columns:
             value = item[label]
             row = next(r for r in rows if r['Währung'] == currency and r['Faktor'] == factor)
             if value == '—':
-                cells.append('<td class="fx-unavailable">' + _fixed_cell('—<small>Gesperrt</small>', 'Gesperrt') + '</td>')
+                content = '<span class="fx-unavailable">—</span><small>Gesperrt</small>'
             else:
                 number, _, period = value.partition(' · ')
                 provisional = row['Veröffentlichungsstatus'] == 'Amtlich vorläufig'
                 state = 'fx-provisional' if provisional else 'fx-verified'
                 status = 'Amtlich vorläufig' if provisional else 'Geprüft'
                 marker = '<span class="fx-provisional"> vorl.</span>' if provisional else ''
-                cells.append('<td>' + _fixed_cell(f'{escape(number)}{marker}<small class="{state}">'
-                             f'{escape(period)}<span class="fx-sr-only"> · {status}</span></small>', value + ' · ' + status) + '</td>')
-        cells.append('<td class="fx-count">' + _fixed_cell(escape(item['Faktoren']), item['Faktoren']) + '</td>')
-        cells.append('<td class="fx-coverage">' + _fixed_cell(escape(item['Gewichtete CORE-Abdeckung']), item['Gewichtete CORE-Abdeckung']) + '</td>')
-        selected = ' class="fx-selected"' if currency in (base, quote) else ''
-        body.append('<tr' + selected + '>' + ''.join(cells) + '</tr>')
+                content = (escape(number) + marker + '<small class="' + state + '">'
+                           + escape(period) + '<span class="fx-sr-only"> · ' + status + '</span></small>')
+            facts.append('<div><dt>' + escape(labels[factor]) + '</dt><dd>' + content + '</dd></div>')
+        selected = ' fx-selected' if currency in (base, quote) else ''
+        heading = ('<h4>' + escape(currency) + '<small>' + escape(CURRENCY_NAMES.get(currency, currency))
+                   + ' · ' + escape(item['Faktoren']) + ' Faktoren</small></h4>')
+        primary = ('<div class="fx-record-primary"><span>CORE-Abdeckung</span><strong>'
+                   + escape(item['Gewichtete CORE-Abdeckung']) + '</strong></div>')
+        body.append('<article class="fx-record' + selected + '"><header>' + heading + primary
+                    + '</header><dl class="fx-record-facts">' + ''.join(facts) + '</dl></article>')
     reasons = []
     for currency in (base, quote):
         missing = [row['Faktor'] for row in rows if row['Währung'] == currency and row['Status'] != 'Verfügbar']
         reasons.append(f'<p><strong>{escape(currency)}</strong> {escape(", ".join(missing) or "Vollständig geprüft")}</p>')
     complete = base != quote and coverage.get(base) == coverage.get(quote) == '100%'
     pair_label = 'Daten vollständig' if complete else 'Signal gesperrt'
-    table = ('<div class="fx-table-wrap" role="region" aria-label="Fundamentaldaten" tabindex="0"><table class="fx-table"><colgroup><col style="width:120px"><col style="width:75px"><col style="width:105px"><col style="width:100px"><col style="width:60px"><col style="width:95px"><col style="width:65px"><col style="width:100px"></colgroup><thead><tr>'
-             + ''.join(f'<th scope="col" title="{escape(label, quote=True)}">{escape(heading_labels.get(label, label))}</th>' for label in headings)
-             + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>')
+    records = ('<section class="fx-record-list fx-overview" aria-label="Fundamentaldaten">'
+               + ''.join(body) + '</section>')
     ui.markdown('<div class="fx-summary"><div><label>Geprüfte Faktoren</label>'
                 f'<strong class="fx-good">{available}<small> / 40</small></strong></div>'
                 f'<div><label>Gesperrte Faktoren</label><strong class="fx-amber">{40 - available}</strong></div>'
                 '<div><label>Universum</label><strong>8<small> Währungen</small></strong></div>'
                 '<div><label>Paarfreigabe</label><p>100 % je Währung erforderlich</p></div></div>'
-                '<div class="fx-workspace"><section><div class="fx-section-title">Fundamentaldaten</div>' + table
+                '<div class="fx-workspace"><section><div class="fx-section-title">Fundamentaldaten</div>' + records
                 + '<p class="fx-note">Wert · Referenzperiode. Abdeckung ist keine Trefferwahrscheinlichkeit.</p></section>'
                 '<aside class="fx-pair"><div class="fx-eyebrow">Paaranalyse</div>'
                 f'<div class="fx-pair-title">{escape(base)} <span>/</span> {escape(quote)}</div>'
@@ -513,54 +475,6 @@ button {
 .fx-section-title {
     font-size:.79rem;
     margin:5px 0 19px
-}
-.fx-table-wrap {
-    overflow-x:auto
-}
-.fx-table {
-    width:100%;
-    border:0!important;
-    border-collapse:collapse;
-    font-size:.77rem;
-    font-variant-numeric:tabular-nums
-}
-.fx-table th {
-    border:0;
-    border-bottom:1px solid var(--fx-line);
-    text-align:right;
-    font-size:.62rem;
-    letter-spacing:.3px;
-    font-weight:400;
-    color:var(--fx-muted);
-    padding:10px 9px;
-    white-space:nowrap
-}
-.fx-table th:first-child {
-    text-align:left;
-    padding-left:0
-}
-.fx-table td {
-    border:0;
-    border-bottom:1px solid var(--fx-line);
-    text-align:right;
-    padding:12px 9px;
-    min-width:96px
-}
-.fx-table tbody th {
-    font-size:.76rem;
-    font-weight:600;
-    color:var(--fx-text)
-}
-.fx-table small {
-    display:block;
-    font-size:.65rem;
-    line-height:1.5;
-    margin-top:5px;
-    max-width:150px
-}
-.fx-table .fx-count {
-    color:var(--fx-muted);
-    font-size:.66rem
 }
 .fx-coverage {
     color:var(--fx-text)
@@ -781,35 +695,7 @@ h1 {
     .fx-bias { padding:15px!important; }
 }
 
-/* Fixed editorial tables: no spreadsheet grid or resize controls. */
-.fx-data-table-wrap,.fx-table-wrap {
-    width:100%; overflow-x:auto; overflow-y:hidden;
-    border:0; border-radius:0; padding:0; margin:.2rem 0 .4rem;
-}
-.fx-data-table,.fx-table {
-    table-layout:fixed; min-width:100%; border:0!important;
-    border-collapse:separate; border-spacing:0;
-    font-size:.78rem; font-variant-numeric:tabular-nums;
-}
-.fx-table { width:720px; }
-.fx-data-table thead th,.fx-table thead th {
-    height:48px; box-sizing:border-box; text-align:left; font-size:.65rem;
-    font-weight:400; letter-spacing:.2px; color:var(--fx-muted);
-    border:0; border-bottom:1px solid var(--fx-table-line,var(--fx-line));
-    padding:10px 12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
-}
-.fx-data-table tbody td,.fx-data-table tbody th,.fx-table tbody td,.fx-table tbody th {
-    height:72px; box-sizing:border-box; text-align:left; vertical-align:middle;
-    font-weight:400; padding:12px; border:0;
-    border-bottom:1px solid var(--fx-table-line,var(--fx-line));
-    min-width:0; max-width:none; color:var(--fx-text);
-}
-.fx-table thead th { padding-left:6px; padding-right:6px; font-size:.61rem; }
-.fx-table tbody td,.fx-table tbody th { padding-left:6px; padding-right:6px; }
-.fx-fixed-cell { height:44px; max-height:44px; overflow:hidden; line-height:22px; overflow-wrap:anywhere; }
-.fx-data-table tbody tr:hover { background:var(--fx-surface); }
-.fx-data-table .fx-number,.fx-table thead th:not(:first-child),.fx-table tbody td { text-align:right; }
-.fx-data-table small,.fx-table small { display:block; font-size:.65rem; line-height:20px; color:var(--fx-muted); margin:0; font-weight:400; max-width:none; }
+/* Read-only data records: wrap facts and retain complete text at every width. */
 .fx-currency-code { font-size:.77rem; letter-spacing:.5px; font-weight:600; }
 .fx-table-status { display:inline-block; padding:1px 7px; border-radius:3px; font-size:.65rem; line-height:20px; color:var(--fx-muted); background:var(--fx-surface); }
 .fx-table-status-good { color:var(--fx-good); background:color-mix(in srgb,var(--fx-good) 8%,transparent); }
@@ -830,16 +716,24 @@ h1 {
 .fx-record-facts dd { font-size:.78rem; line-height:1.65; margin:0; overflow-wrap:anywhere; }
 .fx-record .fx-table-status { white-space:normal; }
 @media(max-width:640px) { .fx-record { padding:14px; } .fx-record-facts { gap:12px; } }
-.fx-compact-table { width:100%!important; }
-.fx-compact-table col { width:50%!important; }
-.fx-compact-table tbody td,.fx-compact-table tbody th,.fx-compact-table thead th { padding-left:6px; padding-right:6px; }
-.fx-compact-table .fx-currency-code + small { display:none; }
-.fx-row-details { display:grid; grid-template-columns:180px minmax(0,1fr); gap:0 24px; font-size:.78rem; }
+.fx-overview .fx-record-facts { grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr)); gap:16px; }
+.fx-overview dd { font-size:1rem; font-variant-numeric:tabular-nums; }
+.fx-overview dd small { display:block; font-size:.65rem; line-height:1.6; color:var(--fx-muted); }
+[data-testid="stSidebar"] .fx-record { padding:10px; }
+[data-testid="stSidebar"] .fx-record header { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:6px; }
+[data-testid="stSidebar"] .fx-record h4 { font-size:.73rem; }
+[data-testid="stSidebar"] .fx-record h4 small { display:none; }
+[data-testid="stSidebar"] .fx-record-primary strong { font-size:.9rem; }
+[data-testid="stSidebar"] .fx-record-primary > span { font-size:.6rem; overflow-wrap:anywhere; }
+[data-testid="stMetricValue"], [data-testid="stMetricLabel"] p { white-space:normal!important; overflow-wrap:anywhere; overflow:visible; text-overflow:clip; }
+[data-testid="stMarkdownContainer"] code, [data-testid="stMarkdownContainer"] pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+.fx-row-details { min-width:0; width:100%; display:grid; grid-template-columns:180px minmax(0,1fr); gap:0 24px; font-size:.78rem; }
 .fx-row-details dt,.fx-row-details dd { margin:0; padding:12px 0; border-bottom:1px solid var(--fx-line); line-height:1.7; overflow-wrap:anywhere; white-space:pre-wrap; }
 .fx-row-details dt { color:var(--fx-muted); font-weight:400; }
 .fx-workspace { grid-template-columns:minmax(0,1fr); }
 .fx-pair { border-left:0; border-top:1px solid var(--fx-line); padding:20px 0 0; }
 .fx-pair-title { margin:12px 0; }
+[data-testid="stSidebar"] .fx-row-details { grid-template-columns:minmax(0,1fr); }
 @media(max-width:640px) {
     .fx-row-details { grid-template-columns:minmax(0,1fr); }
     .fx-row-details dt { border:0; padding-bottom:0; }
