@@ -664,6 +664,13 @@ h1 {
 }
 [data-testid="stPlotlyChart"] [data-testid="stElementToolbar"],
 [data-testid="stPlotlyChart"] .modebar { display:none!important; }
+/* Center multi-line hover text inside either left- or right-facing labels. */
+[data-testid="stPlotlyChart"] .hovertext .nums[text-anchor="start"] {
+    text-anchor:middle!important; transform-box:fill-box; transform:translateX(50%);
+}
+[data-testid="stPlotlyChart"] .hovertext .nums[text-anchor="end"] {
+    text-anchor:middle!important; transform-box:fill-box; transform:translateX(-50%);
+}
 [data-testid="stPlotlyChart"] {
     border:0; border-radius:0; padding:0; background:transparent;
 }
