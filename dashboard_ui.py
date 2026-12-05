@@ -202,6 +202,20 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
             ui.markdown('<dl class="fx-row-details">' + details + '</dl>', unsafe_allow_html=True)
 
 
+def render_chart(ui, figure, **options):
+    """Keep chart values/hover provenance, locking zoom, pan and legend changes."""
+    import plotly.graph_objects as go
+    display = go.Figure(figure)
+    display.update_layout(dragmode=False, legend=dict(itemclick=False, itemdoubleclick=False))
+    display.update_xaxes(fixedrange=True)
+    display.update_yaxes(fixedrange=True)
+    display.update_traces(cliponaxis=False, selector={'type': 'bar'})
+    config = dict(options.pop('config', {}) or {})
+    config.update(displayModeBar=False, scrollZoom=False, doubleClick=False,
+                  editable=False, displaylogo=False, showTips=False, responsive=True)
+    return ui.plotly_chart(display, config=config, **options)
+
+
 def theme_url(url, mode):
     """Use Streamlit's supported embedded theme preference on the same origin."""
     parts = urlsplit(url if isinstance(url, str) else "/")
@@ -376,9 +390,10 @@ h3 {
 button {
     border-radius:4px!important
 }
-[data-testid="stExpander"] {
-    border-color:var(--fx-line)!important;
-    border-radius:3px!important
+[data-testid="stExpander"] > details {
+    border:0!important;
+    border-bottom:1px solid var(--fx-line)!important;
+    border-radius:0!important
 }
 
 .fx-topbar {
@@ -636,20 +651,21 @@ h1 {
     font-size:.74rem; line-height:1.65;
 }
 [data-testid="stMetric"] {
-    border:1px solid var(--fx-line); border-radius:4px;
-    background:var(--fx-surface); padding:14px 16px; height:100%;
+    border:0; border-bottom:1px solid var(--fx-line); border-radius:0;
+    background:transparent; padding:14px 0; height:100%;
 }
 [data-testid="stMetricLabel"] { font-size:.71rem; }
 [data-testid="stMetricValue"] { letter-spacing:-.5px; }
 [role="tabpanel"] [data-testid="stMetricValue"] p { font-size:1.45rem!important; font-weight:400; }
 [role="tabpanel"] [data-testid="stMetricLabel"] p { font-size:.71rem!important; }
-[data-testid="stMetricValue"] > div { white-space:normal; overflow-wrap:anywhere; }
+[data-testid="stMetricValue"] > div, [data-testid="stMetricValue"] p { display:block!important; min-width:0!important; max-width:100%!important; white-space:normal!important; overflow-wrap:anywhere!important; overflow:visible!important; text-overflow:clip!important; -webkit-line-clamp:unset!important; }
 [data-testid="stDataFrame"], [data-testid="stTable"] {
     border:1px solid var(--fx-line); border-radius:4px;
 }
+[data-testid="stPlotlyChart"] [data-testid="stElementToolbar"],
+[data-testid="stPlotlyChart"] .modebar { display:none!important; }
 [data-testid="stPlotlyChart"] {
-    border:1px solid var(--fx-line); border-radius:4px;
-    padding:.3rem; background:var(--fx-surface);
+    border:0; border-radius:0; padding:0; background:transparent;
 }
 [data-testid="stSelectbox"] label, [data-testid="stMultiSelect"] label,
 [data-testid="stTextInput"] label, [data-testid="stNumberInput"] label {
@@ -666,9 +682,9 @@ h1 {
 [data-testid="stDownloadButton"] button:hover:enabled {
     color:var(--fx-text); border-color:currentColor;
 }
-[data-testid="stExpander"] summary { padding:.7rem .85rem; }
+[data-testid="stExpander"] summary { padding:.7rem 0; }
 [data-testid="stExpander"] summary p { font-size:.77rem; }
-[data-testid="stAlert"] { border:1px solid var(--fx-line); }
+[data-testid="stAlert"] { border:0; border-left:2px solid currentColor; border-radius:0; }
 [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p,
 [data-testid="stSidebar"] label { font-size:.75rem; }
 [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
@@ -679,7 +695,7 @@ h1 {
     font-size:.7rem!important; color:var(--fx-muted);
     margin-top:.8rem;
 }
-.fx-bias { margin:.6rem 0 1rem!important; }
+.fx-bias { margin:.6rem 0 1rem!important; border:0!important; border-bottom:1px solid var(--fx-line)!important; border-radius:0!important; background:transparent!important; padding:18px 0!important; }
 .fx-bias h2 { font-size:1.2rem!important; }
 @media(max-width:900px) {
     [role="tabpanel"] [data-testid="stHorizontalBlock"] {
@@ -690,9 +706,9 @@ h1 {
     }
 }
 @media(max-width:640px) {
-    [data-testid="stMetric"] { padding:12px; }
+    [data-testid="stMetric"] { padding:12px 0; }
     [role="tabpanel"] h2 { font-size:1.2rem!important; }
-    .fx-bias { padding:15px!important; }
+    .fx-bias { padding:15px 0!important; }
 }
 
 /* Read-only data records: wrap facts and retain complete text at every width. */
@@ -702,24 +718,26 @@ h1 {
 .fx-table-status-warning { color:var(--fx-amber); background:color-mix(in srgb,var(--fx-amber) 8%,transparent); }
 .fx-table-status-error { color:var(--fx-red); background:color-mix(in srgb,var(--fx-red) 8%,transparent); }
 .fx-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
-.fx-record-list { width:100%; min-width:0; display:grid; gap:12px; margin:12px 0; }
-.fx-record { min-width:0; border:1px solid var(--fx-line); border-radius:4px; padding:18px 20px; }
+.fx-record-list { width:100%; min-width:0; display:grid; gap:0; margin:12px 0; }
+.fx-record { min-width:0; border:0; border-bottom:1px solid var(--fx-line); border-radius:0; padding:20px 0; background:transparent; }
+.fx-record.fx-selected { background:transparent; }
+.fx-record.fx-selected h4 { font-weight:600; }
 .fx-record header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px 24px; min-height:42px; }
 .fx-record h4 { flex:1 1 200px; min-width:0; margin:0; padding:0; font-size:.86rem; font-weight:500; overflow-wrap:anywhere; }
 .fx-record h4 small { display:block; font-size:.7rem; font-weight:400; color:var(--fx-muted); margin-top:3px; }
 .fx-record-primary { flex:0 1 auto; min-width:0; text-align:right; }
 .fx-record-primary > span { display:block; color:var(--fx-muted); font-size:.63rem; margin-bottom:4px; }
 .fx-record-primary strong { display:block; font-size:1.2rem; font-weight:500; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
-.fx-record-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:16px 24px; margin:16px 0 0; padding-top:14px; border-top:1px solid var(--fx-line); }
+.fx-record-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:14px 24px; margin:12px 0 0; padding-top:0; border-top:0; }
 .fx-record-facts > div { min-width:0; }
 .fx-record-facts dt { color:var(--fx-muted); font-size:.63rem; font-weight:400; margin:0 0 5px; }
 .fx-record-facts dd { font-size:.78rem; line-height:1.65; margin:0; overflow-wrap:anywhere; }
 .fx-record .fx-table-status { white-space:normal; }
-@media(max-width:640px) { .fx-record { padding:14px; } .fx-record-facts { gap:12px; } }
+@media(max-width:640px) { .fx-record { padding:18px 0; } .fx-record-facts { gap:12px; } }
 .fx-overview .fx-record-facts { grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr)); gap:16px; }
 .fx-overview dd { font-size:1rem; font-variant-numeric:tabular-nums; }
 .fx-overview dd small { display:block; font-size:.65rem; line-height:1.6; color:var(--fx-muted); }
-[data-testid="stSidebar"] .fx-record { padding:10px; }
+[data-testid="stSidebar"] .fx-record { padding:10px 0; }
 [data-testid="stSidebar"] .fx-record header { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:6px; }
 [data-testid="stSidebar"] .fx-record h4 { font-size:.73rem; }
 [data-testid="stSidebar"] .fx-record h4 small { display:none; }

@@ -118,7 +118,7 @@ class LiveContextTests(unittest.TestCase):
                    and isinstance(node.value.args[0], ast.Constant)
                    and node.value.args[0].value == 'Renditen & Laufzeiten')
         figure, bar, ui = Mock(), Mock(), Mock()
-        ns = {'pd': pd, 'st': ui, 'go': SimpleNamespace(Figure=Mock(return_value=figure), Bar=bar),
+        ns = {'pd': pd, 'st': ui, 'render_chart': Mock(), 'go': SimpleNamespace(Figure=Mock(return_value=figure), Bar=bar),
               'CURRENCIES': {'USD': {'wb_code': 'USA', 'name': 'US Dollar'},
                              'JPY': {'wb_code': 'JPN', 'name': 'Japanese Yen'}},
               'get_country_rate': lambda code, *args, **kwargs: (
