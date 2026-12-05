@@ -145,6 +145,8 @@ class LiveContextTests(unittest.TestCase):
         ui.warning.assert_not_called()
         self.assertEqual(figure.update_layout.call_args.kwargs['title'], '<b>Zentralbank-Leitzinsen der G8</b>')
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['Federal Reserve', 'UNAVAILABLE'])
+        self.assertEqual(list(bar.call_args.kwargs['x']), ['USD', 'JPY'])
+        self.assertEqual(figure.update_layout.call_args.kwargs['xaxis']['tickangle'], 0)
 
 
 if __name__=='__main__':unittest.main()
