@@ -145,12 +145,15 @@ def _fixed_cell(inner, full_text):
     return '<div class="fx-fixed-cell" title="' + escape(full_text, quote=True) + '">' + inner + '</div>'
 
 
-def render_table(ui, data, *, title='Datentabelle', key, page_size=12, **options):
+def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, **options):
     """Fixed read-only layout; no spreadsheet grid or size settings are exposed."""
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
     columns = list(frame.columns)
-    aliases = {'Currency': 'Währung', 'Central Bank': 'Zentralbank', 'Policy Instrument': 'Zinsinstrument',
+    displayed = list(range(len(columns))) if display_columns is None else list(display_columns)
+    if any(type(index) is not int or not 0 <= index < len(columns) for index in displayed):
+        raise ValueError('Invalid presentation column index')
+    aliases = {'Aktueller Live-Zins': 'Live-Zins', 'Currency': 'Währung', 'Central Bank': 'Zentralbank', 'Policy Instrument': 'Zinsinstrument',
                'Previous Rate': 'Vorheriger Zins', 'Rate Effective': 'Wirksam ab',
                'Last Decision': 'Letzte Entscheidung', 'Verification Status': 'Verifikationsstatus',
                'Last Verified': 'Zuletzt geprüft', 'Source': 'Quelle', 'Freshness': 'Aktualität',
@@ -175,28 +178,31 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, **options
     start = page * page_size
     shown = view.iloc[start:start + page_size]
     numeric = [_numeric_table_column(frame, i) for i in range(len(columns))]
-    widths = [_column_width(column, numeric[i]) for i, column in enumerate(columns)]
+    widths = [_column_width(columns[i], numeric[i]) for i in displayed]
     colgroup = '<colgroup>' + ''.join('<col style="width:' + str(width) + 'px">' for width in widths) + '</colgroup>'
-    headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + '>'
-                       + escape(aliases.get(str(column), str(column))) + '</th>' for i, column in enumerate(columns))
+    headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + ' title="' + escape(str(columns[i]), quote=True) + '">'
+                       + escape(aliases.get(str(columns[i]), str(columns[i]))) + '</th>' for i in displayed)
     body = []
     for row in shown.itertuples(index=False, name=None):
         cells = []
-        for index, (column, value) in enumerate(zip(columns, row)):
-            tag = 'th' if index == 0 else 'td'
-            attrs = ' scope="row"' if index == 0 else ''
+        for position, index in enumerate(displayed):
+            column, value = columns[index], row[index]
+            tag = 'th' if position == 0 else 'td'
+            attrs = ' scope="row"' if position == 0 else ''
             if numeric[index]:
                 attrs += ' class="fx-number"'
             cells.append('<' + tag + attrs + '>' + _fixed_cell(_table_cell(value, column), _table_text(value)) + '</' + tag + '>')
         body.append('<tr>' + ''.join(cells) + '</tr>')
     if not body:
-        body.append('<tr><td colspan="' + str(max(1, len(columns))) + '"><div class="fx-fixed-cell">Keine Einträge vorhanden.</div></td></tr>')
+        body.append('<tr><td colspan="' + str(max(1, len(displayed))) + '"><div class="fx-fixed-cell">Keine Einträge vorhanden.</div></td></tr>')
     ui.markdown('<div class="fx-data-table-wrap" role="region" tabindex="0" aria-label="' + escape(title, quote=True)
-                + '"><table class="fx-data-table" style="width:' + str(sum(widths) or 400) + 'px"><caption class="fx-sr-only">' + escape(title)
+                + '"><table class="fx-data-table' + (' fx-compact-table' if display_columns is not None else '') + '" style="width:' + str(sum(widths) or 400) + 'px"><caption class="fx-sr-only">' + escape(title)
                 + '</caption>' + colgroup + '<thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
                 unsafe_allow_html=True)
     if len(view) > page_size or query.strip():
         ui.caption(f'Zeilen {start + 1 if len(view) else 0}–{min(start + page_size, len(view))} von {len(view)} · {len(frame)} insgesamt. CSV enthält alle Daten.')
+    if display_columns is not None:
+        ui.caption('Weitere Angaben stehen vollständig in den Zeilendetails und im CSV-Export.')
     if len(shown):
         with ui.expander(title + ' · Vollständige Zeilendetails', expanded=False):
             ui.caption('Die Liste bleibt unverändert. Hier sind auch längere Texte vollständig lesbar.')
@@ -784,6 +790,10 @@ h1 {
 .fx-table-status-warning { color:var(--fx-amber); background:color-mix(in srgb,var(--fx-amber) 8%,transparent); }
 .fx-table-status-error { color:var(--fx-red); background:color-mix(in srgb,var(--fx-red) 8%,transparent); }
 .fx-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.fx-compact-table { width:100%!important; }
+.fx-compact-table col { width:50%!important; }
+.fx-compact-table tbody td,.fx-compact-table tbody th,.fx-compact-table thead th { padding-left:6px; padding-right:6px; }
+.fx-compact-table .fx-currency-code + small { display:none; }
 .fx-row-details { display:grid; grid-template-columns:180px minmax(0,1fr); gap:0 24px; font-size:.78rem; }
 .fx-row-details dt,.fx-row-details dd { margin:0; padding:12px 0; border-bottom:1px solid var(--fx-line); line-height:1.7; overflow-wrap:anywhere; white-space:pre-wrap; }
 .fx-row-details dt { color:var(--fx-muted); font-weight:400; }
