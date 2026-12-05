@@ -8439,7 +8439,7 @@ if not getattr(st, "_mock_mode", False):
         ])
         manual_policy_display = df_rates_plot["Quelle"].eq("MANUAL OVERRIDE").any()
         if manual_policy_display:
-            st.warning("Dieses Diagramm enthält manuell eingegebene Leitzinsen. Die Quelle steht im Tooltip. Der Live-CORE verwendet weiterhin ausschließlich den zentral geprüften Datensatz.")
+            st.warning("Dieses Diagramm enthält manuell eingegebene Leitzinsen. Der Live-CORE verwendet weiterhin ausschließlich den zentral geprüften Datensatz.")
         
         fig_rates_g8 = go.Figure()
         fig_rates_g8.add_trace(go.Bar(
@@ -8449,7 +8449,7 @@ if not getattr(st, "_mock_mode", False):
             text=[f"{r:.2f}%" if finite_number(r) is not None else "N/A" for r in df_rates_plot["Zinssatz"]],
             textposition='auto',
             customdata=df_rates_plot["Quelle"],
-            hovertemplate="<b>Datenquelle · %{x}</b><br>Quelle: %{customdata}<extra></extra>",
+            hovertemplate="<b>%{x}</b><br>Zinssatz: %{y:.2f}%<extra></extra>",
             name="Zinssatz"
         ))
         fig_rates_g8.update_layout(
