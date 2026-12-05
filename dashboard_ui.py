@@ -145,10 +145,33 @@ def _fixed_cell(inner, full_text):
     return '<div class="fx-fixed-cell" title="' + escape(full_text, quote=True) + '">' + inner + '</div>'
 
 
-def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, **options):
+def _record_markup(shown, columns, displayed, aliases, title):
+    """Readable records: the key value stays beside its label, with wrapping facts."""
+    records = []
+    def field(index, value, tag):
+        return ('<' + tag + ' data-field="' + escape(str(columns[index]), quote=True) + '">'
+                + _table_cell(value, columns[index]) + '</' + tag + '>')
+    for row in shown.itertuples(index=False, name=None):
+        heading = field(displayed[0], row[displayed[0]], 'h4') if displayed else ''
+        primary = ''
+        if len(displayed) > 1:
+            index = displayed[1]
+            primary = ('<div class="fx-record-primary"><span>' + escape(aliases.get(str(columns[index]), str(columns[index])))
+                       + '</span>' + field(index, row[index], 'strong') + '</div>')
+        facts = ''.join('<div><dt>' + escape(aliases.get(str(columns[index]), str(columns[index]))) + '</dt>'
+                        + field(index, row[index], 'dd') + '</div>' for index in displayed[2:])
+        records.append('<article class="fx-record"><header>' + heading + primary + '</header>'
+                       + ('<dl class="fx-record-facts">' + facts + '</dl>' if facts else '') + '</article>')
+    return ('<section class="fx-record-list" aria-label="' + escape(title, quote=True) + '">'
+            + (''.join(records) or '<p>Keine Einträge vorhanden.</p>') + '</section>')
+
+
+def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, layout="table", **options):
     """Fixed read-only layout; no spreadsheet grid or size settings are exposed."""
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    if layout not in ("table", "records"):
+        raise ValueError("Invalid presentation layout")
     columns = list(frame.columns)
     displayed = list(range(len(columns))) if display_columns is None else list(display_columns)
     if any(type(index) is not int or not 0 <= index < len(columns) for index in displayed):
@@ -177,28 +200,31 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
             page = 0
     start = page * page_size
     shown = view.iloc[start:start + page_size]
-    numeric = [_numeric_table_column(frame, i) for i in range(len(columns))]
-    widths = [_column_width(columns[i], numeric[i]) for i in displayed]
-    colgroup = '<colgroup>' + ''.join('<col style="width:' + str(width) + 'px">' for width in widths) + '</colgroup>'
-    headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + ' title="' + escape(str(columns[i]), quote=True) + '">'
-                       + escape(aliases.get(str(columns[i]), str(columns[i]))) + '</th>' for i in displayed)
-    body = []
-    for row in shown.itertuples(index=False, name=None):
-        cells = []
-        for position, index in enumerate(displayed):
-            column, value = columns[index], row[index]
-            tag = 'th' if position == 0 else 'td'
-            attrs = ' scope="row"' if position == 0 else ''
-            if numeric[index]:
-                attrs += ' class="fx-number"'
-            cells.append('<' + tag + attrs + '>' + _fixed_cell(_table_cell(value, column), _table_text(value)) + '</' + tag + '>')
-        body.append('<tr>' + ''.join(cells) + '</tr>')
-    if not body:
-        body.append('<tr><td colspan="' + str(max(1, len(displayed))) + '"><div class="fx-fixed-cell">Keine Einträge vorhanden.</div></td></tr>')
-    ui.markdown('<div class="fx-data-table-wrap" role="region" tabindex="0" aria-label="' + escape(title, quote=True)
-                + '"><table class="fx-data-table' + (' fx-compact-table' if display_columns is not None else '') + '" style="width:' + str(sum(widths) or 400) + 'px"><caption class="fx-sr-only">' + escape(title)
-                + '</caption>' + colgroup + '<thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
-                unsafe_allow_html=True)
+    if layout == "records":
+        ui.markdown(_record_markup(shown, columns, displayed, aliases, title), unsafe_allow_html=True)
+    else:
+        numeric = [_numeric_table_column(frame, i) for i in range(len(columns))]
+        widths = [_column_width(columns[i], numeric[i]) for i in displayed]
+        colgroup = '<colgroup>' + ''.join('<col style="width:' + str(width) + 'px">' for width in widths) + '</colgroup>'
+        headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + ' title="' + escape(str(columns[i]), quote=True) + '">'
+                           + escape(aliases.get(str(columns[i]), str(columns[i]))) + '</th>' for i in displayed)
+        body = []
+        for row in shown.itertuples(index=False, name=None):
+            cells = []
+            for position, index in enumerate(displayed):
+                column, value = columns[index], row[index]
+                tag = 'th' if position == 0 else 'td'
+                attrs = ' scope="row"' if position == 0 else ''
+                if numeric[index]:
+                    attrs += ' class="fx-number"'
+                cells.append('<' + tag + attrs + '>' + _fixed_cell(_table_cell(value, column), _table_text(value)) + '</' + tag + '>')
+            body.append('<tr>' + ''.join(cells) + '</tr>')
+        if not body:
+            body.append('<tr><td colspan="' + str(max(1, len(displayed))) + '"><div class="fx-fixed-cell">Keine Einträge vorhanden.</div></td></tr>')
+        ui.markdown('<div class="fx-data-table-wrap" role="region" tabindex="0" aria-label="' + escape(title, quote=True)
+                    + '"><table class="fx-data-table' + (' fx-compact-table' if display_columns is not None else '') + '" style="width:' + str(sum(widths) or 400) + 'px"><caption class="fx-sr-only">' + escape(title)
+                    + '</caption>' + colgroup + '<thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
+                    unsafe_allow_html=True)
     if len(view) > page_size or query.strip():
         ui.caption(f'Zeilen {start + 1 if len(view) else 0}–{min(start + page_size, len(view))} von {len(view)} · {len(frame)} insgesamt. CSV enthält alle Daten.')
     if display_columns is not None:
@@ -790,6 +816,20 @@ h1 {
 .fx-table-status-warning { color:var(--fx-amber); background:color-mix(in srgb,var(--fx-amber) 8%,transparent); }
 .fx-table-status-error { color:var(--fx-red); background:color-mix(in srgb,var(--fx-red) 8%,transparent); }
 .fx-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.fx-record-list { width:100%; min-width:0; display:grid; gap:12px; margin:12px 0; }
+.fx-record { min-width:0; border:1px solid var(--fx-line); border-radius:4px; padding:18px 20px; }
+.fx-record header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px 24px; min-height:42px; }
+.fx-record h4 { flex:1 1 200px; min-width:0; margin:0; padding:0; font-size:.86rem; font-weight:500; overflow-wrap:anywhere; }
+.fx-record h4 small { display:block; font-size:.7rem; font-weight:400; color:var(--fx-muted); margin-top:3px; }
+.fx-record-primary { flex:0 1 auto; min-width:0; text-align:right; }
+.fx-record-primary > span { display:block; color:var(--fx-muted); font-size:.63rem; margin-bottom:4px; }
+.fx-record-primary strong { display:block; font-size:1.2rem; font-weight:500; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+.fx-record-facts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:16px 24px; margin:16px 0 0; padding-top:14px; border-top:1px solid var(--fx-line); }
+.fx-record-facts > div { min-width:0; }
+.fx-record-facts dt { color:var(--fx-muted); font-size:.63rem; font-weight:400; margin:0 0 5px; }
+.fx-record-facts dd { font-size:.78rem; line-height:1.65; margin:0; overflow-wrap:anywhere; }
+.fx-record .fx-table-status { white-space:normal; }
+@media(max-width:640px) { .fx-record { padding:14px; } .fx-record-facts { gap:12px; } }
 .fx-compact-table { width:100%!important; }
 .fx-compact-table col { width:50%!important; }
 .fx-compact-table tbody td,.fx-compact-table tbody th,.fx-compact-table thead th { padding-left:6px; padding-right:6px; }

@@ -38,6 +38,40 @@ def rendered_tables(app):
             if parser.rows: result.append(pd.DataFrame(parser.rows[1:], columns=parser.rows[0]))
     return result
 
+def rendered_records(app):
+    from html.parser import HTMLParser
+    import pandas as pd
+    class RecordsParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows = []; self.row = None; self.field = None; self.depth = 0
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == 'article':
+                self.row = {}
+            if 'data-field' in attrs:
+                self.field = attrs['data-field']; self.depth = 1
+                self.row[self.field] = ''
+            elif self.field is not None and tag not in ('br', 'img', 'hr'):
+                self.depth += 1
+        def handle_data(self, data):
+            if self.field is not None:
+                self.row[self.field] += data
+        def handle_endtag(self, tag):
+            if self.field is not None:
+                self.depth -= 1
+                if self.depth == 0:
+                    self.field = None
+            if tag == 'article':
+                self.rows.append(self.row); self.row = None
+    result = []
+    for element in app.markdown:
+        if 'class="fx-record-list"' in element.value:
+            parser = RecordsParser(); parser.feed(element.value)
+            result.append(pd.DataFrame(parser.rows))
+    return result
+
+
 def table_markup(ui):
     return next(call.args[0] for call in reversed(ui.markdown.call_args_list)
                 if 'class="fx-data-table' in call.args[0])
@@ -63,7 +97,8 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertEqual(len(app.tabs), 22)  # 13 main tabs and 9 sub-tabs.
                     self.assertEqual(len(app.dataframe), 0)
-                    self.assertGreater(len(rendered_tables(app)), 10)
+                    self.assertGreater(len(rendered_tables(app)) + len(rendered_records(app)), 10)
+                    self.assertEqual(len(rendered_records(app)), 4)
                     pair_metrics = [metric for metric in app.metric if metric.label == 'BASE CORE Score']
                     self.assertEqual(len(pair_metrics), 2)
                     self.assertTrue(all(metric.delta == '' for metric in pair_metrics))
@@ -77,7 +112,7 @@ class UIRegressions(unittest.TestCase):
                     self.assertIn('Freigabeprüfung (gespeichert)', history.columns)
                     self.assertIn('Modellversion', history.columns)
                     self.assertIn('Sperrhinweise (gespeichert)', history.columns)
-                    bond_table = next(frame for frame in rendered_tables(app) if 'Trend (2Y)' in frame.columns)
+                    bond_table = next(frame for frame in rendered_records(app) if 'Trend (2Y)' in frame.columns)
                     missing_trends = bond_table.loc[bond_table['2Y Rendite'] == 'N/A', 'Trend (2Y)']
                     self.assertGreater(len(missing_trends), 0)
                     self.assertEqual(set(missing_trends), {'N/A'})
@@ -430,6 +465,43 @@ class ApprovedTableTests(unittest.TestCase):
         self.assertEqual(frame.columns.tolist(), ['Währung', 'Perzentil'])
         self.assertEqual(frame.iloc[0]['Perzentil'], '5.8%')
         self.assertIn('Vollständiger Beleg', app.sidebar.markdown[-1].value)
+
+    def test_records_preserve_zero_missing_status_and_complete_metadata_export(self):
+        from unittest.mock import MagicMock
+        from io import StringIO
+        import pandas as pd
+        from dashboard_ui import render_table
+        original = pd.DataFrame({'Währung': ['CHF', 'NZD'], '2Y Rendite': ['0.00%', 'N/A'],
+                                 'Status': ['VERIFIED', 'UNAVAILABLE'],
+                                 'Quelle': ['Amtlicher vollständiger Nachweis', '<script>not executable</script>']})
+        before = original.copy(deep=True)
+        ui = MagicMock()
+        render_table(ui, original, key='records', layout='records', display_columns=(0, 1, 2))
+        markup = next(c.args[0] for c in ui.markdown.call_args_list if 'class="fx-record-list"' in c.args[0])
+        self.assertNotIn('<table', markup)
+        self.assertNotIn('fx-fixed-cell', markup)
+        for value in ('0.00%', 'N/A', 'UNAVAILABLE', 'CHF', 'NZD'):
+            self.assertIn(value, markup)
+        self.assertIn('Amtlicher vollständiger Nachweis', ui.markdown.call_args.args[0])
+        self.assertNotIn('<script>', ui.markdown.call_args.args[0])
+        exported = pd.read_csv(StringIO(ui.download_button.call_args.kwargs['data'].decode('utf-8-sig')), keep_default_na=False)
+        pd.testing.assert_frame_equal(exported, before)
+        pd.testing.assert_frame_equal(original, before)
+        ui.dataframe.assert_not_called()
+
+    def test_real_records_search_shows_matching_values_without_a_table(self):
+        code = ("import streamlit as st\nfrom dashboard_ui import render_table\n"
+                "render_table(st,[{'Kategorie':'Leitzins','Wert':'0.00%','Quelle':'SNB'},"
+                "{'Kategorie':'2Y Yield','Wert':'N/A','Quelle':'Unbekannt'}],key='records',layout='records')\n")
+        app = AppTest.from_string(code).run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(len(app.dataframe), 0)
+        self.assertEqual(rendered_tables(app), [])
+        records = rendered_records(app)[0]
+        self.assertEqual(records['Wert'].tolist(), ['0.00%', 'N/A'])
+        next(w for w in app.text_input if w.key == 'records_search').set_value('SNB').run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(rendered_records(app)[0]['Wert'].tolist(), ['0.00%'])
 
 
 if __name__ == '__main__':
