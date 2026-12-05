@@ -8289,7 +8289,7 @@ if not getattr(st, "_mock_mode", False):
             })
             
         df_curr_summary = pd.DataFrame(table_rows)
-        render_table(st, df_curr_summary, hide_index=True, use_container_width=True, title='Währungsrangliste', key="fx_table_ranking")
+        render_table(st, df_curr_summary, hide_index=True, use_container_width=True, title='Währungsrangliste', key="fx_table_ranking", layout="records", display_columns=(1, 2, 3, 5, 6, 7, 8, 9, 10))
         
         st.write("")
         st.markdown("---")
@@ -8319,7 +8319,8 @@ if not getattr(st, "_mock_mode", False):
             
         st.write("")
         
-        col_deep1, col_deep2 = st.columns([1.2, 1])
+        # Keep the factor values readable in a full-width flow.
+        col_deep1, col_deep2 = st.container(), st.container()
         with col_deep1, st.container(border=True):
             st.subheader("Rohdaten & Indikatoren")
             observations = details_f.get("_observations", {})
@@ -8355,7 +8356,7 @@ if not getattr(st, "_mock_mode", False):
             raw_metrics[0]["Quelle"] = "Verified Policy Rate Center"
             raw_metrics[0]["Bezugsdatum"] = "Siehe Policy Rate Center"
             render_table(st, pd.DataFrame(raw_metrics)[["Kategorie", "Wert", "Status", "Modell-Score", "Quelle", "Bezugsdatum"]],
-                         hide_index=True, use_container_width=True, title='Rohdaten & Indikatoren', key="fx_table_raw_core")
+                         hide_index=True, use_container_width=True, title='Rohdaten & Indikatoren', key="fx_table_raw_core", layout="records")
     
             st.subheader("Trend & Momentum")
             if use_live_core_cache():
@@ -8376,9 +8377,9 @@ if not getattr(st, "_mock_mode", False):
                 {"Faktor": "GDP Trend Points", "Wert": f"{gdp_trend_pts:+.1f} pts" if gdp_trend_pts is not None else "N/A"},
                 {"Faktor": "Gesamte Trend-Korrektur (Trend Score)", "Wert": f"{details_f['_trend_score']:+.2f}" if details_f.get('_trend_score') is not None and details_f.get('_context_status') != "NOT_COLLECTED" else "N/A"}
             ]
-            render_table(st, pd.DataFrame(trend_metrics), hide_index=True, use_container_width=True, title='Trend & Momentum', key="fx_table_trends")
+            render_table(st, pd.DataFrame(trend_metrics), hide_index=True, use_container_width=True, title='Trend & Momentum', key="fx_table_trends", layout="records")
             
-        with col_deep2, st.container(border=True):
+        with col_deep2, st.expander("Modell, Gewichtung & Kontext", expanded=False):
             st.subheader("Modell & Gewichtung")
             f_score_str = f"{f_score_d:+.1f}" if f_score_d is not None else "N/A"
             core_str = f"{core_d:+.1f}" if core_d is not None else "N/A"
@@ -8504,7 +8505,7 @@ if not getattr(st, "_mock_mode", False):
             })
             
         df_bonds = pd.DataFrame(bond_rows)
-        render_table(st, df_bonds, hide_index=True, use_container_width=True, title='Renditen & Laufzeiten', key="fx_table_bonds")
+        render_table(st, df_bonds, hide_index=True, use_container_width=True, title='Renditen & Laufzeiten', key="fx_table_bonds", layout="records", display_columns=(0, 3, 1, 4, 5, 6, 9))
     
     # ----------------- TAB 4: INFLATION / CPI -----------------
     with tab4, st.container(border=True):
