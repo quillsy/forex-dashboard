@@ -13,6 +13,36 @@ import numpy as np
 from streamlit.testing.v1 import AppTest
 
 
+def rendered_tables(app):
+    """Read semantic HTML output, including the complete text inside fixed cells."""
+    from html.parser import HTMLParser
+    import pandas as pd
+    class TableParser(HTMLParser):
+        def __init__(self):
+            super().__init__(); self.rows=[]; self.row=None; self.cell=None
+        def handle_starttag(self, tag, attrs):
+            if tag == 'tr': self.row=[]
+            elif tag in ('td','th'): self.cell=''
+            elif tag == 'br' and self.cell is not None: self.cell+=' '
+        def handle_data(self, data):
+            if self.cell is not None: self.cell+=data
+        def handle_endtag(self, tag):
+            if tag in ('td','th') and self.cell is not None:
+                self.row.append(self.cell); self.cell=None
+            elif tag == 'tr' and self.row is not None:
+                self.rows.append(self.row); self.row=None
+    result=[]
+    for element in app.markdown:
+        if 'class="fx-data-table"' in element.value:
+            parser=TableParser(); parser.feed(element.value)
+            if parser.rows: result.append(pd.DataFrame(parser.rows[1:], columns=parser.rows[0]))
+    return result
+
+def table_markup(ui):
+    return next(call.args[0] for call in reversed(ui.markdown.call_args_list)
+                if 'class="fx-data-table"' in call.args[0])
+
+
 class UIRegressions(unittest.TestCase):
     def test_all_tabs_and_invalid_pair_render_without_sources_or_history_writes(self):
         root = Path(__file__).resolve().parent
@@ -32,38 +62,39 @@ class UIRegressions(unittest.TestCase):
                     app = AppTest.from_file(str(Path(temporary, 'app.py')), default_timeout=45).run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertEqual(len(app.tabs), 22)  # 13 main tabs and 9 sub-tabs.
-                    self.assertGreater(len(app.dataframe), 10)
+                    self.assertEqual(len(app.dataframe), 0)
+                    self.assertGreater(len(rendered_tables(app)), 10)
                     pair_metrics = [metric for metric in app.metric if metric.label == 'BASE CORE Score']
                     self.assertEqual(len(pair_metrics), 2)
                     self.assertTrue(all(metric.delta == '' for metric in pair_metrics))
                     core_only_labels = [element.value for element in app.markdown
                                         if element.value.startswith('- Score (nur CORE; Context nicht geprüft):')]
                     self.assertEqual(len(core_only_labels), 2)
-                    history = next(e.value for e in app.dataframe
-                                   if 'Einzelstatus (gespeichert)' in e.value.columns)
+                    history = next(frame for frame in rendered_tables(app)
+                                   if 'Einzelstatus (gespeichert)' in frame.columns)
                     self.assertIn('CORE-Abdeckung (gespeichert)', history.columns)
                     self.assertIn('Collectorabschluss (gespeichert)', history.columns)
                     self.assertIn('Freigabeprüfung (gespeichert)', history.columns)
                     self.assertIn('Modellversion', history.columns)
                     self.assertIn('Sperrhinweise (gespeichert)', history.columns)
-                    bond_table = next(e.value for e in app.dataframe if 'Trend (2Y)' in e.value.columns)
+                    bond_table = next(frame for frame in rendered_tables(app) if 'Trend (2Y)' in frame.columns)
                     missing_trends = bond_table.loc[bond_table['2Y Rendite'] == 'N/A', 'Trend (2Y)']
                     self.assertGreater(len(missing_trends), 0)
                     self.assertEqual(set(missing_trends), {'N/A'})
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
                     self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
-                    self.assertFalse(any('API / Datenquelle' in e.value.columns for e in app.dataframe))
+                    self.assertFalse(any('API / Datenquelle' in frame.columns for frame in rendered_tables(app)))
                     app.sidebar.text_input[0].set_value('incorrect-operator-password-2026').run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
                     self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
-                    self.assertFalse(any('API / Datenquelle' in e.value.columns for e in app.dataframe))
+                    self.assertFalse(any('API / Datenquelle' in frame.columns for frame in rendered_tables(app)))
                     app.sidebar.text_input[0].set_value('fixture-operator-password-2026').run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
                     self.assertIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
-                    self.assertEqual(sum('API / Datenquelle' in e.value.columns for e in app.dataframe), 1)
+                    self.assertEqual(sum('API / Datenquelle' in frame.columns for frame in rendered_tables(app)), 1)
                     configuration = '\n'.join(element.value for element in app.sidebar.markdown)
                     self.assertIn('FRED_API_KEY: Konfiguriert; Verbindung ungeprüft', configuration)
                     self.assertNotIn('fixture-provider-key-not-a-credential', configuration)
@@ -72,7 +103,7 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
                     self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
-                    self.assertFalse(any('API / Datenquelle' in e.value.columns for e in app.dataframe))
+                    self.assertFalse(any('API / Datenquelle' in frame.columns for frame in rendered_tables(app)))
                     Path('.policy_rates_cache.json').write_text('{}')
                     app.sidebar.selectbox[1].set_value('USD').run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
@@ -231,6 +262,7 @@ class DashboardAppearanceTests(unittest.TestCase):
         markup = ui.markdown.call_args.args[0]
         self.assertIn('Signal gesperrt', markup)
         self.assertIn('fx-provisional', markup)
+        self.assertIn(' vorl.</span>', markup)
         self.assertIn('&lt;img', markup)
         self.assertNotIn('<img', markup)
         self.assertEqual((overview, rows), original)
@@ -242,121 +274,120 @@ class ApprovedTableTests(unittest.TestCase):
         import pandas as pd
         from unittest.mock import MagicMock
         from dashboard_ui import render_table
-        frame = pd.DataFrame({'Währung': ['USD'], '<img src=x onerror=alert(1)>': ['<script>bad()</script>'],
-                              'Quelle': ['https://example.test/?x=<unsafe>'], 'Wert': [0.0]})
-        original = frame.copy(deep=True)
-        ui = MagicMock()
-        render_table(ui, frame, title='Quellen <test>', key='escape', hide_index=True)
-        markup = ui.markdown.call_args.args[0]
-        self.assertNotIn('<script>', markup)
-        self.assertNotIn('<img', markup)
-        self.assertIn('&lt;script&gt;', markup)
-        self.assertIn('&lt;img', markup)
-        self.assertIn('0.0', markup)
-        self.assertIn('US-Dollar', markup)
-        self.assertIn('Quellen &lt;test&gt;', markup)
-        self.assertIs(ui.dataframe.call_args.args[0], frame)
-        pd.testing.assert_frame_equal(frame, original)
+        frame = pd.DataFrame({'Währung':['USD'], '<img src=x>':['<script>bad()</script>'],
+                              'Quelle':['https://example.test/?x=<unsafe>'], 'Wert':[0.0]})
+        original=frame.copy(deep=True); ui=MagicMock()
+        render_table(ui,frame,title='Quellen <test>',key='escape')
+        markup=table_markup(ui)
+        self.assertNotIn('<script>',markup); self.assertNotIn('<img',markup)
+        self.assertIn('&lt;script&gt;',markup); self.assertIn('&lt;img',markup)
+        self.assertIn('0.0',markup); self.assertIn('US-Dollar',markup)
+        self.assertIn('Quellen &lt;test&gt;',markup)
+        ui.dataframe.assert_not_called()
+        pd.testing.assert_frame_equal(frame,original)
+        self.assertEqual(ui.download_button.call_args.kwargs['data'].decode('utf-8-sig'), frame.to_csv(index=False))
 
     def test_zero_missing_and_decorations_do_not_change_status_words(self):
         from unittest.mock import MagicMock
         from dashboard_ui import render_table
-        ui = MagicMock()
-        rows = [{'Währung': '🇺🇸 USD', 'Wert': 0, 'Status': '🟢 FRESH'},
-                {'Währung': 'EUR', 'Wert': None, 'Status': '🔴 UNAVAILABLE'}]
-        original = copy.deepcopy(rows)
-        render_table(ui, rows, key='missing')
-        markup = ui.markdown.call_args.args[0]
-        self.assertNotIn('🇺🇸', markup)
-        self.assertNotIn('🟢', markup)
-        self.assertIn('>0.0</td>', markup)
-        self.assertIn('FRESH', markup)
-        self.assertIn('UNAVAILABLE', markup)
-        self.assertIn('fx-unavailable', markup)
-        self.assertIn('fx-table-status-warning', markup)
-        self.assertEqual(rows, original)
-        displayed = ui.dataframe.call_args.args[0]
-        self.assertEqual(displayed[0], {'Währung': 'USD', 'Wert': 0, 'Status': 'FRESH'})
-        self.assertEqual(displayed[1], {'Währung': 'EUR', 'Wert': None, 'Status': 'UNAVAILABLE'})
+        ui=MagicMock(); rows=[{'Währung':'🇺🇸 USD','Wert':0,'Status':'🟢 FRESH'},
+                             {'Währung':'EUR','Wert':None,'Status':'🔴 UNAVAILABLE'}]
+        original=copy.deepcopy(rows); render_table(ui,rows,key='missing'); markup=table_markup(ui)
+        for word in ('FRESH','UNAVAILABLE','fx-unavailable','fx-table-status-warning','>0.0</div>'):
+            self.assertIn(word,markup)
+        self.assertNotIn('🇺🇸',markup); self.assertNotIn('🟢',markup)
+        self.assertEqual(rows,original); ui.dataframe.assert_not_called()
+        csv=ui.download_button.call_args.kwargs['data'].decode('utf-8-sig')
+        self.assertIn('USD,0.0,FRESH',csv); self.assertIn('EUR,,UNAVAILABLE',csv)
 
-    def test_pagination_exposes_later_rows_and_retains_all_rows_for_tools(self):
+    def test_pagination_retains_all_rows_for_export(self):
         from unittest.mock import MagicMock
         from dashboard_ui import render_table
-        ui = MagicMock()
-        ui.selectbox.return_value = 2
-        rows = [{'Datensatz': i, 'Quelle': 'Originalquelle ' + str(i)} for i in range(120)]
-        render_table(ui, rows, title='Historie', key='pagination', hide_index=True)
-        markup = ui.markdown.call_args.args[0]
-        self.assertIn('Originalquelle 100', markup)
-        self.assertIn('Originalquelle 119', markup)
-        self.assertNotIn('Originalquelle 99<', markup)
-        self.assertIn('Zeilen 101–120 von 120', ui.caption.call_args.args[0])
-        self.assertIs(ui.dataframe.call_args.args[0], rows)
-        self.assertEqual(ui.selectbox.call_args.kwargs['key'], 'pagination_page')
+        ui=MagicMock(); ui.selectbox.return_value=2
+        rows=[{'Datensatz':i,'Quelle':'Originalquelle '+str(i)} for i in range(120)]
+        render_table(ui,rows,title='Historie',key='pagination',page_size=50)
+        markup=table_markup(ui)
+        self.assertIn('Originalquelle 100',markup); self.assertIn('Originalquelle 119',markup)
+        self.assertNotIn('Originalquelle 99<',markup)
+        self.assertTrue(any('Zeilen 101–120 von 120' in call.args[0] for call in ui.caption.call_args_list))
+        csv=ui.download_button.call_args.kwargs['data'].decode('utf-8-sig')
+        self.assertEqual(len(csv.splitlines()),121)
+        ui.dataframe.assert_not_called()
 
     def test_all_columns_and_long_metadata_remain_accessible(self):
         from unittest.mock import MagicMock
         from dashboard_ui import render_table
-        ui = MagicMock()
-        rows = [{f'Feld {i}': 'Wert ' + str(i) for i in range(30)}]
-        rows[0]['Veröffentlichungsbeleg'] = 'Zeile eins\nZeile zwei'
-        render_table(ui, rows, key='wide')
-        markup = ui.markdown.call_args.args[0]
-        self.assertIn('Feld 29', markup)
-        self.assertIn('Wert 29', markup)
-        self.assertIn('Zeile eins<br>Zeile zwei', markup)
-        self.assertIn('tabindex="0"', markup)
-        self.assertIn('scope="col"', markup)
-        ui.selectbox.assert_not_called()
+        ui=MagicMock(); rows=[{f'Feld {i}':'Wert '+str(i) for i in range(30)}]
+        rows[0]['Veröffentlichungsbeleg']='Zeile eins\nZeile zwei'
+        render_table(ui,rows,key='wide'); markup=table_markup(ui)
+        for word in ('Feld 29','Wert 29','Zeile eins<br>Zeile zwei','tabindex="0"','scope="col"','fx-fixed-cell'):
+            self.assertIn(word,markup)
+        details=ui.markdown.call_args.args[0]
+        self.assertIn('class="fx-row-details"',details)
+        self.assertIn('Zeile eins<br>Zeile zwei',details)
+        self.assertIn('Feld 29',details); ui.dataframe.assert_not_called()
 
     def test_plain_text_preserves_numbers_and_status_words(self):
         from dashboard_ui import plain_text
-        self.assertEqual(plain_text('🟢 VERIFIED'), 'VERIFIED')
-        self.assertEqual(plain_text('🇯🇵 JPY'), 'JPY')
-        self.assertEqual(plain_text('Risk-Off 🛡️'), 'Risk-Off')
-        self.assertEqual(plain_text('0️⃣'), '0')
-        self.assertEqual(plain_text('−1.25 % → +0.00 %'), '−1.25 % → +0.00 %')
-        self.assertIsNone(plain_text(None))
-        self.assertEqual(plain_text(0), 0)
+        self.assertEqual(plain_text('🟢 VERIFIED'),'VERIFIED')
+        self.assertEqual(plain_text('🇯🇵 JPY'),'JPY')
+        self.assertEqual(plain_text('Risk-Off 🛡️'),'Risk-Off')
+        self.assertEqual(plain_text('0️⃣'),'0')
+        self.assertEqual(plain_text('−1.25 % → +0.00 %'),'−1.25 % → +0.00 %')
+        self.assertIsNone(plain_text(None)); self.assertEqual(plain_text(0),0)
 
-    def test_native_copy_removes_emojis_without_mutating_categories_or_numbers(self):
+    def test_export_copy_preserves_categories_and_numbers(self):
         import pandas as pd
-        from dashboard_ui import _native_table_data
-        original = pd.DataFrame({'Status': pd.Categorical(['🟢 FRESH', '🔴 UNAVAILABLE']),
-                                 'Wert': [0.0, -1.25]})
-        before = original.copy(deep=True)
-        displayed = _native_table_data(original)
-        self.assertEqual(displayed['Status'].tolist(), ['FRESH', 'UNAVAILABLE'])
-        self.assertEqual(displayed['Wert'].tolist(), [0.0, -1.25])
-        pd.testing.assert_frame_equal(original, before)
+        from dashboard_ui import _export_table_data
+        original=pd.DataFrame({'Status':pd.Categorical(['🟢 FRESH','🔴 UNAVAILABLE']),'Wert':[0.0,-1.25]})
+        before=original.copy(deep=True); displayed=_export_table_data(original)
+        self.assertEqual(displayed['Status'].tolist(),['FRESH','UNAVAILABLE'])
+        self.assertEqual(displayed['Wert'].tolist(),[0.0,-1.25])
+        pd.testing.assert_frame_equal(original,before)
 
-    def test_real_streamlit_pagination_changes_view_without_reducing_export_data(self):
-        code = ("import streamlit as st\n"
-                "from dashboard_ui import render_table\n"
-                "rows = [{'Datensatz': i, 'Quelle': 'Originalquelle ' + str(i)} for i in range(120)]\n"
-                "render_table(st, rows, title='Historie', key='actual_pagination', hide_index=True)\n")
-        app = AppTest.from_string(code).run()
-        self.assertEqual(len(app.exception), 0)
-        self.assertEqual(len(app.dataframe[0].value), 120)
-        app.selectbox[0].set_value(2).run()
-        self.assertEqual(len(app.exception), 0)
-        markup = next(item.value for item in app.markdown if 'fx-data-table' in item.value)
-        self.assertIn('Originalquelle 100', markup)
-        self.assertIn('Originalquelle 119', markup)
-        self.assertNotIn('Originalquelle 99<', markup)
-        self.assertEqual(len(app.dataframe[0].value), 120)
+    def test_real_streamlit_filter_pagination_details_without_native_grid(self):
+        code=("import streamlit as st\nfrom dashboard_ui import render_table\n"
+              "rows=[{'Datensatz':i,'Quelle':'Originalquelle '+str(i)} for i in range(120)]\n"
+              "render_table(st,rows,title='Historie',key='actual',page_size=50)\n")
+        app=AppTest.from_string(code).run()
+        self.assertEqual(len(app.exception),0); self.assertEqual(len(app.dataframe),0)
+        next(widget for widget in app.selectbox if widget.key=='actual_page').set_value(2).run()
+        self.assertEqual(len(app.exception),0)
+        markup=next(item.value for item in app.markdown if 'class="fx-data-table"' in item.value)
+        self.assertIn('Originalquelle 100',markup); self.assertIn('Originalquelle 119',markup)
+        next(widget for widget in app.selectbox if widget.key=='actual_details_2').set_value(19).run()
+        self.assertIn('Originalquelle 119',app.markdown[-1].value)
+        next(widget for widget in app.text_input if widget.key=='actual_search').set_value('Originalquelle 119').run()
+        frame=rendered_tables(app)[0]
+        self.assertEqual(len(frame),1); self.assertEqual(frame.iloc[0]['Datensatz'],'119')
+        self.assertEqual(len(app.dataframe),0); self.assertEqual(len(app.exception),0)
 
     def test_empty_and_duplicate_column_names_do_not_fail(self):
         import pandas as pd
         from unittest.mock import MagicMock
         from dashboard_ui import render_table
-        ui = MagicMock()
-        render_table(ui, [], key='empty')
-        self.assertIn('Keine Einträge', ui.markdown.call_args.args[0])
-        render_table(ui, pd.DataFrame([[0, 1]], columns=['Wert', 'Wert']), key='duplicates')
-        markup = ui.markdown.call_args.args[0]
-        self.assertIn('>0</th>', markup)
-        self.assertIn('>1</td>', markup)
+        ui=MagicMock(); render_table(ui,[],key='empty')
+        self.assertIn('Keine Einträge',table_markup(ui))
+        render_table(ui,pd.DataFrame([[0,1]],columns=['Wert','Wert']),key='duplicates')
+        markup=table_markup(ui)
+        self.assertIn('>0</div>',markup); self.assertIn('>1</div>',markup)
+
+    def test_literal_search_and_stable_numeric_sort_preserve_input(self):
+        import pandas as pd
+        from dashboard_ui import table_view
+        frame=pd.DataFrame({'Wert':['10%','2%','N/A','2%'],'Quelle':['a[1]','b','c','d']},index=[3,3,1,7])
+        original=frame.copy(deep=True)
+        self.assertEqual(table_view(frame,query='[1]').index.tolist(),[3])
+        self.assertEqual(table_view(frame,sort_index=0)['Quelle'].tolist(),['b','d','a[1]','c'])
+        self.assertEqual(table_view(frame,sort_index=0,descending=True)['Quelle'].tolist(),['a[1]','b','d','c'])
+        pd.testing.assert_frame_equal(frame,original)
+
+    def test_fixed_geometry_is_shared_with_overview(self):
+        from dashboard_ui import CSS
+        self.assertIn('table-layout:fixed',CSS)
+        self.assertIn('height:72px',CSS)
+        self.assertIn('height:48px',CSS)
+        self.assertNotIn('max-height:650px',CSS)
 
 
 if __name__ == '__main__':
