@@ -6904,7 +6904,7 @@ if not getattr(st, "_mock_mode", False):
                 "Last Verified": pol.get("verified_at", "N/A"),
                 "Source": pol.get("primary_source", "Central Bank")
             })
-        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy")
+        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", display_columns=(0, 3))
 
         if st.button('Gemeinsamen Datensatz neu anzeigen'):
             st.rerun()
@@ -6930,7 +6930,7 @@ if not getattr(st, "_mock_mode", False):
             st.write(f"**Berichtsdatum zulässig:** {usable_count}/8 Währungen")
             st.caption("As-of ist der Positionsstichtag. Veröffentlichungszeit und neuester veröffentlichter Stand sind nicht geprüft; der bestehende Abruf-Cache bleibt aktiv.")
             render_table(st, pd.DataFrame(cot_live_rows)[[
-                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar")
+                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", display_columns=(0, 1))
     
         if operator_is_authorized():
             with st.expander('API-Konfiguration', expanded=False):
