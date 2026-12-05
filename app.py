@@ -865,7 +865,7 @@ def refresh_all_verified_policy_rates(fred_key=None):
 
 
 # ----------------- Dashboard appearance -----------------
-from dashboard_ui import CSS as DASHBOARD_CSS, render_header, render_table, plain_text
+from dashboard_ui import CSS as DASHBOARD_CSS, render_header, render_table, render_chart, plain_text
 st.markdown(DASHBOARD_CSS, unsafe_allow_html=True)
 
 # ----------------- Load API Keys from Env & Secrets -----------------
@@ -8150,7 +8150,7 @@ if not getattr(st, "_mock_mode", False):
     ])
     
     # ----------------- TAB 1: CURRENCY STRENGTH OVERVIEW -----------------
-    with tab1, st.container(border=True):
+    with tab1, st.container():
         st.header("Währungsstärke")
         st.caption("Primäre fundamentale Stärkeanalyse der 8 G8-Währungen (Strongest  Weakest). Identifizieren Sie divergierende Währungen für die anschließende Paarbildung.")
         
@@ -8241,7 +8241,7 @@ if not getattr(st, "_mock_mode", False):
                 height=340,
                 margin=dict(l=20, r=20, t=40, b=20)
             )
-            st.plotly_chart(fig_rank, use_container_width=True)
+            render_chart(st, fig_rank, use_container_width=True)
         else:
             st.warning('Keine ausreichenden Daten zur Erstellung des Rankings vorhanden (Coverage < 50%).')
             
@@ -8295,7 +8295,7 @@ if not getattr(st, "_mock_mode", False):
         st.markdown("---")
     
     # ----------------- TAB 2: FUNDAMENTAL SCORE & DEEP-DIVE -----------------
-    with tab2, st.container(border=True):
+    with tab2, st.container():
         st.header("CORE-Details")
         st.caption("Detaillierte Aufschlüsselung der makroökonomischen Faktoren, Berechnungsformeln und Zeitreihen für jede der 8 G8-Währungen.")
         
@@ -8321,7 +8321,7 @@ if not getattr(st, "_mock_mode", False):
         
         # Keep the factor values readable in a full-width flow.
         col_deep1, col_deep2 = st.container(), st.container()
-        with col_deep1, st.container(border=True):
+        with col_deep1, st.container():
             st.subheader("Rohdaten & Indikatoren")
             observations = details_f.get("_observations", {})
             if use_live_core_cache():
@@ -8417,7 +8417,7 @@ if not getattr(st, "_mock_mode", False):
             st.write(f"- **OECD Inflation Expectations:** `{oecd_val:.2f}%`" if oecd_val is not None else "- **OECD Inflation Expectations:** `OECD Expectations unavailable`")
     
     # ----------------- TAB 3: INTEREST RATES & 2Y YIELDS -----------------
-    with tab3, st.container(border=True):
+    with tab3, st.container():
         st.header("Zinsen & Staatsanleihen")
         st.caption("Vergleichende Analyse von Zentralbank-Leitzinsen, 2Y-Benchmark-Renditen und Zinskurven für alle 8 G8-Währungen.")
         if use_live_core_cache():
@@ -8463,7 +8463,7 @@ if not getattr(st, "_mock_mode", False):
             height=300,
             margin=dict(l=10, r=10, t=40, b=10)
         )
-        st.plotly_chart(fig_rates_g8, use_container_width=True)
+        render_chart(st, fig_rates_g8, use_container_width=True)
         if df_rates_plot["Zinssatz"].isna().any():
             st.caption("Für nicht bestätigte Leitzinsen wird kein Balken angezeigt. Details stehen im Policy Rate Center.")
         
@@ -8508,7 +8508,7 @@ if not getattr(st, "_mock_mode", False):
         render_table(st, df_bonds, hide_index=True, use_container_width=True, title='Renditen & Laufzeiten', key="fx_table_bonds", layout="records", display_columns=(0, 3, 1, 4, 5, 6, 9))
     
     # ----------------- TAB 4: INFLATION / CPI -----------------
-    with tab4, st.container(border=True):
+    with tab4, st.container():
         st.header("Inflation")
         st.caption("Verbraucherpreisindizes (CPI YoY), Inflationstrends und OECD Consumer Inflation Expectations für alle 8 G8-Währungen.")
         if use_live_core_cache():
@@ -8543,7 +8543,7 @@ if not getattr(st, "_mock_mode", False):
         render_table(st, pd.DataFrame(cpi_rows), hide_index=True, use_container_width=True, title='Inflation', key="fx_table_inflation")
     
     # ----------------- TAB 5: LABOUR MARKET -----------------
-    with tab5, st.container(border=True):
+    with tab5, st.container():
         st.header("Arbeitsmarkt")
         st.caption("Arbeitslosenquoten und Beschäftigungsdynamik der 8 G8-Währungen.")
         
@@ -8555,7 +8555,7 @@ if not getattr(st, "_mock_mode", False):
         render_table(st, pd.DataFrame(unemp_rows), hide_index=True, use_container_width=True, title='Arbeitsmarkt', key="fx_table_labour")
     
     # ----------------- TAB 6: PMI (MANUFACTURING & SERVICES) -----------------
-    with tab6, st.container(border=True):
+    with tab6, st.container():
         st.header("Einkaufsmanagerindizes")
         st.caption("Einkaufsmanagerindizes zur Messung der konjunkturellen Dynamik (Expansion > 50 / Kontraktion < 50).")
         
@@ -8589,7 +8589,7 @@ if not getattr(st, "_mock_mode", False):
                 st.info("PMI Daten zur Zeit nicht geladen.")
     
     # ----------------- TAB 7: GDP GROWTH -----------------
-    with tab7, st.container(border=True):
+    with tab7, st.container():
         st.header("Reales Wirtschaftswachstum")
         st.caption("Reale Wirtschaftswachstumsraten (YoY) im internationalen G8-Vergleich.")
         
@@ -8609,7 +8609,7 @@ if not getattr(st, "_mock_mode", False):
         render_table(st, pd.DataFrame(gdp_rows), hide_index=True, use_container_width=True, title='Reales BIP', key="fx_table_gdp")
     
     # ----------------- TAB 8: MARKET REGIME & MACRO FACTORS -----------------
-    with tab8, st.container(border=True):
+    with tab8, st.container():
         st.header("Marktkontext")
         st.caption("Globales Marktregime, Volatilität (VIX), Rohstoffeinflüsse und strukturelle Makrokorrekturen (Leistungsbilanz & Staatsverschuldung).")
         
@@ -8659,7 +8659,7 @@ if not getattr(st, "_mock_mode", False):
         render_table(st, pd.DataFrame(com_rows), hide_index=True, use_container_width=True, title='Rohstoffkontext', key="fx_table_context")
     
     # ----------------- TAB 9: MANUAL NEWS CHECK -----------------
-    with tab9, st.container(border=True):
+    with tab9, st.container():
         st.header("Wirtschaftskalender & News")
         st.caption("Manuelle Vor-Trade-Prüfung wichtiger Marktereignisse. Automatische News-APIs fließen nicht in die Signalberechnung ein.")
         
@@ -8685,7 +8685,7 @@ if not getattr(st, "_mock_mode", False):
         st.info('**Direktlink zum Kalender:** [Forex Factory Economic Calendar](https://www.forexfactory.com/calendar)')
     
     # ----------------- TAB 10: FX PAIR DIVERGENCE ANALYZER -----------------
-    with tab10, st.container(border=True):
+    with tab10, st.container():
         st.header("Paaranalyse")
         st.caption("Paar-Signale erfordern 100% CORE-Abdeckung beider Währungen. Vollständigkeit ist keine Garantie für Datenrichtigkeit oder Handelserfolg.")
         
@@ -8756,7 +8756,7 @@ if not getattr(st, "_mock_mode", False):
                 st.write(f"- GDP: `{format_score(q_details.get('GDP', 0.0))}`")
     
     # ----------------- TAB 11: POSITIONING (COT) -----------------
-    with tab11, st.container(border=True):
+    with tab11, st.container():
         st.header("Positionierung · COT")
         st.caption("COT-Kontext: automatisch bis zu 156 eindeutige Wochenberichte, mindestens fünf. As-of ist der Positionsstichtag; Veröffentlichungszeit und neuester veröffentlichter Stand sind nicht geprüft.")
         
@@ -8789,7 +8789,7 @@ if not getattr(st, "_mock_mode", False):
             hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main")
     
     # ----------------- TAB 12: LIVE SIGNAL HISTORY & OUTCOMES -----------------
-    with tab12, st.container(border=True):
+    with tab12, st.container():
         st.header("Signalhistorie & Ergebnisse")
         st.caption("Dauerhafte Aufzeichnung und Analyse von echten Live-Snapshots (Einzelwährungen & Währungspaare) zur empirischen Evaluierung.")
         
@@ -8879,7 +8879,7 @@ if not getattr(st, "_mock_mode", False):
                 )
     
     # ----------------- TAB 13: BACKTESTING & MODEL LAB -----------------
-    with tab13, st.container(border=True):
+    with tab13, st.container():
         st.header("Research & Modelle")
         st.caption("CORE-Baseline, Datenstatus und getrennte Quellenforschung. Backtests und eigene Handelsmodelle sind noch nicht verfügbar.")
 
@@ -8906,15 +8906,15 @@ if not getattr(st, "_mock_mode", False):
 
         with lab3:
             st.subheader("Quellenforschung")
-            with st.container(border=True):
+            with st.container():
                 render_research_panel(st, Path(__file__).resolve().parent / "research_data" / "bis_nz_policy.json")
                 render_archive_summary(st, Path(__file__).resolve().parent / "research_data", "bis_nz_policy")
-            with st.container(border=True):
+            with st.container():
                 render_ec_industry(st, Path(__file__).resolve().parent / "research_data" / "ec_industry.json")
                 render_archive_summary(st, Path(__file__).resolve().parent / "research_data", "ec_industry")
-            with st.container(border=True):
+            with st.container():
                 render_niche_context(st, Path(__file__).resolve().parent / "research_data")
-            with st.container(border=True):
+            with st.container():
                 render_mof_context(st, Path(__file__).resolve().parent / "research_data")
             st.info("Nicht verfügbar: Historische Score-Rekonstruktion und eine Prüfung der zum damaligen Zeitpunkt verfügbaren Daten sind noch nicht implementiert.")
 

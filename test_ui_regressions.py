@@ -97,6 +97,18 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertEqual(len(app.tabs), 22)  # 13 main tabs and 9 sub-tabs.
                     self.assertEqual(len(app.dataframe), 0)
+                    import json
+                    charts = app.get('plotly_chart')
+                    self.assertEqual(len(charts), 2)
+                    for chart in charts:
+                        configuration = json.loads(chart.proto.config)
+                        specification = json.loads(chart.proto.spec)
+                        self.assertFalse(configuration['displayModeBar'])
+                        self.assertFalse(configuration['scrollZoom'])
+                        self.assertFalse(configuration['doubleClick'])
+                        self.assertTrue(specification['layout']['xaxis']['fixedrange'])
+                        self.assertTrue(specification['layout']['yaxis']['fixedrange'])
+                        self.assertFalse(specification['layout']['dragmode'])
                     self.assertGreater(len(rendered_records(app)), 10)
                     self.assertEqual(rendered_tables(app), [])
                     self.assertTrue(all("<table" not in element.value for element in app.markdown))
@@ -303,6 +315,33 @@ class DashboardAppearanceTests(unittest.TestCase):
         self.assertNotIn('<img', markup)
         self.assertEqual((overview, rows), original)
         ui.dataframe.assert_not_called()
+
+
+    def test_locked_chart_preserves_values_zero_missing_source_and_original_figure(self):
+        import plotly.graph_objects as go
+        from unittest.mock import Mock
+        from dashboard_ui import render_chart
+        figure = go.Figure(go.Bar(x=['USD','CHF','NZD'], y=[4.5, 0.0, None],
+                                 customdata=['official','official zero','missing'],
+                                 hovertemplate='Quelle: %{customdata}<extra></extra>'))
+        original = figure.to_json()
+        ui = Mock()
+        render_chart(ui, figure, config={'displayModeBar':True, 'scrollZoom':True})
+        rendered = ui.plotly_chart.call_args.args[0]
+        self.assertEqual(tuple(rendered.data[0].y), (4.5, 0.0, None))
+        self.assertEqual(tuple(rendered.data[0].customdata), ('official','official zero','missing'))
+        self.assertEqual(rendered.data[0].hovertemplate, figure.data[0].hovertemplate)
+        self.assertEqual(figure.to_json(), original)
+        self.assertTrue(rendered.layout.xaxis.fixedrange)
+        self.assertTrue(rendered.layout.yaxis.fixedrange)
+        self.assertFalse(rendered.layout.dragmode)
+        self.assertFalse(rendered.layout.legend.itemclick)
+        self.assertFalse(rendered.layout.legend.itemdoubleclick)
+        config = ui.plotly_chart.call_args.kwargs['config']
+        self.assertFalse(config['displayModeBar'])
+        self.assertFalse(config['scrollZoom'])
+        self.assertFalse(config['doubleClick'])
+        self.assertFalse(config['editable'])
 
 
 class ApprovedTableTests(unittest.TestCase):
