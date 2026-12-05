@@ -1279,7 +1279,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR"):
                    "dieser Abgleich ändert keine Daten- oder Signal-Freigabe.")
         st.caption("Quellentermine können neue Veröffentlichungen oder bereits angekündigte wirksame Änderungen betreffen. "
                    "Die Aktualitätsprüfung kann früher fällig sein.")
-        render_table(st, rows, hide_index=True, use_container_width=True, title='Datenstatus und Quellen', key="fx_table_source_details")
+        render_table(st, rows, hide_index=True, use_container_width=True, title='Datenstatus und Quellen', key="fx_table_source_details", primary_columns=("Faktor", "Wert"))
         st.caption("This service uses API functions from e-Stat, however its contents are not guaranteed by government. "
                    "[e-Stat credit](https://www.e-stat.go.jp/api/en/api-info/credit/)")
         for factor, (title, table_id) in STATCAN_PRODUCTS.items():
