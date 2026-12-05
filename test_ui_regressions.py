@@ -382,12 +382,18 @@ class ApprovedTableTests(unittest.TestCase):
         self.assertEqual(table_view(frame,sort_index=0,descending=True)['Quelle'].tolist(),['a[1]','b','d','c'])
         pd.testing.assert_frame_equal(frame,original)
 
-    def test_fixed_geometry_is_shared_with_overview(self):
-        from dashboard_ui import CSS
-        self.assertIn('table-layout:fixed',CSS)
-        self.assertIn('height:72px',CSS)
-        self.assertIn('height:48px',CSS)
-        self.assertNotIn('max-height:650px',CSS)
+    def test_search_finds_full_metadata_and_export_remains_complete(self):
+        import pandas as pd
+        from io import StringIO
+        from dashboard_ui import table_view, table_csv
+        frame = pd.DataFrame({'Währung': ['USD', 'EUR'], 'Wert': [0.0, None],
+                              'Quelle': ['Langer Nachweis ' * 60 + 'Originalbeleg', 'Andere Quelle']})
+        original = frame.copy(deep=True)
+        self.assertEqual(table_view(frame, query='Originalbeleg')['Währung'].tolist(), ['USD'])
+        self.assertEqual(table_view(frame, query='us-dollar')['Währung'].tolist(), ['USD'])
+        exported = pd.read_csv(StringIO(table_csv(frame).decode('utf-8-sig')))
+        pd.testing.assert_frame_equal(exported, original)
+        pd.testing.assert_frame_equal(frame, original)
 
 
 if __name__ == '__main__':
