@@ -1256,10 +1256,10 @@ def render_status(st, authorized=False, base="USD", quote="EUR"):
             if item[label] != "—" and factor == "Inflation" and currency in ("EUR", "CHF"):
                 item[label] += " · HICP · EA21 fix" if currency == "EUR" else " · HICP"
         overview.append(item)
-    from dashboard_ui import render_overview, render_table
+    from dashboard_ui import render_overview, render_table, render_csv
     render_overview(st, overview, rows, base, quote)
-    with st.expander("Fundamentaldaten · Tabellenansicht und CSV-Export", expanded=False):
-        st.dataframe(overview, hide_index=True, use_container_width=True)
+    with st.expander("Fundamentaldaten · CSV-Export", expanded=False):
+        render_csv(st, overview, key="fx_overview_export")
     st.caption("Wert · Referenzperiode. Einzelne geprüfte Daten bleiben unabhängig von der Paar-Freigabe sichtbar. — bedeutet fehlend, ungeprüft oder aktuell nicht freigegeben. Arbeitsmarkt-Messzeiträume und Quellen stehen unten; die britische Quote misst drei Monate, CHF und NZD ein Quartal. Keine Handelssignale aus dieser Tabelle ableiten.")
     st.caption("This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.")
     st.caption("Nutzungsbedingungen dieser Anwendung: Mit der Nutzung stimmen Nutzer den "

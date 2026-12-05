@@ -1,4 +1,5 @@
 import csv
+from test_table_support import render_status_for_test
 import html
 import io
 import json
@@ -97,8 +98,8 @@ class ProposalTests(unittest.TestCase):
         self.assertFalse(live_data.eligible(row,datetime(2026,9,16,12,tzinfo=timezone.utc),factor='GDP',currency='NZD')[0])
         st=MagicMock()
         with patch.object(live_data,'load',return_value={'currencies':{'NZD':{'GDP':row}}}):
-            live_data.render_status(st)
-        rows=[x for call in st.dataframe.call_args_list for x in call.args[0] if isinstance(x,dict)]
+            render_status_for_test(st)
+        rows=[x for call in st.table_inputs.call_args_list for x in call.args[0] if isinstance(x,dict)]
         target=next(x for x in rows if x.get('Währung')=='NZD' and x.get('Faktor')=='GDP')
         self.assertIn('Neuseeland',target['Nächster Quellentermin'])
         self.assertIn('unbekannt',target['Nächster Quellentermin'])

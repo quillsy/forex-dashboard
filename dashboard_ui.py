@@ -20,7 +20,7 @@ def plain_text(value):
     return clean.strip() if clean != value else value
 
 
-def _native_table_data(data):
+def _export_table_data(data):
     """Keep values/types, removing pictograms in a separate display copy only."""
     import pandas as pd
     if isinstance(data, pd.DataFrame):
@@ -35,10 +35,10 @@ def _native_table_data(data):
             result.iat[r, c] = value
         return result
     if isinstance(data, list):
-        clean = [_native_table_data(value) for value in data]
+        clean = [_export_table_data(value) for value in data]
         return data if all(a is b for a, b in zip(data, clean)) else clean
     if isinstance(data, dict):
-        clean = {key: _native_table_data(value) for key, value in data.items()}
+        clean = {key: _export_table_data(value) for key, value in data.items()}
         return data if all(clean[key] is value for key, value in data.items()) else clean
     return plain_text(data)
 
@@ -72,13 +72,81 @@ def _table_cell(value, column):
     return safe
 
 
-def render_table(ui, data, *, title='Datentabelle', key, page_size=50, **options):
-    """Read-only table skin plus the unchanged native table for search/export.
-
-    No columns are dropped. Pagination limits only the HTML view; the native
-    tools retain the complete original values; decorative Unicode pictograms are removed in a display copy.
-    """
+def _numeric_table_column(frame, index):
     import re
+    import pandas as pd
+    values = [_table_text(value) for value in frame.iloc[:, index]]
+    values = [value for value in values if value not in ('—', 'N/A', 'Unbekannt', 'Pending')]
+    return (pd.api.types.is_numeric_dtype(frame.iloc[:, index])
+            or (bool(values) and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?\s*(?:%|pp|pts|/\d+)?', value) for value in values)))
+
+
+def table_view(frame, query='', sort_index=-1, descending=False):
+    """Filter and order a display copy, preserving original cells and row identity."""
+    import re
+    from decimal import Decimal, InvalidOperation
+    positions = list(range(len(frame)))
+    if isinstance(query, str) and query.strip():
+        needle = query.strip().casefold()
+        positions = [position for position in positions if needle in ' '.join(
+            _table_text(value) + ' ' + CURRENCY_NAMES.get(_table_text(value), '')
+            for value in frame.iloc[position]).casefold()]
+    if type(sort_index) is int and 0 <= sort_index < len(frame.columns):
+        numeric = _numeric_table_column(frame, sort_index)
+        keys = {}
+        for position in positions:
+            text = _table_text(frame.iloc[position, sort_index])
+            if text in ('—', 'N/A', 'Unbekannt', 'Pending'):
+                keys[position] = None
+            elif numeric:
+                match = re.match(r'^([+\-−]?\d+(?:[.,]\d+)?)', text)
+                try:
+                    keys[position] = Decimal(match.group(1).replace('−', '-').replace(',', '.')) if match else None
+                except InvalidOperation:
+                    keys[position] = None
+            else:
+                keys[position] = text.casefold()
+        positions = (sorted((position for position in positions if keys[position] is not None),
+                            key=lambda position: keys[position], reverse=descending is True)
+                     + [position for position in positions if keys[position] is None])
+    return frame.iloc[positions]
+
+
+def table_csv(data):
+    """Complete export; view filters, paging and clipping never remove records."""
+    import pandas as pd
+    clean = _export_table_data(data)
+    frame = clean if isinstance(clean, pd.DataFrame) else pd.DataFrame(clean)
+    return frame.to_csv(index=False).encode('utf-8-sig')
+
+
+def render_csv(ui, data, *, key):
+    ui.download_button('Alle Daten als CSV', data=table_csv(data), file_name=key + '.csv',
+                       mime='text/csv', key=key + '_csv', on_click='ignore')
+
+
+def _column_width(column, numeric):
+    import re
+    name = str(column)
+    if name in ('Währung', 'Currency'):
+        return 160
+    if numeric:
+        return 140
+    if re.search(r'grund|hinweis|warnung|beleg|datensatz|herkunft|nachweis', name, re.I):
+        return 380
+    if re.search(r'quelle|source|instrument|messzeitraum', name, re.I):
+        return 280
+    if re.search(r'datum|date|periode|geprüft|abruf|veröffentlicht|wirksam|entscheidung', name, re.I):
+        return 220
+    return 200
+
+
+def _fixed_cell(inner, full_text):
+    return '<div class="fx-fixed-cell" title="' + escape(full_text, quote=True) + '">' + inner + '</div>'
+
+
+def render_table(ui, data, *, title='Datentabelle', key, page_size=12, **options):
+    """Fixed read-only layout; no spreadsheet grid or size settings are exposed."""
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
     columns = list(frame.columns)
@@ -87,45 +155,60 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=50, **options
                'Last Decision': 'Letzte Entscheidung', 'Verification Status': 'Verifikationsstatus',
                'Last Verified': 'Zuletzt geprüft', 'Source': 'Quelle', 'Freshness': 'Aktualität',
                'Change': 'Veränderung', 'OECD Expectations': 'OECD-Erwartungen'}
+    with ui.expander(title + ' · Suchen und Exportieren', expanded=False):
+        query = ui.text_input('In ' + title + ' suchen', key=key + '_search')
+        order = ui.selectbox('Sortierung · ' + title, [-1] + list(range(len(columns))),
+                             format_func=lambda i: 'Originale Reihenfolge' if i == -1 else aliases.get(str(columns[i]), str(columns[i])) + f' · Spalte {i + 1}',
+                             key=key + '_sort')
+        descending = ui.checkbox('Absteigend · ' + title, value=False, key=key + '_descending')
+        render_csv(ui, data, key=key)
+    query = query if isinstance(query, str) else ''
+    order = order if type(order) is int else -1
+    view = table_view(frame, query, order, descending is True)
     page = 0
-    if len(frame) > page_size:
-        page = ui.selectbox(title + ' · Zeilen', range((len(frame) + page_size - 1) // page_size),
-                            format_func=lambda i: f'{i * page_size + 1}–{min((i + 1) * page_size, len(frame))} von {len(frame)}',
+    if len(view) > page_size:
+        page = ui.selectbox(title + ' · Seite', range((len(view) + page_size - 1) // page_size),
+                            format_func=lambda i: f'{i * page_size + 1}–{min((i + 1) * page_size, len(view))} von {len(view)}',
                             key=key + '_page')
-        if type(page) is not int or page < 0 or page * page_size >= len(frame):
+        if type(page) is not int or page < 0 or page * page_size >= len(view):
             page = 0
     start = page * page_size
-    view = frame.iloc[start:start + page_size]
-    numeric = []
-    for index, column in enumerate(columns):
-        values = [_table_text(value) for value in frame.iloc[:, index]]
-        values = [value for value in values if value not in ('—', 'N/A', 'Unbekannt', 'Pending')]
-        numeric.append(bool(re.search(r'score|perzentil|rendite|quote|pmi|wachstum|divergenz|^wert$|^gewicht|^return|^entry|^faktoren$|abdeckung', str(column), re.I))
-                       or (bool(values) and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?\s*(?:%|pp|pts|/\d+)?', value)
-                                                for value in values)))
+    shown = view.iloc[start:start + page_size]
+    numeric = [_numeric_table_column(frame, i) for i in range(len(columns))]
+    widths = [_column_width(column, numeric[i]) for i, column in enumerate(columns)]
+    colgroup = '<colgroup>' + ''.join('<col style="width:' + str(width) + 'px">' for width in widths) + '</colgroup>'
     headings = ''.join('<th scope="col"' + (' class="fx-number"' if numeric[i] else '') + '>'
-                       + escape(aliases.get(str(column), str(column))) + '</th>'
-                       for i, column in enumerate(columns))
+                       + escape(aliases.get(str(column), str(column))) + '</th>' for i, column in enumerate(columns))
     body = []
-    for row in view.itertuples(index=False, name=None):
+    for row in shown.itertuples(index=False, name=None):
         cells = []
         for index, (column, value) in enumerate(zip(columns, row)):
             tag = 'th' if index == 0 else 'td'
             attrs = ' scope="row"' if index == 0 else ''
             if numeric[index]:
                 attrs += ' class="fx-number"'
-            cells.append('<' + tag + attrs + '>' + _table_cell(value, column) + '</' + tag + '>')
+            cells.append('<' + tag + attrs + '>' + _fixed_cell(_table_cell(value, column), _table_text(value)) + '</' + tag + '>')
         body.append('<tr>' + ''.join(cells) + '</tr>')
     if not body:
-        body.append('<tr><td colspan="' + str(max(1, len(columns))) + '">Keine Einträge vorhanden.</td></tr>')
+        body.append('<tr><td colspan="' + str(max(1, len(columns))) + '"><div class="fx-fixed-cell">Keine Einträge vorhanden.</div></td></tr>')
     ui.markdown('<div class="fx-data-table-wrap" role="region" tabindex="0" aria-label="' + escape(title, quote=True)
-                + '"><table class="fx-data-table"><caption class="fx-sr-only">' + escape(title)
-                + '</caption><thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
+                + '"><table class="fx-data-table" style="width:' + str(sum(widths) or 400) + 'px"><caption class="fx-sr-only">' + escape(title)
+                + '</caption>' + colgroup + '<thead><tr>' + headings + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>',
                 unsafe_allow_html=True)
-    if len(frame) > page_size:
-        ui.caption(f'Zeilen {start + 1}–{min(start + page_size, len(frame))} von {len(frame)} · Alle {len(columns)} Spalten. Vollständige Suche und Export in den Tabellenwerkzeugen.')
-    with ui.expander(title + ' · Suche, Sortierung und CSV', expanded=False):
-        ui.dataframe(_native_table_data(data), **options)
+    if len(view) > page_size or query.strip():
+        ui.caption(f'Zeilen {start + 1 if len(view) else 0}–{min(start + page_size, len(view))} von {len(view)} · {len(frame)} insgesamt. CSV enthält alle Daten.')
+    if len(shown):
+        with ui.expander(title + ' · Vollständige Zeilendetails', expanded=False):
+            ui.caption('Die Liste bleibt unverändert. Hier sind auch längere Texte vollständig lesbar.')
+            selected = ui.selectbox('Zeile · ' + title, range(len(shown)),
+                                    format_func=lambda i: f'Zeile {start + i + 1} · ' + ' · '.join(_table_text(value) for value in shown.iloc[i, :2]),
+                                    key=key + '_details_' + str(page))
+            if type(selected) is not int or not 0 <= selected < len(shown):
+                selected = 0
+            details = ''.join('<dt>' + escape(aliases.get(str(column), str(column))) + '</dt><dd>'
+                              + escape(_table_text(value)).replace('\n', '<br>') + '</dd>'
+                              for column, value in zip(columns, shown.iloc[selected]))
+            ui.markdown('<dl class="fx-row-details">' + details + '</dl>', unsafe_allow_html=True)
 
 
 def theme_url(url, mode):
@@ -164,26 +247,28 @@ def render_overview(ui, overview, rows, base, quote):
                ('Arbeitsmarkt', 'Arbeitslosenquote (%)'), ('PMI', 'PMI (Index)'),
                ('GDP', 'Reales GDP (% zum Vorjahr)')]
     headings = ['Währung', '2J (%)', 'Inflation YoY (%)', 'Arbeitsmarkt (%)', 'PMI', 'BIP YoY (%)', 'Faktoren', 'CORE-Abdeckung']
+    heading_labels = {'Arbeitsmarkt (%)': 'Arbeitslos (%)', 'CORE-Abdeckung': 'CORE (%)'}
     body = []
     coverage = {}
     for item in overview:
         currency = item['Währung']
         coverage[currency] = item['Gewichtete CORE-Abdeckung']
-        cells = [f'<th scope="row"><b class="fx-currency-code">{escape(currency)}</b><small>{escape(CURRENCY_NAMES.get(currency, currency))}</small></th>']
+        cells = ['<th scope="row">' + _fixed_cell(_table_cell(currency, 'Währung'), currency) + '</th>']
         for factor, label in columns:
             value = item[label]
             row = next(r for r in rows if r['Währung'] == currency and r['Faktor'] == factor)
             if value == '—':
-                cells.append('<td class="fx-unavailable">—<small>Gesperrt</small></td>')
+                cells.append('<td class="fx-unavailable">' + _fixed_cell('—<small>Gesperrt</small>', 'Gesperrt') + '</td>')
             else:
                 number, _, period = value.partition(' · ')
                 provisional = row['Veröffentlichungsstatus'] == 'Amtlich vorläufig'
                 state = 'fx-provisional' if provisional else 'fx-verified'
                 status = 'Amtlich vorläufig' if provisional else 'Geprüft'
-                cells.append(f'<td>{escape(number)}<small class="{state}" title="{status}">'
-                             f'{escape(period)}<span class="fx-sr-only"> · {status}</span></small></td>')
-        cells.append(f'<td class="fx-count">{escape(item["Faktoren"])}</td>')
-        cells.append(f'<td class="fx-coverage">{escape(item["Gewichtete CORE-Abdeckung"])}</td>')
+                marker = '<span class="fx-provisional"> vorl.</span>' if provisional else ''
+                cells.append('<td>' + _fixed_cell(f'{escape(number)}{marker}<small class="{state}">'
+                             f'{escape(period)}<span class="fx-sr-only"> · {status}</span></small>', value + ' · ' + status) + '</td>')
+        cells.append('<td class="fx-count">' + _fixed_cell(escape(item['Faktoren']), item['Faktoren']) + '</td>')
+        cells.append('<td class="fx-coverage">' + _fixed_cell(escape(item['Gewichtete CORE-Abdeckung']), item['Gewichtete CORE-Abdeckung']) + '</td>')
         selected = ' class="fx-selected"' if currency in (base, quote) else ''
         body.append('<tr' + selected + '>' + ''.join(cells) + '</tr>')
     reasons = []
@@ -192,8 +277,8 @@ def render_overview(ui, overview, rows, base, quote):
         reasons.append(f'<p><strong>{escape(currency)}</strong> {escape(", ".join(missing) or "Vollständig geprüft")}</p>')
     complete = base != quote and coverage.get(base) == coverage.get(quote) == '100%'
     pair_label = 'Daten vollständig' if complete else 'Signal gesperrt'
-    table = ('<div class="fx-table-wrap" role="region" aria-label="Fundamentaldaten" tabindex="0"><table class="fx-table"><thead><tr>'
-             + ''.join(f'<th scope="col">{escape(label)}</th>' for label in headings)
+    table = ('<div class="fx-table-wrap" role="region" aria-label="Fundamentaldaten" tabindex="0"><table class="fx-table"><colgroup><col style="width:120px"><col style="width:75px"><col style="width:105px"><col style="width:100px"><col style="width:60px"><col style="width:95px"><col style="width:65px"><col style="width:100px"></colgroup><thead><tr>'
+             + ''.join(f'<th scope="col" title="{escape(label, quote=True)}">{escape(heading_labels.get(label, label))}</th>' for label in headings)
              + '</tr></thead><tbody>' + ''.join(body) + '</tbody></table></div>')
     ui.markdown('<div class="fx-summary"><div><label>Geprüfte Faktoren</label>'
                 f'<strong class="fx-good">{available}<small> / 40</small></strong></div>'
@@ -664,48 +749,51 @@ h1 {
     .fx-bias { padding:15px!important; }
 }
 
-/* Approved plain tables: neutral values, horizontal rules, separate raw tools. */
-.fx-data-table-wrap {
-    width:100%; overflow:auto; max-height:650px;
-    border:1px solid var(--fx-table-line,var(--fx-line));
-    border-radius:4px; background:var(--fx-table-bg,var(--fx-surface));
-    padding:0 16px; margin:.2rem 0 .4rem;
+/* Fixed editorial tables: no spreadsheet grid or resize controls. */
+.fx-data-table-wrap,.fx-table-wrap {
+    width:100%; overflow-x:auto; overflow-y:hidden;
+    border:0; border-radius:0; padding:0; margin:.2rem 0 .4rem;
 }
-.fx-data-table { width:100%; border:0!important; border-collapse:separate; border-spacing:0; font-size:.78rem; font-variant-numeric:tabular-nums; }
-.fx-data-table thead th {
-    position:sticky; top:0; z-index:1; text-align:left; font-size:.66rem;
+.fx-data-table,.fx-table {
+    table-layout:fixed; min-width:100%; border:0!important;
+    border-collapse:separate; border-spacing:0;
+    font-size:.78rem; font-variant-numeric:tabular-nums;
+}
+.fx-table { width:720px; }
+.fx-data-table thead th,.fx-table thead th {
+    height:48px; box-sizing:border-box; text-align:left; font-size:.65rem;
     font-weight:400; letter-spacing:.2px; color:var(--fx-muted);
-    background:var(--fx-table-bg,var(--fx-bg)); border:0;
+    border:0; border-bottom:1px solid var(--fx-table-line,var(--fx-line));
+    padding:10px 12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.fx-data-table tbody td,.fx-data-table tbody th,.fx-table tbody td,.fx-table tbody th {
+    height:72px; box-sizing:border-box; text-align:left; vertical-align:middle;
+    font-weight:400; padding:12px; border:0;
     border-bottom:1px solid var(--fx-table-line,var(--fx-line));
-    padding:13px 10px; white-space:nowrap;
+    min-width:0; max-width:none; color:var(--fx-text);
 }
-.fx-data-table tbody td,.fx-data-table tbody th {
-    text-align:left; vertical-align:middle; font-weight:400; line-height:1.6;
-    padding:13px 10px; border:0; border-bottom:1px solid var(--fx-table-line,var(--fx-line));
-    min-width:160px; max-width:32rem; overflow-wrap:normal; word-break:normal; color:var(--fx-text);
-}
-.fx-data-table tbody tr:last-child > * { border-bottom:0; }
+.fx-table thead th { padding-left:6px; padding-right:6px; font-size:.61rem; }
+.fx-table tbody td,.fx-table tbody th { padding-left:6px; padding-right:6px; }
+.fx-fixed-cell { height:44px; max-height:44px; overflow:hidden; line-height:22px; overflow-wrap:anywhere; }
 .fx-data-table tbody tr:hover { background:var(--fx-surface); }
-.fx-data-table .fx-number { text-align:right; white-space:nowrap; min-width:100px; }
-.fx-data-table small,.fx-table tbody th small { display:block; font-size:.65rem; line-height:1.5; color:var(--fx-muted); margin-top:5px; font-weight:400; }
+.fx-data-table .fx-number,.fx-table thead th:not(:first-child),.fx-table tbody td { text-align:right; }
+.fx-data-table small,.fx-table small { display:block; font-size:.65rem; line-height:20px; color:var(--fx-muted); margin:0; font-weight:400; max-width:none; }
 .fx-currency-code { font-size:.77rem; letter-spacing:.5px; font-weight:600; }
-.fx-table-status { display:inline-block; padding:3px 7px; border-radius:3px; font-size:.65rem; line-height:1.5; color:var(--fx-muted); background:var(--fx-surface); }
+.fx-table-status { display:inline-block; padding:1px 7px; border-radius:3px; font-size:.65rem; line-height:20px; color:var(--fx-muted); background:var(--fx-surface); }
 .fx-table-status-good { color:var(--fx-good); background:color-mix(in srgb,var(--fx-good) 8%,transparent); }
 .fx-table-status-warning { color:var(--fx-amber); background:color-mix(in srgb,var(--fx-amber) 8%,transparent); }
 .fx-table-status-error { color:var(--fx-red); background:color-mix(in srgb,var(--fx-red) 8%,transparent); }
 .fx-sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
-.fx-table-wrap { padding:0 16px; border:1px solid var(--fx-table-line,var(--fx-line)); border-radius:4px; background:var(--fx-table-bg,var(--fx-surface)); }
-.fx-table td { min-width:75px; padding:14px 10px; }
-.fx-table th { padding:13px 10px; }
-.fx-table .fx-verified { color:var(--fx-muted); }
-.fx-table tbody th { min-width:115px; }
-.fx-table tbody th small { max-width:135px; }
-[data-testid="stSidebar"] .fx-data-table-wrap { padding:0 8px; max-height:320px; }
-[data-testid="stSidebar"] .fx-data-table { font-size:.7rem; }
-[data-testid="stSidebar"] .fx-data-table thead th { font-size:.63rem; }
+.fx-row-details { display:grid; grid-template-columns:180px minmax(0,1fr); gap:0 24px; font-size:.78rem; }
+.fx-row-details dt,.fx-row-details dd { margin:0; padding:12px 0; border-bottom:1px solid var(--fx-line); line-height:1.7; overflow-wrap:anywhere; white-space:pre-wrap; }
+.fx-row-details dt { color:var(--fx-muted); font-weight:400; }
+.fx-workspace { grid-template-columns:minmax(0,1fr); }
+.fx-pair { border-left:0; border-top:1px solid var(--fx-line); padding:20px 0 0; }
+.fx-pair-title { margin:12px 0; }
 @media(max-width:640px) {
-    .fx-data-table-wrap { padding:0 8px; }
-    .fx-data-table tbody td,.fx-data-table tbody th { padding:11px 8px; }
+    .fx-row-details { grid-template-columns:minmax(0,1fr); }
+    .fx-row-details dt { border:0; padding-bottom:0; }
+    .fx-row-details dd { padding-top:4px; }
 }
 </style>
 """
