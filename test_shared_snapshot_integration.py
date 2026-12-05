@@ -1,4 +1,5 @@
 """One render pins CORE, policy and status without provider I/O."""
+from test_table_support import render_status_for_test
 import ast
 import copy
 import json
@@ -54,8 +55,8 @@ class SnapshotIntegrationTests(unittest.TestCase):
                 self.assertEqual(json.loads(Path(ns['POLICY_RATES_CACHE_FILE']).read_text())['batch'], 'old')
                 self.assertEqual(live_data.load(), before)
                 st = MagicMock()
-                live_data.render_status(st, authorized=True)
-                self.assertEqual(st.dataframe.call_args_list[-1].args[0][0]['Anbieter'], 'old.example')
+                render_status_for_test(st, authorized=True)
+                self.assertEqual(st.table_inputs.call_args_list[-1].args[0][0]['Anbieter'], 'old.example')
                 # The next render may adopt the new generation, never mid-render.
                 ns['prepare_live_snapshot']()
                 self.assertEqual(live_data.load(), after)

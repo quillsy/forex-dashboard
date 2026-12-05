@@ -13,6 +13,9 @@ from provider_transport import CollectorTransport
 
 NOW = datetime(2026, 9, 7, 12, tzinfo=timezone.utc)
 
+from test_table_support import render_status_for_test
+
+
 class LiveDataTests(unittest.TestCase):
     def eurostat_gdp_period(self, quarter='2026-Q3', value=1.3):
         # Pure future fixture: this is not a published Q3 value or release time.
@@ -457,8 +460,8 @@ class LiveDataTests(unittest.TestCase):
         self.assertIsNone(live.details('CAD', NOW, data)['Geldpolitik'])
         st = MagicMock()
         with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=NOW):
-            live.render_status(st)
-        rows = st.dataframe.call_args_list[1].args[0]
+            render_status_for_test(st)
+        rows = st.table_inputs.call_args_list[1].args[0]
         cad = next(row for row in rows if row['Währung'] == 'CAD' and row['Faktor'] == 'Geldpolitik')
         self.assertEqual(cad['Status'], 'Gesperrt')
         self.assertIsNone(cad['Wert'])
@@ -493,7 +496,7 @@ class LiveDataTests(unittest.TestCase):
         }}
         st = MagicMock()
         with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=NOW):
-            live.render_status(st)
+            render_status_for_test(st)
         captions = [call.args[0] for call in st.caption.call_args_list]
         self.assertIn('This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.', captions)
         self.assertTrue(any('FRED® API Terms of Use' in text and 'Mit der Nutzung' in text for text in captions))
@@ -570,8 +573,8 @@ class LiveDataTests(unittest.TestCase):
         self.assertIn('2026-07', result['_blocking_reasons']['Arbeitsmarkt'])
         st = MagicMock()
         with patch.object(live, 'load', return_value=restored), patch.object(live, 'now_utc', return_value=NOW):
-            live.render_status(st)
-        rows = st.dataframe.call_args_list[1].args[0]
+            render_status_for_test(st)
+        rows = st.table_inputs.call_args_list[1].args[0]
         aud = next(r for r in rows if r['Währung']=='AUD' and r['Faktor']=='Arbeitsmarkt')
         self.assertEqual(aud['Status'], 'Gesperrt')
         self.assertIn('2026-07', aud['Grund'])
@@ -634,8 +637,8 @@ class LiveDataTests(unittest.TestCase):
         self.assertIn('2026-Q3', details['_blocking_reasons']['Arbeitsmarkt'])
         st = MagicMock()
         with patch.object(live, 'load', return_value=restored), patch.object(live, 'now_utc', return_value=due + timedelta(minutes=1)):
-            live.render_status(st)
-        rows = st.dataframe.call_args_list[1].args[0]
+            render_status_for_test(st)
+        rows = st.table_inputs.call_args_list[1].args[0]
         chf = next(r for r in rows if r['Währung'] == 'CHF' and r['Faktor'] == 'Arbeitsmarkt')
         self.assertEqual(chf['Status'], 'Gesperrt')
         self.assertIn('2026-Q3', chf['Grund'])
@@ -825,8 +828,8 @@ class LiveDataTests(unittest.TestCase):
         self.assertEqual(result['_freshness']['Arbeitsmarkt'], 'AGING')
         st = MagicMock()
         with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=viewed):
-            live.render_status(st)
-        rows = st.dataframe.call_args_list[1].args[0]
+            render_status_for_test(st)
+        rows = st.table_inputs.call_args_list[1].args[0]
         item = next(item for item in rows if item['Währung'] == 'JPY' and item['Faktor'] == 'Arbeitsmarkt')
         self.assertEqual(item['Aktualität'], 'AGING')
 
@@ -965,8 +968,8 @@ class LiveDataTests(unittest.TestCase):
             'GBP':{'Geldpolitik':{'score':None,'last_error':'SOURCE_UNAVAILABLE','observation':{}}}}}
         st=MagicMock()
         with patch.object(live,'load',return_value=data), patch.object(live,'now_utc',return_value=NOW):
-            live.render_status(st)
-        rows=st.dataframe.call_args_list[1].args[0]
+            render_status_for_test(st)
+        rows=st.table_inputs.call_args_list[1].args[0]
         usd=next(r for r in rows if r['Währung']=='USD' and r['Faktor']=='Geldpolitik')
         gbp=next(r for r in rows if r['Währung']=='GBP' and r['Faktor']=='Geldpolitik')
         self.assertEqual(usd['Wert'],4.34)
@@ -980,12 +983,12 @@ class LiveDataTests(unittest.TestCase):
         data={'completed_at':NOW.isoformat(),'currencies':{'NZD':{'Arbeitsmarkt':record,'GDP':expired}}}
         st=MagicMock()
         with patch.object(live,'load',return_value=data), patch.object(live,'now_utc',return_value=NOW+timedelta(hours=2)):
-            live.render_status(st)
-        overview=st.dataframe.call_args_list[0].args[0]
+            render_status_for_test(st)
+        overview=st.table_inputs.call_args_list[0].args[0]
         nzd=next(row for row in overview if row['Währung']=='NZD')
         self.assertEqual(nzd['Arbeitslosenquote (%)'],'5.60 · 2026-06-30')
         self.assertEqual(nzd['Reales GDP (% zum Vorjahr)'],'—')
-        source_rows=st.dataframe.call_args_list[1].args[0]
+        source_rows=st.table_inputs.call_args_list[1].args[0]
         labour=next(r for r in source_rows if r['Währung']=='NZD' and r['Faktor']=='Arbeitsmarkt')
         gdp=next(r for r in source_rows if r['Währung']=='NZD' and r['Faktor']=='GDP')
         self.assertEqual(labour['Wert'],5.6)
@@ -1002,8 +1005,8 @@ class LiveDataTests(unittest.TestCase):
             data={'completed_at':NOW.isoformat(),'currencies':{'EUR':{'Inflation':record}}}
             st=MagicMock()
             with patch.object(live,'load',return_value=data), patch.object(live,'now_utc',return_value=NOW):
-                live.render_status(st)
-            overview=st.dataframe.call_args_list[0].args[0]
+                render_status_for_test(st)
+            overview=st.table_inputs.call_args_list[0].args[0]
             eur=next(row for row in overview if row['Währung']=='EUR')
             self.assertEqual(eur['Inflation (% zum Vorjahr)'],'3.20 · 2026-08 (vorläufig) · HICP · EA21 fix')
 
@@ -1015,11 +1018,11 @@ class LiveDataTests(unittest.TestCase):
             'FRESH',NOW.isoformat())
         st=MagicMock()
         with patch.object(live,'load',return_value={'completed_at':NOW.isoformat(),'currencies':{'CHF':{'Inflation':record}}}), patch.object(live,'now_utc',return_value=NOW):
-            live.render_status(st)
-        overview=next(r for r in st.dataframe.call_args_list[0].args[0] if r['Währung']=='CHF')
+            render_status_for_test(st)
+        overview=next(r for r in st.table_inputs.call_args_list[0].args[0] if r['Währung']=='CHF')
         self.assertEqual(overview['Faktoren'],'1/5')
         self.assertEqual(overview['Gewichtete CORE-Abdeckung'],'20%')
-        row=next(r for r in st.dataframe.call_args_list[1].args[0] if r['Währung']=='CHF' and r['Faktor']=='Inflation')
+        row=next(r for r in st.table_inputs.call_args_list[1].args[0] if r['Währung']=='CHF' and r['Faktor']=='Inflation')
         self.assertEqual(row['Veröffentlichungsstatus'],'Amtlich vorläufig')
         self.assertEqual(row['Datensatz'],record['observation']['source_title'])
         self.assertIn('dam-api.bfs.admin.ch',row['Quellenlink'])
@@ -1039,12 +1042,12 @@ class LiveDataTests(unittest.TestCase):
                 self.assertEqual(details['_observations']['Inflation']['value'],0.9)
                 st=MagicMock()
                 with patch.object(live,'load',return_value=data),patch.object(live,'now_utc',return_value=NOW):
-                    live.render_status(st)
-                overview=next(r for r in st.dataframe.call_args_list[0].args[0] if r['Währung']=='CHF')
+                    render_status_for_test(st)
+                overview=next(r for r in st.table_inputs.call_args_list[0].args[0] if r['Währung']=='CHF')
                 self.assertEqual(overview['Faktoren'],'0/5')
                 self.assertEqual(overview['Gewichtete CORE-Abdeckung'],'0%')
                 self.assertEqual(overview['Inflation (% zum Vorjahr)'],'—')
-                row=next(r for r in st.dataframe.call_args_list[1].args[0] if r['Währung']=='CHF' and r['Faktor']=='Inflation')
+                row=next(r for r in st.table_inputs.call_args_list[1].args[0] if r['Währung']=='CHF' and r['Faktor']=='Inflation')
                 self.assertEqual(row['Status'],'Gesperrt')
                 self.assertEqual(row['Grund'],'Kein abgeschlossener Live-Datensatz')
                 self.assertIsNone(row['Wert'])
@@ -1062,8 +1065,8 @@ class LiveDataTests(unittest.TestCase):
                 original=copy.deepcopy(data)
                 st=MagicMock()
                 with patch.object(live,'load',return_value=data),patch.object(live,'now_utc',return_value=at):
-                    live.render_status(st)
-                row=next(r for r in st.dataframe.call_args_list[1].args[0]
+                    render_status_for_test(st)
+                row=next(r for r in st.table_inputs.call_args_list[1].args[0]
                          if r['Währung']=='USD' and r['Faktor']=='Geldpolitik')
                 self.assertEqual(row['Status'],'Gesperrt')
                 self.assertIsNone(row['Wert'])
@@ -1085,15 +1088,15 @@ class LiveDataTests(unittest.TestCase):
         self.assertEqual(result['_blocking_reasons']['PMI'], 'PMI licence unresolved')
         st = MagicMock()
         with patch.object(live, 'load', return_value={'currencies': {'EUR': {'PMI': row}}}):
-            live.render_status(st)
-        block_rows = st.dataframe.call_args_list[2].args[0]
+            render_status_for_test(st)
+        block_rows = st.table_inputs.call_args_list[2].args[0]
         eur = next(item for item in block_rows if item['Währung'] == 'EUR')
         self.assertIn('PMI: PMI licence unresolved', eur['Sperrgründe'])
         row['reason'] = 'PMI: Anbieterfreigabe fehlt'
         st = MagicMock()
         with patch.object(live, 'load', return_value={'currencies': {'EUR': {'PMI': row}}}):
-            live.render_status(st)
-        block_rows = st.dataframe.call_args_list[2].args[0]
+            render_status_for_test(st)
+        block_rows = st.table_inputs.call_args_list[2].args[0]
         eur = next(item for item in block_rows if item['Währung'] == 'EUR')
         self.assertIn('PMI: Anbieterfreigabe fehlt', eur['Sperrgründe'])
         self.assertNotIn('PMI: PMI:', eur['Sperrgründe'])
@@ -1246,8 +1249,8 @@ class LiveDataTests(unittest.TestCase):
             (path / 'data_collection_status.json').write_text(json.dumps({'providers': {'runtime.example': {'status': 'SUCCESS'}}}))
             st = MagicMock()
             with patch.object(live, 'selected_live_directory', return_value=path), patch.object(live, 'load', return_value={}):
-                live.render_status(st, authorized=True)
-            providers = st.dataframe.call_args_list[-1].args[0]
+                render_status_for_test(st, authorized=True)
+            providers = st.table_inputs.call_args_list[-1].args[0]
             self.assertEqual(providers[0]['Anbieter'], 'runtime.example')
 
     def test_invalid_previous_record_does_not_hide_current_failure_reason(self):
@@ -1290,9 +1293,9 @@ class FreshnessDeadlineDisplayTests(unittest.TestCase):
         st = MagicMock()
         with patch.object(live, 'load', return_value=data), \
              patch.object(live, 'now_utc', return_value=now or self.COMPLETED):
-            live.render_status(st)
+            render_status_for_test(st)
         self.assertEqual(data, original)
-        rows = st.dataframe.call_args_list[1].args[0]
+        rows = st.table_inputs.call_args_list[1].args[0]
         return next(row for row in rows if row['Währung'] == currency and row['Faktor'] == factor)
 
     def test_known_release_and_earlier_hourly_check_are_shown_separately(self):
@@ -2538,8 +2541,8 @@ class PolicyDeadlineCollectorTests(unittest.TestCase):
         def render_at(now):
             st = MagicMock()
             with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=now):
-                live.render_status(st)
-            rows = st.dataframe.call_args_list[1].args[0]
+                render_status_for_test(st)
+            rows = st.table_inputs.call_args_list[1].args[0]
             return st, next(row for row in rows if row['Währung'] == 'EUR' and row['Faktor'] == 'Geldpolitik')
 
         st, before = render_at(self.now)
