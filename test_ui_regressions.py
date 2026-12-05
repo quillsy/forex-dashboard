@@ -33,14 +33,14 @@ def rendered_tables(app):
                 self.rows.append(self.row); self.row=None
     result=[]
     for element in app.markdown:
-        if 'class="fx-data-table"' in element.value:
+        if 'class="fx-data-table' in element.value:
             parser=TableParser(); parser.feed(element.value)
             if parser.rows: result.append(pd.DataFrame(parser.rows[1:], columns=parser.rows[0]))
     return result
 
 def table_markup(ui):
     return next(call.args[0] for call in reversed(ui.markdown.call_args_list)
-                if 'class="fx-data-table"' in call.args[0])
+                if 'class="fx-data-table' in call.args[0])
 
 
 class UIRegressions(unittest.TestCase):
@@ -353,7 +353,7 @@ class ApprovedTableTests(unittest.TestCase):
         self.assertEqual(len(app.exception),0); self.assertEqual(len(app.dataframe),0)
         next(widget for widget in app.selectbox if widget.key=='actual_page').set_value(2).run()
         self.assertEqual(len(app.exception),0)
-        markup=next(item.value for item in app.markdown if 'class="fx-data-table"' in item.value)
+        markup=next(item.value for item in app.markdown if 'class="fx-data-table' in item.value)
         self.assertIn('Originalquelle 100',markup); self.assertIn('Originalquelle 119',markup)
         next(widget for widget in app.selectbox if widget.key=='actual_details_2').set_value(19).run()
         self.assertIn('Originalquelle 119',app.markdown[-1].value)
@@ -394,6 +394,42 @@ class ApprovedTableTests(unittest.TestCase):
         exported = pd.read_csv(StringIO(table_csv(frame).decode('utf-8-sig')))
         pd.testing.assert_frame_equal(exported, original)
         pd.testing.assert_frame_equal(frame, original)
+
+    def test_compact_sidebar_keeps_key_value_and_complete_details_export(self):
+        import pandas as pd
+        from io import StringIO
+        from unittest.mock import MagicMock
+        from dashboard_ui import render_table
+        frame = pd.DataFrame({'Currency': ['CHF'], 'Central Bank': ['SNB'],
+                              'Policy Instrument': ['SNB Policy Rate'], 'Aktueller Live-Zins': ['0.00%'],
+                              'Verification Status': ['VERIFIED'], 'Source': ['Amtlicher vollständiger Nachweis']})
+        before = frame.copy(deep=True)
+        ui = MagicMock()
+        render_table(ui, frame, key='compact', display_columns=(0, 3))
+        markup = table_markup(ui)
+        self.assertIn('fx-compact-table', markup)
+        self.assertIn('Live-Zins', markup)
+        self.assertIn('0.00%', markup)
+        self.assertNotIn('Amtlicher vollständiger Nachweis', markup)
+        self.assertIn('Amtlicher vollständiger Nachweis', ui.markdown.call_args.args[0])
+        self.assertIn('VERIFIED', ui.markdown.call_args.args[0])
+        exported = pd.read_csv(StringIO(ui.download_button.call_args.kwargs['data'].decode('utf-8-sig')))
+        pd.testing.assert_frame_equal(exported, before)
+        pd.testing.assert_frame_equal(frame, before)
+        ui.dataframe.assert_not_called()
+
+    def test_real_compact_sidebar_renders_currency_and_value_without_grid(self):
+        code = ("import streamlit as st\nfrom dashboard_ui import CSS, render_table\n"
+                "st.markdown(CSS, unsafe_allow_html=True)\n"
+                "with st.sidebar:\n"
+                "    render_table(st, [{'Währung':'EUR','Perzentil':'5.8%','Quelle':'Vollständiger Beleg'}], key='compact', display_columns=(0,1))\n")
+        app = AppTest.from_string(code).run()
+        self.assertEqual(len(app.exception), 0)
+        self.assertEqual(len(app.dataframe), 0)
+        frame = rendered_tables(app)[0]
+        self.assertEqual(frame.columns.tolist(), ['Währung', 'Perzentil'])
+        self.assertEqual(frame.iloc[0]['Perzentil'], '5.8%')
+        self.assertIn('Vollständiger Beleg', app.sidebar.markdown[-1].value)
 
 
 if __name__ == '__main__':
