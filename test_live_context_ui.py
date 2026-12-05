@@ -135,9 +135,11 @@ class LiveContextTests(unittest.TestCase):
         self.assertIn('manuell', ui.warning.call_args.args[0])
         self.assertIn('manuelle Werte', figure.update_layout.call_args.kwargs['title'])
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['MANUAL OVERRIDE', 'UNAVAILABLE'])
-        self.assertIn('Quelle:', bar.call_args.kwargs['hovertemplate'])
-        self.assertIn('Datenquelle', bar.call_args.kwargs['hovertemplate'])
-        self.assertNotIn('%{y', bar.call_args.kwargs['hovertemplate'])
+        self.assertNotIn('Quelle', bar.call_args.kwargs['hovertemplate'])
+        self.assertNotIn('%{customdata}', bar.call_args.kwargs['hovertemplate'])
+        self.assertIn('%{y:.2f}%', bar.call_args.kwargs['hovertemplate'])
+        self.assertEqual(bar.call_args.kwargs['text'], ['9.00%', 'N/A'])
+        self.assertNotIn('Tooltip', ui.warning.call_args.args[0])
         self.assertEqual(ns['df_rates_plot'].iloc[0]['Zinssatz'], 9.0)
         self.assertTrue(ns['df_rates_plot']['Zinssatz'].isna().iloc[1])
 
@@ -148,6 +150,8 @@ class LiveContextTests(unittest.TestCase):
         self.assertEqual(figure.update_layout.call_args.kwargs['title'], '<b>Zentralbank-Leitzinsen der G8</b>')
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['Federal Reserve', 'UNAVAILABLE'])
         self.assertEqual(list(bar.call_args.kwargs['x']), ['USD', 'JPY'])
+        self.assertIn('%{y:.2f}%', bar.call_args.kwargs['hovertemplate'])
+        self.assertNotIn('%{customdata}', bar.call_args.kwargs['hovertemplate'])
         self.assertEqual(figure.update_layout.call_args.kwargs['xaxis']['tickangle'], 0)
 
 
