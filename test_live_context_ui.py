@@ -136,6 +136,8 @@ class LiveContextTests(unittest.TestCase):
         self.assertIn('manuelle Werte', figure.update_layout.call_args.kwargs['title'])
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['MANUAL OVERRIDE', 'UNAVAILABLE'])
         self.assertIn('Quelle:', bar.call_args.kwargs['hovertemplate'])
+        self.assertIn('Datenquelle', bar.call_args.kwargs['hovertemplate'])
+        self.assertNotIn('%{y', bar.call_args.kwargs['hovertemplate'])
         self.assertEqual(ns['df_rates_plot'].iloc[0]['Zinssatz'], 9.0)
         self.assertTrue(ns['df_rates_plot']['Zinssatz'].isna().iloc[1])
 

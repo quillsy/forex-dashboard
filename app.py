@@ -8449,7 +8449,7 @@ if not getattr(st, "_mock_mode", False):
             text=[f"{r:.2f}%" if finite_number(r) is not None else "N/A" for r in df_rates_plot["Zinssatz"]],
             textposition='auto',
             customdata=df_rates_plot["Quelle"],
-            hovertemplate="%{x}<br>Zinssatz: %{y:.2f}%<br>Quelle: %{customdata}<extra></extra>",
+            hovertemplate="<b>Datenquelle · %{x}</b><br>Quelle: %{customdata}<extra></extra>",
             name="Zinssatz"
         ))
         fig_rates_g8.update_layout(
