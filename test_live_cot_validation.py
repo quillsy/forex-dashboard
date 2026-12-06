@@ -45,7 +45,7 @@ def forbidden(*args, **kwargs):
     raise AssertionError("No provider, file, or network access is allowed")
 
 
-def functions_namespace(*, real_manual_reader=False):
+def functions_namespace(*, real_manual_reader=False, real_publication=False):
     names = {"finite_number", "parse_live_cot_frames", "get_live_cot_details",
              "get_live_cot_rows", "save_manual_cot_entry", "load_live_manual_cot"}
     nodes = [copy.deepcopy(node) for node in TREE.body
@@ -56,7 +56,9 @@ def functions_namespace(*, real_manual_reader=False):
     ns = {"pd": pd, "np": np, "math": math, "re": re, "json": json,
           "datetime": datetime, "timedelta": timedelta, "timezone": timezone, "os": os,
           "urlparse": urlparse, "urlsplit": urlsplit, "CURRENCIES": CURRENCIES,
-          "COT_SYMBOLS": COT_SYMBOLS, "load_cot_year_cached": Mock(return_value=None),
+          "COT_SYMBOLS": COT_SYMBOLS, "load_cot_year_cached": Mock(side_effect=forbidden),
+          "load_live_cot_context": Mock(return_value=None),
+          "live_data": SimpleNamespace(selected_live_directory=lambda: Path("a" * 40)),
           "load_manual_cot": Mock(side_effect=forbidden), "operator_is_authorized": lambda: False,
           "open": Mock(side_effect=forbidden), "requests": SimpleNamespace(get=forbidden),
           "st": Mock(), "get_cot_signal": Mock(side_effect=forbidden),
@@ -67,6 +69,8 @@ def functions_namespace(*, real_manual_reader=False):
             and target.id == "LIVE_COT_SYMBOLS" for target in node.targets)] + nodes,
         type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), "<live-cot-functions>", "exec"), ns)
+    if not real_publication:
+        ns["_live_cot_publication"] = Mock(side_effect=lambda result, context, now: result)
     if not real_manual_reader:
         ns["load_live_manual_cot"] = Mock(return_value={})
     return ns
@@ -80,6 +84,16 @@ def frame(nets=(1, 2, 3, 4, 5, 2), *, code=CODE, age=0, end=None):
                          DATE: [value.date().isoformat() for value in dates],
                          LONG: [1000 + max(net, 0) for net in nets],
                          SHORT: [1000 + max(-net, 0) for net in nets]})
+
+
+def snapshot(values):
+    """Synthetic central snapshot; parser tests mock the independent calendar check."""
+    if values is None:
+        return None
+    rows = values.rename(columns={CODE_COLUMN: "code", DATE: "as_of", LONG: "long", SHORT: "short"}).to_dict("records")
+    return {"records": rows, "weekly_codes": sorted(set(values[CODE_COLUMN])),
+            "weekly_as_of": max(values[DATE]), "fetched_at": NOW.isoformat(),
+            "last_error": None, "calendar_html": "synthetic calendar, validation mocked separately"}
 
 
 def manual(percentile=50.0, *, age=0, **changes):
@@ -275,13 +289,81 @@ class LiveCOTParserTests(unittest.TestCase):
         self.assertEqual(pd.Timestamp(naive["checked_at"]), pd.Timestamp(NOW))
 
 
+
+class LiveCOTPublicationIntegrationTests(unittest.TestCase):
+    """Use the real schedule checker with synthetic collector receipts, no I/O."""
+    def setUp(self):
+        from test_cot_freshness import page, utc
+        self.ns = functions_namespace(real_publication=True)
+        self.now = utc("2026-12-04T20:45:00Z")
+        self.fetched = "2026-12-04T20:40:00Z"
+        self.calendar = page()
+
+    def read(self, as_of="2026-12-01", *, now=None, **changes):
+        values = frame(end=as_of)
+        context = snapshot(values)
+        context.update(calendar_html=self.calendar, fetched_at=self.fetched,
+                       calendar_checked_at=changes.get("fetched_at", self.fetched))
+        context.update(changes)
+        self.ns["load_live_cot_context"].return_value = context
+        return self.ns["get_live_cot_details"]("GBP", now or self.now)
+
+    def test_same_central_data_preserves_real_fifty_and_fetch_provenance(self):
+        result = self.read()
+        self.assertEqual(result["status"], "VALID")
+        self.assertEqual(result["percentile"], 50.0)
+        self.assertEqual(result["fetched_at"], self.fetched)
+        self.assertEqual(result["scheduled_release_at"], "2026-12-04T15:30:00-05:00")
+        self.assertIn("unbekannt", result["reason"])
+        self.ns["load_cot_year_cached"].assert_not_called()
+
+    def test_ten_day_old_report_is_not_current_after_next_scheduled_release(self):
+        result = self.read("2026-11-24")
+        self.assertEqual(result["status"], "STALE")
+        self.assertIsNone(result["percentile"])
+
+    def test_previous_report_can_match_before_the_next_release(self):
+        from test_cot_freshness import utc
+        result = self.read("2026-11-24", now=utc("2026-12-04T20:29:00Z"),
+                           fetched_at="2026-12-04T20:25:00Z")
+        self.assertEqual(result["status"], "VALID")
+
+    def test_old_check_cannot_be_renewed_by_render_time(self):
+        for stamp in ("2026-12-04T20:29:00Z", "2026-12-04T19:40:00Z",
+                      "2026-12-04T21:40:00Z", None):
+            with self.subTest(fetched_at=stamp):
+                result = self.read(fetched_at=stamp)
+                self.assertIsNone(result["percentile"])
+                self.assertNotEqual(result["status"], "VALID")
+
+    def test_unknown_calendar_or_failed_attempt_cannot_confirm_freshness(self):
+        for fields in ({"calendar_html": "<html>outage</html>"},
+                       {"calendar_checked_at": "2026-11-04T20:40:00Z"},
+                       {"last_error": "COT_WEEKLY_UNAVAILABLE"}):
+            result = self.read(**fields)
+            self.assertIsNone(result["percentile"])
+            self.assertNotEqual(result["status"], "VALID")
+
+    def test_history_only_contract_is_not_claimed_in_current_weekly_file(self):
+        result = self.read(weekly_codes=[])
+        self.assertIsNone(result["percentile"])
+        self.assertNotEqual(result["status"], "VALID")
+
+    def test_expired_calendar_and_long_outage_fail_closed(self):
+        from test_cot_freshness import utc
+        for checked in (utc("2026-12-04T21:41:00Z"), utc("2027-01-01T10:00:00Z")):
+            result = self.read(now=checked)
+            self.assertIsNone(result["percentile"])
+            self.assertNotEqual(result["status"], "VALID")
+
+
 class LiveCOTRowsAndManualTests(unittest.TestCase):
     def setUp(self):
         self.ns = functions_namespace()
 
     def details(self, entry=None, automatic=None):
         self.ns["load_live_manual_cot"].return_value = {} if entry is None else {"GBP": entry}
-        self.ns["load_cot_year_cached"].side_effect = lambda year: automatic if year == 2026 else None
+        self.ns["load_live_cot_context"].return_value = snapshot(automatic)
         result = self.ns["get_live_cot_details"]("GBP", NOW)
         self.assertTrue(REQUIRED_DETAILS <= result.keys())
         return result
@@ -296,11 +378,11 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
             self.assertNotEqual(row["status"], "VALID")
             self.assertTrue(REQUIRED_DETAILS <= row.keys())
 
-    def test_four_year_loaders_and_manual_are_called_once_per_shared_batch(self):
-        self.ns["load_cot_year_cached"].side_effect = lambda year: frame() if year == 2026 else None
+    def test_one_central_snapshot_and_manual_are_called_once_per_shared_batch(self):
+        self.ns["load_live_cot_context"].return_value = snapshot(frame())
         rows = self.ns["get_live_cot_rows"](NOW)
-        self.assertEqual([call.args[0] for call in self.ns["load_cot_year_cached"].call_args_list],
-                         [2026, 2025, 2024, 2023])
+        self.ns["load_live_cot_context"].assert_called_once_with("a" * 40)
+        self.ns["load_cot_year_cached"].assert_not_called()
         self.ns["load_live_manual_cot"].assert_called_once_with()
         self.ns["load_manual_cot"].assert_not_called()
         gbp = next(row for row in rows if row["currency"] == "GBP")
@@ -317,8 +399,7 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
     def test_live_euro_uses_original_euro_fx_code_without_rewriting_historical_map(self):
         self.assertEqual(COT_SYMBOLS["EUR"], "098662")
         self.assertEqual(self.ns["LIVE_COT_SYMBOLS"]["EUR"], "099741")
-        self.ns["load_cot_year_cached"].side_effect = lambda year: frame(
-            code="099741") if year == 2026 else None
+        self.ns["load_live_cot_context"].return_value = snapshot(frame(code="099741"))
         result = self.ns["get_live_cot_details"]("EUR", NOW)
         self.assertEqual(result["status"], "VALID")
         self.assertEqual(result["contract_code"], "099741")
@@ -327,14 +408,13 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
     def test_usd_index_and_euro_cross_contracts_cannot_be_relabelled_as_euro_fx(self):
         for code in ("098662", "299741", "399741"):
             with self.subTest(code=code):
-                self.ns["load_cot_year_cached"].side_effect = lambda year: frame(
-                    code=code) if year == 2026 else None
+                self.ns["load_live_cot_context"].return_value = snapshot(frame(code=code))
                 result = self.ns["get_live_cot_details"]("EUR", NOW)
                 self.assertIsNone(result["percentile"])
                 self.assertNotEqual(result["status"], "VALID")
 
     def test_loader_exception_is_contained_and_no_rows_disappear(self):
-        self.ns["load_cot_year_cached"].side_effect = RuntimeError("synthetic loader outage")
+        self.ns["load_live_cot_context"].side_effect = RuntimeError("synthetic loader outage")
         rows = self.ns["get_live_cot_rows"](NOW)
         self.assertEqual(len(rows), 8)
         self.assertTrue(all(row["percentile"] is None for row in rows))
@@ -692,7 +772,7 @@ class StrictLiveManualReaderTests(unittest.TestCase):
                 self.assertEqual(self.path.read_bytes(), original)
 
     def test_valid_automatic_fallback_keeps_warning_for_each_rejected_store(self):
-        self.ns["load_cot_year_cached"].side_effect = lambda year: frame() if year == 2026 else None
+        self.ns["load_live_cot_context"].return_value = snapshot(frame())
         reader = self.ns["load_live_manual_cot"]
         self.ns["load_live_manual_cot"] = Mock(wraps=reader)
         for original in self.corrupt_payloads():
@@ -710,7 +790,7 @@ class StrictLiveManualReaderTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.ns["load_live_manual_cot"]()
         self.assertNotIn("PRIVATE_PATH_MUST_NOT_LEAK", str(caught.exception))
-        self.ns["load_cot_year_cached"].side_effect = lambda year: frame() if year == 2026 else None
+        self.ns["load_live_cot_context"].return_value = snapshot(frame())
         self.assert_safe_rows(self.ns["get_live_cot_rows"](NOW), automatic=True)
         self.assertEqual(self.path.read_bytes(), original)
 
@@ -719,7 +799,7 @@ class ActualLiveCOTUITests(unittest.TestCase):
     def render_actual_cot_branches(self, manual_zero=False, store_error=False):
         """Run the original shared assignment, sidebar and Tab 11 table ASTs."""
         ns = functions_namespace()
-        ns["load_cot_year_cached"].side_effect = lambda year: frame() if year == 2026 else None
+        ns["load_live_cot_context"].return_value = snapshot(frame())
         if manual_zero:
             ns["load_live_manual_cot"].return_value = {"USD": manual(0.0)}
         if store_error:
@@ -730,7 +810,7 @@ class ActualLiveCOTUITests(unittest.TestCase):
         def render_table(target, data, **options):
             target.table_inputs(data)
             return real_render_table(target, data, **options)
-        ns.update(st=ui, cot_live_rows=None, get_live_cot_rows=Mock(return_value=rows), render_table=render_table)
+        ns.update(st=ui, cot_live_rows=None, get_live_cot_rows=Mock(return_value=rows), render_table=render_table, render_cme_context_links=Mock())
         assignments = [node for node in ast.walk(TREE) if isinstance(node, ast.Assign)
                        and any(isinstance(target, ast.Name) and target.id == "cot_live_rows"
                                for target in node.targets)
@@ -764,7 +844,7 @@ class ActualLiveCOTUITests(unittest.TestCase):
             self.assertIsInstance(table, pd.DataFrame)
             self.assertEqual(len(table), 8)
             self.assertEqual(set(table.columns), {"Währung", "Perzentil", "Bericht (As-of)",
-                                                 "Stichprobe", "Quelle", "Status / Warnung"})
+                                                 "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"})
         pd.testing.assert_frame_equal(*displayed)
         return displayed[0], ui
 

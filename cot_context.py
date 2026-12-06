@@ -1,0 +1,387 @@
+"""Optional collector-owned CFTC context. Importing/reading never fetches data.
+
+The caller supplies the existing collector transport and serializes writers.
+Annual ZIPs bootstrap history only; freshness always needs the current file and
+the published schedule. A schedule match is not an actual publication timestamp.
+"""
+import csv
+from datetime import date, datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import zipfile
+
+import pandas as pd
+
+from cot_freshness import (parse_cftc_release_calendar, expected_cot_report,
+                           check_cot_freshness)
+
+
+WEEKLY_URL = "https://www.cftc.gov/dea/newcot/deafut.txt"
+CALENDAR_URL = "https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm"
+HISTORY_URL = "https://www.cftc.gov/files/dea/history/deacot{year}.zip"
+LIVE_CODES = frozenset({"099741", "096742", "092741", "090741", "232741", "112741", "097741"})
+MAX_CALENDAR_BYTES = 200_000
+MAX_FILE_BYTES = 100_000_000
+MAX_ZIP_BYTES = 20_000_000
+_FIELDS = frozenset({"schema_version", "report_type", "source", "fetched_at",
+                     "calendar_checked_at", "last_attempt_at", "last_error",
+                     "calendar_html", "weekly_as_of", "weekly_codes", "weekly_sha256", "records"})
+_ERRORS = frozenset({"COT_ATTEMPT_IN_PROGRESS", "COT_CALENDAR_UNAVAILABLE", "COT_CALENDAR_INVALID",
+                     "COT_WEEKLY_UNAVAILABLE", "COT_WEEKLY_INVALID", "COT_WEEKLY_NOT_CURRENT",
+                     "COT_HISTORY_UNAVAILABLE", "COT_HISTORY_INVALID", "COT_RECORD_CONFLICT",
+                     "COT_STATE_WRITE_FAILED"})
+
+
+def _now(value=None):
+    value = datetime.now(timezone.utc) if value is None else value
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("COT_INVALID_TIME")
+    return value.astimezone(timezone.utc)
+
+
+def _timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("COT_INVALID_TIME")
+    raw = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if raw.utcoffset() != timedelta(0):
+        raise ValueError("COT_INVALID_TIME")
+    return _now(raw)
+
+
+def _day(value):
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+        raise ValueError("COT_INVALID_DATE")
+    return date.fromisoformat(value)
+
+
+def _integer(value):
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"\d+", value.strip()):
+        return int(value)
+    raise ValueError("COT_INVALID_POSITION")
+
+
+def _merge(records, now):
+    unique = {}
+    for row in records:
+        if not isinstance(row, dict) or set(row) != {"code", "as_of", "long", "short"}:
+            raise ValueError("COT_RECORD_CONFLICT")
+        if row["code"] not in LIVE_CODES or _day(row["as_of"]) > now.date():
+            raise ValueError("COT_RECORD_CONFLICT")
+        # Snapshot numbers are integers, including real zero, never bool/NaN.
+        if type(row["long"]) is not int or type(row["short"]) is not int:
+            raise ValueError("COT_RECORD_CONFLICT")
+        values = (_integer(row["long"]), _integer(row["short"]))
+        key = (row["code"], row["as_of"])
+        if key in unique and unique[key] != values:
+            raise ValueError("COT_RECORD_CONFLICT")
+        unique[key] = values
+    result = []
+    for code in sorted(LIVE_CODES):
+        keys = sorted(key for key in unique if key[0] == code)[-156:]
+        result.extend({"code": code, "as_of": key[1], "long": unique[key][0], "short": unique[key][1]}
+                      for key in keys)
+    return result
+
+
+def _json(raw):
+    def object_pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("COT_DUPLICATE_JSON")
+            obj[key] = value
+        return obj
+    def constant(_):
+        raise ValueError("COT_INVALID_NUMBER")
+    return json.loads(raw, object_pairs_hook=object_pairs, parse_constant=constant)
+
+
+def decode_context(raw, now=None):
+    """Validate the public snapshot allowlist; never infer publication or fetch.
+
+    Failed attempts are readable states too, with preserved old records and an
+    explicit error. Callers must not use that state as a successful fresh check.
+    """
+    try:
+        checked = _now(now)
+        if isinstance(raw, (str, bytes)):
+            if len(raw) > 2_000_000:
+                return None
+            raw = _json(raw)
+        if not isinstance(raw, dict) or set(raw) != _FIELDS:
+            return None
+        if (type(raw["schema_version"]) is not int or raw["schema_version"] != 1
+                or raw["report_type"] != "legacy_fut" or raw["source"] != WEEKLY_URL
+                or raw["last_error"] is not None and raw["last_error"] not in _ERRORS):
+            return None
+        attempt = _timestamp(raw["last_attempt_at"])
+        if attempt > checked:
+            return None
+        for field in ("fetched_at", "calendar_checked_at"):
+            if raw[field] is not None and _timestamp(raw[field]) > attempt:
+                return None
+        if (raw["fetched_at"] is None) != (raw["calendar_checked_at"] is None):
+            return None
+        if (raw["fetched_at"] is not None
+                and _timestamp(raw["fetched_at"]) != _timestamp(raw["calendar_checked_at"])):
+            return None
+        html = raw["calendar_html"]
+        if not isinstance(html, str) or len(html.encode("utf-8")) > MAX_CALENDAR_BYTES:
+            return None
+        records = raw["records"]
+        if not isinstance(records, list) or len(records) > 7 * 156:
+            return None
+        normalized = _merge(records, checked)
+        if len(normalized) != len(records):
+            return None
+        codes = raw["weekly_codes"]
+        if (not isinstance(codes, list) or any(not isinstance(c, str) or c not in LIVE_CODES for c in codes)
+                or len(codes) != len(set(codes))):
+            return None
+        if records:
+            current = _day(raw["weekly_as_of"])
+            if (current > checked.date() or not codes or not html
+                    or raw["fetched_at"] is None or raw["calendar_checked_at"] is None
+                    or not isinstance(raw["weekly_sha256"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", raw["weekly_sha256"])):
+                return None
+            if any(not any(r["code"] == code and r["as_of"] == current.isoformat() for r in records) for code in codes):
+                return None
+            if any(_day(r["as_of"]) > current for r in records):
+                return None
+            parse_cftc_release_calendar(html)
+        elif (raw["last_error"] is None or raw["weekly_as_of"] is not None or codes
+              or raw["weekly_sha256"] is not None or raw["fetched_at"] is not None
+              or raw["calendar_checked_at"] is not None or html):
+            return None
+        return {key: (normalized if key == "records" else list(codes) if key == "weekly_codes" else raw[key])
+                for key in _FIELDS}
+    except (ValueError, TypeError, KeyError, OverflowError, UnicodeError):
+        return None
+
+
+def _read_state(path, now):
+    """Distinguish a missing optional file from an existing unusable state.
+
+    A damaged/future-dated cooldown record must never authorize a new bootstrap
+    or be silently replaced. The collector lock serializes concurrent writers.
+    """
+    try:
+        with Path(path).open("rb") as handle:
+            raw = handle.read(2_000_001)
+    except FileNotFoundError:
+        # A dangling symlink is an existing unusable state, not a missing file.
+        return None, "COT_STATE_READ_ERROR" if os.path.lexists(path) else None
+    except OSError:
+        return None, "COT_STATE_READ_ERROR"
+    state = decode_context(raw, now)
+    return state, None if state is not None else "COT_STATE_INVALID"
+
+
+def read_context(path="cot_context.json", now=None):
+    """Read only this local optional file; invalid/missing state is unavailable."""
+    return _read_state(path, now)[0]
+
+
+def _write(path, state):
+    temporary = None
+    try:
+        target = Path(path)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent,
+                                         prefix=".cot-context-", delete=False) as handle:
+            temporary = handle.name
+            json.dump(state, handle, ensure_ascii=False, allow_nan=False, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
+
+def _get(client, url, limit):
+    response = client.get(url, timeout=30, allow_redirects=False, stream=True)
+    try:
+        response.raise_for_status()
+        # Never follow a redirect to another source, even inside a cached client.
+        final_url = getattr(response, "url", url)
+        if final_url and final_url != url or getattr(response, "status_code", 200) != 200:
+            raise ValueError("COT_SOURCE_REDIRECT")
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=65_536):
+            if not isinstance(chunk, bytes):
+                raise ValueError("COT_RESPONSE_SIZE")
+            if len(body) + len(chunk) > limit:
+                raise ValueError("COT_RESPONSE_SIZE")
+            body.extend(chunk)
+        if not body:
+            raise ValueError("COT_RESPONSE_SIZE")
+        return bytes(body)
+    finally:
+        response.close()
+
+
+def _csv_records(body, now):
+    if not isinstance(body, bytes) or not 0 < len(body) <= MAX_FILE_BYTES:
+        raise ValueError("COT_INVALID_CSV")
+    text = body.decode("utf-8-sig")
+    if text.lstrip().startswith("<"):
+        raise ValueError("COT_INVALID_CSV")
+    header = next(csv.reader(io.StringIO(text)))
+    clean = [name.strip() for name in header]
+    if len(set(clean)) != len(clean):
+        raise ValueError("COT_DUPLICATE_COLUMNS")
+    aliases = {
+        "code": ("CFTC Contract Market Code", "CFTC_Contract_Market_Code"),
+        "iso": ("As of Date in Form YYYY-MM-DD", "As_of_Date_In_Form_YYYY-MM-DD"),
+        "shortdate": ("As of Date in Form YYMMDD", "As_of_Date_In_Form_YYMMDD"),
+        "long": ("Noncommercial Positions-Long (All)", "NonComm_Positions_Long_All"),
+        "short": ("Noncommercial Positions-Short (All)", "NonComm_Positions_Short_All"),
+    }
+    present = {key: [col for col in names if col in clean] for key, names in aliases.items()}
+    if any(not present[k] for k in ("code", "long", "short")) or not (present["iso"] or present["shortdate"]):
+        raise ValueError("COT_MISSING_COLUMNS")
+    frame = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False)
+    frame.columns = clean
+    records = []
+    for _, row in frame.iterrows():
+        codes = [str(row[col]).strip().zfill(6) for col in present["code"]]
+        if not any(code in LIVE_CODES for code in codes):
+            continue
+        if len(set(codes)) != 1:
+            raise ValueError("COT_CONTRACT_CONFLICT")
+        if codes[0] == "099741":
+            for col in ("Market and Exchange Names", "Market_and_Exchange_Names"):
+                if col in frame and " ".join(str(row[col]).upper().split()) != "EURO FX - CHICAGO MERCANTILE EXCHANGE":
+                    raise ValueError("COT_MARKET_CONFLICT")
+        days = [_day(row[col].strip()) for col in present["iso"]]
+        for col in present["shortdate"]:
+            value = row[col].strip()
+            if not re.fullmatch(r"\d{6}", value):
+                raise ValueError("COT_INVALID_DATE")
+            days.append(datetime.strptime(value, "%y%m%d").date())
+        if len(set(days)) != 1:
+            raise ValueError("COT_DATE_CONFLICT")
+        values = {}
+        for key in ("long", "short"):
+            parsed = [_integer(row[col]) for col in present[key]]
+            if len(set(parsed)) != 1:
+                raise ValueError("COT_POSITION_CONFLICT")
+            values[key] = parsed[0]
+        records.append(dict(code=codes[0], as_of=days[0].isoformat(), **values))
+    if not records:
+        raise ValueError("COT_NO_LIVE_CODES")
+    return _merge(records, now)
+
+
+def _annual(body, now, year):
+    with zipfile.ZipFile(io.BytesIO(body)) as archive:
+        info = archive.getinfo("annual.txt")
+        if info.file_size > MAX_FILE_BYTES or info.file_size <= 0 or info.is_dir():
+            raise ValueError("COT_ANNUAL_SIZE")
+        if len([item for item in archive.infolist() if item.filename == "annual.txt"]) != 1:
+            raise ValueError("COT_ANNUAL_DUPLICATE")
+        records = _csv_records(archive.read("annual.txt"), now)
+        if any(_day(row["as_of"]).year != year for row in records):
+            raise ValueError("COT_ANNUAL_YEAR")
+        return records
+
+
+def _initial(now):
+    return dict(schema_version=1, report_type="legacy_fut", source=WEEKLY_URL,
+                fetched_at=None, calendar_checked_at=None, last_attempt_at=now.isoformat(),
+                last_error="COT_ATTEMPT_IN_PROGRESS", calendar_html="", weekly_as_of=None,
+                weekly_codes=[], weekly_sha256=None, records=[])
+
+
+def collect_context(client, now=None, path="cot_context.json"):
+    """Restart-durable checks: success after 30 minutes, failed attempts after 1h.
+
+    This fits the collector cadence without extending the 1h UI freshness limit.
+    The published planned boundary may force one earlier attempt.
+    An error never advances successful fetch/calendar timestamps or replaces
+    old records; fixed error codes never expose a provider body or exception.
+    """
+    try:
+        checked = _now(now)
+    except (ValueError, TypeError, OverflowError):
+        return {"status": "ERROR", "reason": "COT_INVALID_TIME"}
+    previous, state_error = _read_state(path, checked)
+    if state_error is not None:
+        return {"status": "ERROR", "reason": state_error}
+    if previous is not None:
+        attempt = _timestamp(previous["last_attempt_at"])
+        crossed = False
+        try:
+            plan = expected_cot_report(parse_cftc_release_calendar(previous["calendar_html"]), now=checked)
+            crossed = plan.scheduled_release_at is not None and attempt < plan.scheduled_release_at <= checked
+        except ValueError:
+            pass
+        cooldown = timedelta(hours=1) if previous["last_error"] else timedelta(minutes=30)
+        if checked - attempt < cooldown and not crossed:
+            return {"status": "COOLDOWN", "reason": previous["last_error"] or "COT_SUCCESS_CHECK_COOLDOWN"}
+    state = dict(previous) if previous is not None else _initial(checked)
+    state.update(last_attempt_at=checked.isoformat(), last_error="COT_ATTEMPT_IN_PROGRESS")
+    try:
+        _write(path, state)  # Reserve before network; interrupted attempts also cool down.
+    except (OSError, ValueError, TypeError):
+        return {"status": "ERROR", "reason": "COT_STATE_WRITE_FAILED"}
+    error = "COT_CALENDAR_UNAVAILABLE"
+    try:
+        html = _get(client, CALENDAR_URL, MAX_CALENDAR_BYTES).decode("utf-8-sig")
+        error = "COT_CALENDAR_INVALID"
+        calendar = parse_cftc_release_calendar(html)
+        if expected_cot_report(calendar, now=checked).status != "EXPECTED":
+            raise ValueError("COT_CALENDAR_UNVERIFIED")
+        error = "COT_WEEKLY_UNAVAILABLE"
+        body = _get(client, WEEKLY_URL, MAX_FILE_BYTES)
+        error = "COT_WEEKLY_INVALID"
+        weekly = _csv_records(body, checked)
+        days = {row["as_of"] for row in weekly}
+        if len(days) != 1:
+            raise ValueError("COT_WEEKLY_MIXED_DATES")
+        weekly_as_of = next(iter(days))
+        error = "COT_WEEKLY_NOT_CURRENT"
+        if check_cot_freshness(weekly_as_of, calendar, now=checked, fetched_at=checked)["status"] != "MATCHES_SCHEDULE":
+            raise ValueError("COT_WEEKLY_NOT_CURRENT")
+        history = previous["records"] if previous else []
+        if not history:
+            # Before January's first release the latest report can still belong
+            # to December; do not request an unpublished new-year archive.
+            report_year = _day(weekly_as_of).year
+            for year in range(report_year, report_year - 4, -1):
+                error = "COT_HISTORY_UNAVAILABLE"
+                archive = _get(client, HISTORY_URL.format(year=year), MAX_ZIP_BYTES)
+                error = "COT_HISTORY_INVALID"
+                history = history + _annual(archive, checked, year)
+        error = "COT_RECORD_CONFLICT"
+        records = _merge(history + weekly, checked)
+        candidate = dict(schema_version=1, report_type="legacy_fut", source=WEEKLY_URL,
+                         fetched_at=checked.isoformat(), calendar_checked_at=checked.isoformat(),
+                         last_attempt_at=checked.isoformat(), last_error=None, calendar_html=html,
+                         weekly_as_of=weekly_as_of, weekly_codes=sorted({r["code"] for r in weekly}),
+                         weekly_sha256=hashlib.sha256(body).hexdigest(), records=records)
+        if decode_context(candidate, checked) is None:
+            raise ValueError("COT_INVALID_SNAPSHOT")
+        error = "COT_STATE_WRITE_FAILED"
+        _write(path, candidate)
+        return {"status": "UPDATED", "reason": "COT_SCHEDULE_MATCH_OBSERVED"}
+    except Exception:
+        # The transport owns request telemetry. Public state contains only our
+        # fixed stage code, including for unexpected parser/client failures.
+        state["last_error"] = error
+        try:
+            _write(path, state)
+        except (OSError, ValueError, TypeError):
+            error = "COT_STATE_WRITE_FAILED"
+        return {"status": "ERROR", "reason": error}
