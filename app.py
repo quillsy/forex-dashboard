@@ -6169,7 +6169,8 @@ def _live_cot_now(now=None):
 
 def _live_cot_result(now, status="UNAVAILABLE", reason="Keine COT-Daten verfügbar.", input_mode="automatic"):
     return {"percentile": None, "status": status, "reason": reason, "as_of": None,
-            "sample_size": 0, "source": "CFTC Legacy Futures-only · Noncommercial (cot_reports)",
+            "sample_size": 0, "source": "CFTC Legacy Futures-only · Noncommercial",
+            "fetched_at": None, "scheduled_release_at": None,
             "input_mode": input_mode, "checked_at": now.isoformat() if now is not None else None}
 
 
@@ -6379,21 +6380,110 @@ def parse_live_cot_frames(symbol_code, frames, now):
         return result
 
 
-def _live_cot_inputs(now):
-    frames = []
-    for offset in range(4):
+@st.cache_data(ttl=300, show_spinner=False)
+def load_live_cot_context(revision):
+    """Read a collector artifact; never contact CFTC from a UI instance."""
+    from cot_context import decode_context, read_context
+    checked = _live_cot_now().to_pydatetime()
+    if revision == "bundled":
+        return read_context(Path(__file__).with_name("cot_context.json"), now=checked)
+    if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
+        return None
+    import requests as github_http
+    from shared_snapshot import _get, _decode, _time, _atomic, Limited, RAW_BASE
+    cooldown = live_data.runtime_directory() / "cot-reader-cooldown.json"
+    try:
+        if cooldown.exists():
+            state = _decode(cooldown.read_bytes())
+            if set(state) != {"retry_after_at"} or _time(state["retry_after_at"]) > checked:
+                return None
+    except Exception:
+        return None
+    client = github_http.Session()
+    client.trust_env = False
+    client.auth = None
+    client.headers.clear()
+    client.headers.update({"User-Agent": "fx-cot-snapshot", "Accept": "application/json"})
+    client.mount("https://", github_http.adapters.HTTPAdapter(max_retries=0))
+    try:
+        raw = _get(client, RAW_BASE + revision + "/cot_context.json", checked,
+                   time.monotonic() + 20)
+        return decode_context(raw, now=checked)
+    except Limited as error:
         try:
-            frames.append(load_cot_year_cached(now.year - offset))
+            cooldown.parent.mkdir(parents=True, exist_ok=True)
+            _atomic(cooldown, {"retry_after_at": error.until.isoformat()})
         except Exception:
-            frames.append(None)
+            pass
+        return None
+    except Exception:
+        return None
+    finally:
+        client.close()
+
+
+def collect_live_cot_context():
+    """Called only by the existing locked central collector."""
+    from cot_context import collect_context
+    return collect_context(requests)
+
+
+def _live_cot_inputs(now):
+    context, frames = None, []
+    try:
+        directory = live_data.selected_live_directory()
+        revision = directory.name if re.fullmatch(r"[0-9a-f]{40}", directory.name) else "bundled"
+        context = load_live_cot_context(revision)
+        if isinstance(context, dict) and context.get("records"):
+            frame = pd.DataFrame(context["records"]).rename(columns={
+                "code": "CFTC Contract Market Code", "as_of": "As of Date in Form YYYY-MM-DD",
+                "long": "Noncommercial Positions-Long (All)",
+                "short": "Noncommercial Positions-Short (All)"})
+            frames.append(frame)
+    except Exception:
+        context = None
     try:
         manual = load_live_manual_cot()
     except Exception:
         manual = {"_store_error": True}
-    return frames, manual if isinstance(manual, dict) else {"_store_error": True}
+    return frames, manual if isinstance(manual, dict) else {"_store_error": True}, context
 
 
-def _live_cot_select(curr, frames, manual, now):
+def _live_cot_publication(result, context, now):
+    """Require a recent current-file receipt matching the official release plan."""
+    if result["status"] != "VALID" or result.get("input_mode") == "manual":
+        return result
+    try:
+        from cot_freshness import parse_cftc_release_calendar, check_cot_freshness
+        if not isinstance(context, dict) or context.get("last_error"):
+            raise ValueError("COT_RECEIPT_UNAVAILABLE")
+        result["fetched_at"] = context.get("fetched_at")
+        calendar = parse_cftc_release_calendar(context["calendar_html"])
+        if result.get("contract_code") not in context["weekly_codes"]:
+            raise ValueError("COT_CONTRACT_NOT_IN_CURRENT_REPORT")
+        if result["as_of"] != context["weekly_as_of"]:
+            raise ValueError("COT_HISTORY_DIFFERS_FROM_CURRENT_REPORT")
+        if pd.Timestamp(context["calendar_checked_at"]) != pd.Timestamp(context["fetched_at"]):
+            raise ValueError("COT_CALENDAR_CHECK_DIFFERS_FROM_WEEKLY_RECEIPT")
+        fetched = pd.Timestamp(context["fetched_at"]).to_pydatetime()
+        check = check_cot_freshness(result["as_of"], calendar,
+                                    now=now.to_pydatetime(), fetched_at=fetched)
+        result["scheduled_release_at"] = check.get("scheduled_release_at")
+        if check["status"] != "MATCHES_SCHEDULE":
+            result.update(percentile=None,
+                          status="STALE" if check["status"] == "STALE" else "UNAVAILABLE",
+                          reason=("COT-Bericht oder letzte erfolgreiche amtliche Prüfung ist überfällig."
+                                  if check["status"] == "STALE" else
+                                  "CFTC-Kalender, Berichtsdatum oder Abrufzeit nicht gültig bestätigt."))
+        else:
+            result["reason"] = "Mit erwartetem planmäßigem CFTC-Bericht abgeglichen; tatsächliche Veröffentlichungszeit unbekannt."
+    except Exception:
+        result.update(percentile=None, status="UNAVAILABLE",
+                      reason="Aktueller amtlicher COT-Bericht oder Veröffentlichungskalender nicht geprüft.")
+    return result
+
+
+def _live_cot_select(curr, frames, manual, now, context=None):
     if curr not in ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"):
         return _live_cot_result(now, "INVALID", "Währung ist nicht für den COT-Kontext vorgesehen.")
     rejected = None
@@ -6408,7 +6498,7 @@ def _live_cot_select(curr, frames, manual, now):
         rejected = manual_result["reason"]
     code = LIVE_COT_SYMBOLS.get(curr)
     if code:
-        result = parse_live_cot_frames(code, frames, now)
+        result = _live_cot_publication(parse_live_cot_frames(code, frames, now), context, now)
     else:
         result = _live_cot_result(now, reason="Keine automatische COT-Kontraktzuordnung für diese Währung.")
         result["source"] = "Keine automatische COT-Quelle zugeordnet"
@@ -6426,8 +6516,8 @@ def get_live_cot_details(curr, now=None):
         checked = _live_cot_now(now)
     except (TypeError, ValueError):
         return _live_cot_result(None, "INVALID", "COT-Prüfzeit ist ungültig.")
-    frames, manual = _live_cot_inputs(checked)
-    return _live_cot_select(curr, frames, manual, checked)
+    frames, manual, context = _live_cot_inputs(checked)
+    return _live_cot_select(curr, frames, manual, checked, context)
 
 
 def get_live_cot_rows(now=None):
@@ -6436,10 +6526,10 @@ def get_live_cot_rows(now=None):
         checked = _live_cot_now(now)
     except (TypeError, ValueError):
         checked = None
-    frames, manual = _live_cot_inputs(checked) if checked is not None else ([], {})
+    frames, manual, context = _live_cot_inputs(checked) if checked is not None else ([], {}, None)
     rows = []
     for curr in ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"):
-        details = (_live_cot_select(curr, frames, manual, checked) if checked is not None
+        details = (_live_cot_select(curr, frames, manual, checked, context) if checked is not None
                    else _live_cot_result(None, "INVALID", "COT-Prüfzeit ist ungültig."))
         percentile = details["percentile"]
         position_warning = ("Extrem bullish" if percentile > 80 else "Extrem bearish" if percentile < 20 else "") if percentile is not None else ""
@@ -6450,6 +6540,8 @@ def get_live_cot_rows(now=None):
             "Währung": curr, "Perzentil": f"{percentile:.1f}%" if percentile is not None else "N/A",
             "Bericht (As-of)": details["as_of"] or "N/A",
             "Stichprobe": str(details["sample_size"]) if details["input_mode"] == "automatic" else "Manuell",
+            "Planmäßiger Termin": details.get("scheduled_release_at") or "N/A",
+            "Amtlicher Abruf": details.get("fetched_at") or "N/A",
             "Quelle": details["source"], "Status / Warnung": status + " · " + reason}))
     return rows
 
@@ -6928,9 +7020,9 @@ if not getattr(st, "_mock_mode", False):
             cot_live_rows = get_live_cot_rows()
             usable_count = sum(row["status"] == "VALID" for row in cot_live_rows)
             st.write(f"**Berichtsdatum zulässig:** {usable_count}/8 Währungen")
-            st.caption("As-of ist der Positionsstichtag. Veröffentlichungszeit und neuester veröffentlichter Stand sind nicht geprüft; der bestehende Abruf-Cache bleibt aktiv.")
+            st.caption("As-of ist der Positionsstichtag. Automatische Werte werden mit dem planmäßigen CFTC-Bericht abgeglichen; tatsächliche Veröffentlichungszeit unbekannt. Abruf und Plantermin stehen in den Details.")
             render_table(st, pd.DataFrame(cot_live_rows)[[
-                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", display_columns=(0, 1))
+                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", display_columns=(0, 1))
     
         if operator_is_authorized():
             with st.expander('API-Konfiguration', expanded=False):
@@ -8756,11 +8848,22 @@ if not getattr(st, "_mock_mode", False):
                 st.write(f"- GDP: `{format_score(q_details.get('GDP', 0.0))}`")
     
     # ----------------- TAB 11: POSITIONING (COT) -----------------
+    def render_cme_context_links():
+        st.subheader("Ergänzende CME-Analysen")
+        st.caption("Externe CME-Analysen; ggf. ist ein kostenloses Konto erforderlich. Die Links führen zu CME-Webseiten. Kein Datenimport und keine Daten- oder Lizenzfreigabe.")
+        for label, url in (
+            ("FedWatch: Zinserwartungen", "https://www.cmegroup.com/markets/interest-rates/cme-fedwatch-tool"),
+            ("FX-Volumen und Open Interest", "https://www.cmegroup.com/market-data/browse-data/fx-volume.html"),
+            ("FX-Märkte und CVOL", "https://www.cmegroup.com/markets/fx"),
+            ("COT-Analyse: QuikStrike", "https://www.cmegroup.com/tools-information/quikstrike/commitment-of-traders.html?pid=350"),
+        ):
+            st.markdown(f"[{label}]({url})")
+
     with tab11, st.container():
         st.header("Positionierung · COT")
-        st.caption("COT-Kontext: automatisch bis zu 156 eindeutige Wochenberichte, mindestens fünf. As-of ist der Positionsstichtag; Veröffentlichungszeit und neuester veröffentlichter Stand sind nicht geprüft.")
+        st.caption("COT-Kontext: bis zu 156 eindeutige Wochenberichte, mindestens fünf. As-of ist der Positionsstichtag. Der Datenstatus wird mit dem erwarteten planmäßigen CFTC-Bericht abgeglichen; die tatsächliche Veröffentlichungszeit bleibt unbekannt.")
         
-        st.info("ℹ **TradingView Notice:** COT is externally monitored via TradingView. Manuelle Korrekturen sind ausschließlich im geschützten Betreiberzugang möglich.")
+        st.info("COT dient als ergänzender Kontext. Manuelle Korrekturen sind ausschließlich im geschützten Betreiberzugang möglich.")
         
         with st.expander('Manuelle COT-Daten eingeben / aktualisieren'):
             st.caption("Manuelle externe Kontextwerte werden nicht automatisch nachgerechnet oder verifiziert. Ein Quellenlink bestätigt keine Nutzungsrechte oder Signalqualität.")
@@ -8785,8 +8888,10 @@ if not getattr(st, "_mock_mode", False):
         if cot_live_rows is None:
             cot_live_rows = get_live_cot_rows()
         render_table(st, pd.DataFrame(cot_live_rows)[[
-            "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Quelle", "Status / Warnung"]],
-            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main")
+            "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]],
+            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", display_columns=(0, 1, 2, 7))
+
+        render_cme_context_links()
     
     # ----------------- TAB 12: LIVE SIGNAL HISTORY & OUTCOMES -----------------
     with tab12, st.container():
