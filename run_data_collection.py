@@ -243,6 +243,16 @@ def main():
             # EODHD's limited daily budget is handled by its persisted collector.
             # Do not spend it every 30 minutes on unlicensed event datasets.
             components["live_core"] = _run_component(lambda: live_data.collect(app))
+            # COT is an optional positioning context, not a CORE component.
+            # Its own artifact retains failures without affecting pair gates.
+            cot_collector = getattr(app, "collect_live_cot_context", None)
+            if callable(cot_collector):
+                try:
+                    cot_result = cot_collector()
+                    cot_state = cot_result.get("status") if isinstance(cot_result, dict) else "ERROR"
+                    print("COT context:", cot_state if cot_state in {"UPDATED", "COOLDOWN", "ERROR"} else "ERROR")
+                except Exception:
+                    print("COT context: ERROR")
             os.environ["FX_READ_CORE_CACHE"] = "1"
             if not live_only:
                 components["snapshots"] = _run_component(app.save_all_g10_live_snapshots)
