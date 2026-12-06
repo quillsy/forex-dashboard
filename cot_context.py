@@ -25,6 +25,15 @@ WEEKLY_URL = "https://www.cftc.gov/dea/newcot/deafut.txt"
 CALENDAR_URL = "https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm"
 HISTORY_URL = "https://www.cftc.gov/files/dea/history/deacot{year}.zip"
 LIVE_CODES = frozenset({"099741", "096742", "092741", "090741", "232741", "112741", "097741"})
+_WEEKLY_MARKETS = {
+    "099741": "EURO FX - CHICAGO MERCANTILE EXCHANGE",
+    "096742": "BRITISH POUND - CHICAGO MERCANTILE EXCHANGE",
+    "092741": "SWISS FRANC - CHICAGO MERCANTILE EXCHANGE",
+    "090741": "CANADIAN DOLLAR - CHICAGO MERCANTILE EXCHANGE",
+    "232741": "AUSTRALIAN DOLLAR - CHICAGO MERCANTILE EXCHANGE",
+    "112741": "NZ DOLLAR - CHICAGO MERCANTILE EXCHANGE",
+    "097741": "JAPANESE YEN - CHICAGO MERCANTILE EXCHANGE",
+}
 MAX_CALENDAR_BYTES = 200_000
 MAX_FILE_BYTES = 100_000_000
 MAX_ZIP_BYTES = 20_000_000
@@ -231,16 +240,52 @@ def _get(client, url, limit):
         response.close()
 
 
-def _csv_records(body, now):
+def _weekly_positional_records(text, now):
+    """Only deafut.txt: documented Legacy positions 1/2/3/4 and 9/10.
+
+    The selected prefix is known; no fixed full-row width is asserted. Keep
+    quoted fields intact and reject ragged/truncated rows rather than infer
+    positions from values or supply missing positions as zero.
+    """
+    records, width = [], None
+    try:
+        for row in csv.reader(io.StringIO(text), strict=True):
+            if width is None:
+                width = len(row)
+            if len(row) != width or len(row) < 10:
+                raise ValueError("COT_WEEKLY_COLUMNS")
+            code = row[3].strip()
+            if not re.fullmatch(r"[0-9]{6}", code):
+                raise ValueError("COT_INVALID_CONTRACT")
+            if code not in LIVE_CODES:
+                continue
+            if " ".join(row[0].upper().split()) != _WEEKLY_MARKETS[code]:
+                raise ValueError("COT_MARKET_CONFLICT")
+            short_date = row[1].strip()
+            as_of = _day(row[2].strip())
+            if (not re.fullmatch(r"[0-9]{6}", short_date)
+                    or short_date != as_of.strftime("%y%m%d")):
+                raise ValueError("COT_DATE_CONFLICT")
+            records.append(dict(code=code, as_of=as_of.isoformat(),
+                                long=_integer(row[8]), short=_integer(row[9])))
+    except csv.Error:
+        raise ValueError("COT_INVALID_CSV") from None
+    if not records:
+        raise ValueError("COT_NO_LIVE_CODES")
+    return _merge(records, now)
+
+
+def _csv_records(body, now, *, weekly=False):
     if not isinstance(body, bytes) or not 0 < len(body) <= MAX_FILE_BYTES:
         raise ValueError("COT_INVALID_CSV")
     text = body.decode("utf-8-sig")
     if text.lstrip().startswith("<"):
         raise ValueError("COT_INVALID_CSV")
-    header = next(csv.reader(io.StringIO(text)))
+    try:
+        header = next(csv.reader(io.StringIO(text), strict=True))
+    except (csv.Error, StopIteration):
+        raise ValueError("COT_INVALID_CSV") from None
     clean = [name.strip() for name in header]
-    if len(set(clean)) != len(clean):
-        raise ValueError("COT_DUPLICATE_COLUMNS")
     aliases = {
         "code": ("CFTC Contract Market Code", "CFTC_Contract_Market_Code"),
         "iso": ("As of Date in Form YYYY-MM-DD", "As_of_Date_In_Form_YYYY-MM-DD"),
@@ -249,7 +294,14 @@ def _csv_records(body, now):
         "short": ("Noncommercial Positions-Short (All)", "NonComm_Positions_Short_All"),
     }
     present = {key: [col for col in names if col in clean] for key, names in aliases.items()}
-    if any(not present[k] for k in ("code", "long", "short")) or not (present["iso"] or present["shortdate"]):
+    complete = all(present[k] for k in ("code", "long", "short")) and (present["iso"] or present["shortdate"])
+    known_headers = {name for names in aliases.values() for name in names}
+    known_headers.update(("Market and Exchange Names", "Market_and_Exchange_Names"))
+    if weekly is True and not complete and not known_headers.intersection(clean):
+        return _weekly_positional_records(text, now)
+    if len(set(clean)) != len(clean):
+        raise ValueError("COT_DUPLICATE_COLUMNS")
+    if not complete:
         raise ValueError("COT_MISSING_COLUMNS")
     frame = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False)
     frame.columns = clean
@@ -346,7 +398,7 @@ def collect_context(client, now=None, path="cot_context.json"):
         error = "COT_WEEKLY_UNAVAILABLE"
         body = _get(client, WEEKLY_URL, MAX_FILE_BYTES)
         error = "COT_WEEKLY_INVALID"
-        weekly = _csv_records(body, checked)
+        weekly = _csv_records(body, checked, weekly=True)
         days = {row["as_of"] for row in weekly}
         if len(days) != 1:
             raise ValueError("COT_WEEKLY_MIXED_DATES")
