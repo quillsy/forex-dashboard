@@ -1175,7 +1175,7 @@ def parse_bea_gdp_release(html, *, now=None):
     text = _BeaHTML(html).text
     pub = re.findall(r'EMBARGOED UNTIL RELEASE AT (\d{1,2}:\d{2}) (a\.m\.|p\.m\.) (EDT|EST), [A-Za-z]+, ([A-Za-z]+ \d{1,2}, \d{4})', text)
     due = re.findall(r'Next release: ([A-Za-z]+ \d{1,2}, \d{4}), at (\d{1,2}:\d{2}) (a\.m\.|p\.m\.) (EDT|EST)', text)
-    headline = re.findall(r'Real gross domestic product \(GDP\) (increased|decreased) at an annual rate of ([0-9]+(?:\.[0-9]+)?) percent in the (first|second|third|fourth) quarter of (\d{4})', text)
+    headline = re.findall(r'Real gross domestic product \(GDP\s*\) (increased|decreased) at an annual rate of ([0-9]+(?:\.[0-9]+)?) percent in the (first|second|third|fourth) quarter of (\d{4})', text)
     if len(pub) != 1 or len(due) != 1 or len(headline) != 1:
         raise ValueError('BEA_RELEASE_SCHEMA_INVALID')
     clock, meridiem, abbreviation, day = pub[0]
