@@ -9,6 +9,7 @@ from provider_transport import transport as requests
 import live_data
 from pathlib import Path
 from research_panel import render_research_panel, render_archive_summary
+from economic_surprise_panel import render_surprise_research
 from niche_context_panel import render_niche_context
 from mof_context_panel import render_mof_context
 from ec_industry_research import render_ec_industry
@@ -9011,6 +9012,8 @@ if not getattr(st, "_mock_mode", False):
 
         with lab3:
             st.subheader("Quellenforschung")
+            with st.container():
+                render_surprise_research(st, Path(__file__).resolve().parent, operator_is_authorized())
             with st.container():
                 render_research_panel(st, Path(__file__).resolve().parent / "research_data" / "bis_nz_policy.json")
                 render_archive_summary(st, Path(__file__).resolve().parent / "research_data", "bis_nz_policy")
