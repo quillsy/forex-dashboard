@@ -11,12 +11,12 @@
   "observation_frequency": "daily",
   "dissemination_cadence": "weekly, around mid-week",
   "value": 2.75,
-  "observation_date": "2026-11-27",
-  "retrieved_at": "2026-12-09T10:11:42.971146+00:00",
+  "observation_date": "2026-12-04",
+  "retrieved_at": "2026-12-10T10:36:38.154787+00:00",
   "published_at": null,
   "next_publication_at": null,
   "rate_effective_date": null,
-  "observation_age_days": 12,
+  "observation_age_days": 6,
   "research_status": "weekly_backup_observation",
   "research_stale_threshold_days": 14,
   "status_note": "14-day threshold is a research display warning, not a provider SLA or CORE age limit",
@@ -26,9 +26,8 @@
   "terms_url": "https://data.bis.org/help/legal",
   "attribution": "Source: BIS, Central bank policy rates; Reserve Bank of New Zealand.",
   "translation_notice": "German descriptions, if displayed, are not an official BIS translation.",
-  "payload_sha256": "5b92ea400426a29ac79a8089efb0ec05f649bb01a8dd629b77df4c1d17c41aec",
+  "payload_sha256": "1b629ec028a4bcb6aa32ebeb1097811a9ecb33a5d2cbe4ce29468e86b170900a",
   "missing_observation_dates": [
-    "2026-10-25",
     "2026-10-31",
     "2026-11-01",
     "2026-11-07",
@@ -36,7 +35,9 @@
     "2026-11-14",
     "2026-11-15",
     "2026-11-21",
-    "2026-11-22"
+    "2026-11-22",
+    "2026-11-28",
+    "2026-11-29"
   ],
   "observations": [
     {
@@ -137,6 +138,26 @@
     },
     {
       "observation_date": "2026-11-27",
+      "value": 2.75
+    },
+    {
+      "observation_date": "2026-11-30",
+      "value": 2.75
+    },
+    {
+      "observation_date": "2026-12-01",
+      "value": 2.75
+    },
+    {
+      "observation_date": "2026-12-02",
+      "value": 2.75
+    },
+    {
+      "observation_date": "2026-12-03",
+      "value": 2.75
+    },
+    {
+      "observation_date": "2026-12-04",
       "value": 2.75
     }
   ]
