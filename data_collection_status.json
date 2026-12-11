@@ -1,16 +1,11 @@
 {
-  "last_run_timestamp": "2026-12-11T08:10:45Z",
+  "last_run_timestamp": "2026-12-11T08:45:45Z",
   "last_run_status": "PARTIAL",
   "last_run_error": "One or more collection components are incomplete; see components.",
   "total_successful_runs": 45,
-  "total_partial_runs": 2676,
+  "total_partial_runs": 2677,
   "total_failed_runs": 0,
   "history": [
-    {
-      "timestamp": "2026-12-10T03:40:44Z",
-      "status": "PARTIAL",
-      "error": "One or more collection components are incomplete; see components."
-    },
     {
       "timestamp": "2026-12-10T04:15:41Z",
       "status": "PARTIAL",
@@ -255,6 +250,11 @@
       "timestamp": "2026-12-11T08:10:45Z",
       "status": "PARTIAL",
       "error": "One or more collection components are incomplete; see components."
+    },
+    {
+      "timestamp": "2026-12-11T08:45:45Z",
+      "status": "PARTIAL",
+      "error": "One or more collection components are incomplete; see components."
     }
   ],
   "components": {
@@ -275,7 +275,7 @@
       "status": "PARTIAL",
       "eligible_factors": 26,
       "total_factors": 40,
-      "completed_at": "2026-12-11T08:11:28.920641+00:00"
+      "completed_at": "2026-12-11T08:46:29.698132+00:00"
     }
   },
   "mode": "live",
@@ -290,11 +290,11 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:10:46.595796+00:00",
-      "last_checked_at": "2026-12-11T08:10:46.935196+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:45:46.788394+00:00",
+      "last_checked_at": "2026-12-11T08:45:47.103756+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -310,12 +310,12 @@
       "outcomes_this_run": {
         "SUCCESS": 2
       },
-      "last_attempt_at": "2026-12-11T08:10:51.342079+00:00",
-      "last_checked_at": "2026-12-11T08:10:51.430529+00:00",
-      "requests_observed_utc_day": 30,
+      "last_attempt_at": "2026-12-11T08:45:51.462191+00:00",
+      "last_checked_at": "2026-12-11T08:45:51.582036+00:00",
+      "requests_observed_utc_day": 32,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 30,
+      "requests_reserved_utc_day": 32,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -330,12 +330,12 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:10:51.484039+00:00",
-      "last_checked_at": "2026-12-11T08:10:53.313559+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:45:51.635562+00:00",
+      "last_checked_at": "2026-12-11T08:45:53.863835+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -350,12 +350,12 @@
       "outcomes_this_run": {
         "SUCCESS": 4
       },
-      "last_attempt_at": "2026-12-11T08:10:55.185918+00:00",
-      "last_checked_at": "2026-12-11T08:10:55.735868+00:00",
-      "requests_observed_utc_day": 60,
+      "last_attempt_at": "2026-12-11T08:45:55.805771+00:00",
+      "last_checked_at": "2026-12-11T08:45:56.361581+00:00",
+      "requests_observed_utc_day": 64,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 60,
+      "requests_reserved_utc_day": 64,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -370,12 +370,12 @@
       "outcomes_this_run": {
         "SUCCESS": 2
       },
-      "last_attempt_at": "2026-12-11T08:10:56.987601+00:00",
-      "last_checked_at": "2026-12-11T08:10:57.243448+00:00",
-      "requests_observed_utc_day": 30,
+      "last_attempt_at": "2026-12-11T08:45:57.289043+00:00",
+      "last_checked_at": "2026-12-11T08:45:57.494158+00:00",
+      "requests_observed_utc_day": 32,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 30,
+      "requests_reserved_utc_day": 32,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -390,12 +390,12 @@
       "outcomes_this_run": {
         "SUCCESS": 3
       },
-      "last_attempt_at": "2026-12-11T08:11:00.461397+00:00",
-      "last_checked_at": "2026-12-11T08:11:00.525427+00:00",
-      "requests_observed_utc_day": 45,
+      "last_attempt_at": "2026-12-11T08:46:00.783312+00:00",
+      "last_checked_at": "2026-12-11T08:46:00.910855+00:00",
+      "requests_observed_utc_day": 48,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 45,
+      "requests_reserved_utc_day": 48,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -410,12 +410,12 @@
       "outcomes_this_run": {
         "SUCCESS": 3
       },
-      "last_attempt_at": "2026-12-11T08:11:02.844020+00:00",
-      "last_checked_at": "2026-12-11T08:11:03.662820+00:00",
-      "requests_observed_utc_day": 45,
+      "last_attempt_at": "2026-12-11T08:46:03.019474+00:00",
+      "last_checked_at": "2026-12-11T08:46:03.835075+00:00",
+      "requests_observed_utc_day": 48,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 45,
+      "requests_reserved_utc_day": 48,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -430,12 +430,12 @@
       "outcomes_this_run": {
         "SUCCESS": 2
       },
-      "last_attempt_at": "2026-12-11T08:11:04.742125+00:00",
-      "last_checked_at": "2026-12-11T08:11:04.971644+00:00",
-      "requests_observed_utc_day": 30,
+      "last_attempt_at": "2026-12-11T08:46:05.030261+00:00",
+      "last_checked_at": "2026-12-11T08:46:05.662456+00:00",
+      "requests_observed_utc_day": 32,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 30,
+      "requests_reserved_utc_day": 32,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -467,12 +467,12 @@
       "outcomes_this_run": {
         "SUCCESS": 4
       },
-      "last_attempt_at": "2026-12-11T08:11:06.841371+00:00",
-      "last_checked_at": "2026-12-11T08:11:07.065283+00:00",
-      "requests_observed_utc_day": 60,
+      "last_attempt_at": "2026-12-11T08:46:07.059252+00:00",
+      "last_checked_at": "2026-12-11T08:46:07.357663+00:00",
+      "requests_observed_utc_day": 64,
       "counted_day_utc": "2026-12-11",
       "last_failure_at": null,
-      "requests_reserved_utc_day": 60,
+      "requests_reserved_utc_day": 64,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true
@@ -487,11 +487,11 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:11:08.827662+00:00",
-      "last_checked_at": "2026-12-11T08:11:10.587358+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:46:09.582204+00:00",
+      "last_checked_at": "2026-12-11T08:46:10.703299+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -507,11 +507,11 @@
       "outcomes_this_run": {
         "SUCCESS": 4
       },
-      "last_attempt_at": "2026-12-11T08:11:23.477173+00:00",
-      "last_checked_at": "2026-12-11T08:11:23.882549+00:00",
-      "requests_observed_utc_day": 60,
+      "last_attempt_at": "2026-12-11T08:46:23.781690+00:00",
+      "last_checked_at": "2026-12-11T08:46:24.291250+00:00",
+      "requests_observed_utc_day": 64,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 60,
+      "requests_reserved_utc_day": 64,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -527,11 +527,11 @@
       "outcomes_this_run": {
         "SUCCESS": 4
       },
-      "last_attempt_at": "2026-12-11T08:11:12.771615+00:00",
-      "last_checked_at": "2026-12-11T08:11:12.870270+00:00",
-      "requests_observed_utc_day": 60,
+      "last_attempt_at": "2026-12-11T08:46:13.307107+00:00",
+      "last_checked_at": "2026-12-11T08:46:13.583597+00:00",
+      "requests_observed_utc_day": 64,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 60,
+      "requests_reserved_utc_day": 64,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -547,11 +547,11 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:11:12.891677+00:00",
-      "last_checked_at": "2026-12-11T08:11:13.442776+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:46:13.604004+00:00",
+      "last_checked_at": "2026-12-11T08:46:14.379691+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -587,11 +587,11 @@
       "outcomes_this_run": {
         "SUCCESS": 6
       },
-      "last_attempt_at": "2026-12-11T08:11:25.645919+00:00",
-      "last_checked_at": "2026-12-11T08:11:25.906344+00:00",
-      "requests_observed_utc_day": 85,
+      "last_attempt_at": "2026-12-11T08:46:26.182928+00:00",
+      "last_checked_at": "2026-12-11T08:46:26.435188+00:00",
+      "requests_observed_utc_day": 91,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 85,
+      "requests_reserved_utc_day": 91,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -609,11 +609,11 @@
       "outcomes_this_run": {
         "SUCCESS": 2
       },
-      "last_attempt_at": "2026-12-11T08:11:27.597900+00:00",
-      "last_checked_at": "2026-12-11T08:11:27.933322+00:00",
-      "requests_observed_utc_day": 30,
+      "last_attempt_at": "2026-12-11T08:46:28.143325+00:00",
+      "last_checked_at": "2026-12-11T08:46:28.646310+00:00",
+      "requests_observed_utc_day": 32,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 30,
+      "requests_reserved_utc_day": 32,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -649,11 +649,11 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:11:20.226320+00:00",
-      "last_checked_at": "2026-12-11T08:11:22.052900+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:46:20.666683+00:00",
+      "last_checked_at": "2026-12-11T08:46:22.531851+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -669,11 +669,11 @@
       "outcomes_this_run": {
         "SUCCESS": 3
       },
-      "last_attempt_at": "2026-12-11T08:11:22.056858+00:00",
-      "last_checked_at": "2026-12-11T08:11:23.461345+00:00",
-      "requests_observed_utc_day": 45,
+      "last_attempt_at": "2026-12-11T08:46:22.535702+00:00",
+      "last_checked_at": "2026-12-11T08:46:23.767081+00:00",
+      "requests_observed_utc_day": 48,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 45,
+      "requests_reserved_utc_day": 48,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -725,11 +725,11 @@
       "outcomes_this_run": {
         "SUCCESS": 4
       },
-      "last_attempt_at": "2026-12-11T08:11:28.215479+00:00",
-      "last_checked_at": "2026-12-11T08:11:28.464894+00:00",
-      "requests_observed_utc_day": 60,
+      "last_attempt_at": "2026-12-11T08:46:28.962514+00:00",
+      "last_checked_at": "2026-12-11T08:46:29.252945+00:00",
+      "requests_observed_utc_day": 64,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 60,
+      "requests_reserved_utc_day": 64,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -745,11 +745,11 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:11:07.353604+00:00",
-      "last_checked_at": "2026-12-11T08:11:07.583840+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:46:07.662113+00:00",
+      "last_checked_at": "2026-12-11T08:46:07.965108+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -765,11 +765,11 @@
       "outcomes_this_run": {
         "SUCCESS": 4
       },
-      "last_attempt_at": "2026-12-11T08:11:15.563860+00:00",
-      "last_checked_at": "2026-12-11T08:11:16.253301+00:00",
-      "requests_observed_utc_day": 60,
+      "last_attempt_at": "2026-12-11T08:46:16.234930+00:00",
+      "last_checked_at": "2026-12-11T08:46:16.707505+00:00",
+      "requests_observed_utc_day": 64,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 60,
+      "requests_reserved_utc_day": 64,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -803,11 +803,11 @@
       "outcomes_this_run": {
         "SUCCESS": 2
       },
-      "last_attempt_at": "2026-12-11T08:11:07.828809+00:00",
-      "last_checked_at": "2026-12-11T08:11:08.066889+00:00",
-      "requests_observed_utc_day": 30,
+      "last_attempt_at": "2026-12-11T08:46:08.414967+00:00",
+      "last_checked_at": "2026-12-11T08:46:08.705562+00:00",
+      "requests_observed_utc_day": 32,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 30,
+      "requests_reserved_utc_day": 32,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -823,11 +823,11 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:11:08.078735+00:00",
-      "last_checked_at": "2026-12-11T08:11:08.539283+00:00",
-      "requests_observed_utc_day": 15,
+      "last_attempt_at": "2026-12-11T08:46:08.721000+00:00",
+      "last_checked_at": "2026-12-11T08:46:09.317034+00:00",
+      "requests_observed_utc_day": 16,
       "counted_day_utc": "2026-12-11",
-      "requests_reserved_utc_day": 15,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
@@ -914,32 +914,34 @@
       "outcomes_this_run": {
         "SUCCESS": 1
       },
-      "last_attempt_at": "2026-12-11T08:11:16.275842+00:00",
+      "last_attempt_at": "2026-12-11T08:46:16.729219+00:00",
       "counted_day_utc": "2026-12-11",
-      "requests_observed_utc_day": 15,
-      "requests_reserved_utc_day": 15,
+      "requests_observed_utc_day": 16,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
-      "last_checked_at": "2026-12-11T08:11:17.347660+00:00",
+      "last_checked_at": "2026-12-11T08:46:17.971569+00:00",
       "last_failure_at": null
     },
     "www.cftc.gov": {
-      "requests_this_run": 0,
-      "status": "NOT_REQUESTED",
+      "requests_this_run": 2,
+      "status": "SUCCESS",
       "remaining": null,
       "limit": null,
       "reset_at": null,
       "budget_evidence": "unknown",
-      "outcomes_this_run": {},
-      "last_attempt_at": "2026-12-11T07:36:25.457481+00:00",
+      "outcomes_this_run": {
+        "SUCCESS": 2
+      },
+      "last_attempt_at": "2026-12-11T08:46:29.862991+00:00",
       "counted_day_utc": "2026-12-11",
-      "requests_observed_utc_day": 14,
-      "requests_reserved_utc_day": 14,
+      "requests_observed_utc_day": 16,
+      "requests_reserved_utc_day": 16,
       "requests_uncertain_utc_day": 0,
       "prior_usage_uncertain": false,
       "usage_complete": true,
-      "last_checked_at": "2026-12-11T07:36:25.546555+00:00",
+      "last_checked_at": "2026-12-11T08:46:29.980145+00:00",
       "last_failure_at": null
     }
   }
