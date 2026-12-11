@@ -29,7 +29,31 @@ für diese erste Version nicht erforderlich.
    automatische Wiederherstellung aus unbestätigten Zeitstempeln. Ein Export ist
    ein lesbarer Nachweis, kein zugesagter Restore-Service.
 
-## Methodik und Grenzen
+## Integrierter Optionsstatus
+
+Optionsquellen-Links und der private Anschlussstatus erscheinen direkt nach dem
+bestehenden Betreiber-Gate, vor dem Lesen des Surprise-Journals. Ein beschädigtes
+Journal blendet sie nicht mehr aus. Ein Optionsfehler sperrt seinerseits weder
+die Surprise-Ansicht noch die bestehenden manuellen Eingaben.
+
+`options_context.render_private_options_status` benötigt keinen Token, privaten
+Dateipfad oder Netzwerkclient. Der bestehende App-Aufruf übergibt keinen Reader;
+der Standardzustand bleibt deshalb ausdrücklich **nicht verbunden**. Nur eine
+später separat geprüfte Backend-Verdrahtung kann einen Reader injizieren. Keine
+Konfiguration über Formular, Query-Parameter oder Nutzer-Upload. Auch eine
+empfangene Antwort erteilt keine Quellen-/Metadaten-/CORE-Freigabe; Payloads,
+Preise und IV werden hier weder dargestellt noch zurückgegeben oder gecacht.
+Keine Kontraktgröße100, Prämienwährung oder IV-Jahresbasis wird angenommen und
+keine Put/Call-/Skew-Kennzahl aus fehlenden Daten berechnet.
+
+Die manuelle Surprise-Erfassung, prospektiven Zeitprüfungen, Revisionshistorie,
+Standardisierung und privaten Exportfunktionen bleiben unverändert. Ohne
+Journalhistorie bleiben die Kennzahlen N/A. Ein automatischer Konsens-/Optionsfeed,
+privater HTTPS-Dienst, neue Transportcredentials oder physische Retention sind
+weiterhin nicht eingerichtet. Ein erfolgreicher Offline-Test ist kein
+Quellen-/Live-/Free-Konto-Nachweis.
+
+## Methodik und Grenzen der Surprise-Berechnung
 
 Alle Parameter betreffen ausschließlich die neue Research-Ansicht.
 CORE, bestehende Surprise-/Backtest-Pfade, 2Y-Pipeline, Snapshots, Pair-Gate und

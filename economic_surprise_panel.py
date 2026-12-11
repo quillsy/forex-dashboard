@@ -101,13 +101,19 @@ def _options_research(st):
                "COT-Kombinationsdaten ersetzen keine Optionskette. Links erteilen keine Datenrechte; keine automatischen Abrufe.")
 
 
-def render_surprise_research(st, directory, operator_authorized=False):
+def render_surprise_research(st, directory, operator_authorized=False, private_options_reader=None):
     st.subheader("Economic Surprise & Optionskontext")
     st.caption("Getrennte Forschung. Kein Einfluss auf CORE, Gewichte, Paarfreigabe oder historische Scores.")
     if operator_authorized is not True:
         st.info("Die manuelle Surprise-Erfassung und ihre Daten sind im geschützten Betreiberzugang verfügbar. "
                 "Ein automatischer Konsens- oder Optionsfeed ist noch nicht freigegeben.")
         return
+    from options_context import render_private_options_status
+    _options_research(st)
+    render_private_options_status(st, private_options_reader, operator_authorized=True)
+    st.caption("Keine Kontraktgröße, Prämienwährung oder IV-Jahresbasis angenommen. "
+               "Put/Call- und Skew-Kennzahlen bleiben ohne passende Daten gesperrt.")
+    st.markdown("**Economic Surprise · privates Journal**")
     from dashboard_ui import render_chart, render_table
     import pandas as pd
     path = Path(directory) / ".economic_surprise_ledger.json"
@@ -175,4 +181,3 @@ def render_surprise_research(st, directory, operator_authorized=False):
                        file_name="economic-surprise-private-journal.json", mime="application/json", key="surprise_export")
     _capture_consensus(st, path)
     _capture_actual(st, path, document)
-    _options_research(st)
