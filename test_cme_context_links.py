@@ -79,7 +79,8 @@ class CMEContextLinksTests(unittest.TestCase):
             "Status / Warnung": "Mit erwartetem Bericht abgeglichen", "status": "VALID",
         }]
         columns = ["Währung", "Perzentil", "Bericht (As-of)", "Stichprobe",
-                   "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]
+                   "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
+                   "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]
         provider = Mock(side_effect=AssertionError("cached COT must not fetch data"))
         namespace = {
             "st": ui, "tab11": MagicMock(),
@@ -99,7 +100,7 @@ class CMEContextLinksTests(unittest.TestCase):
         table.assert_called_once()
         dataframe.assert_called_once_with(rows)
         cached_frame.__getitem__.assert_called_once_with(columns)
-        self.assertEqual(table.call_args.kwargs["display_columns"], (0, 1, 2, 7))
+        self.assertEqual(table.call_args.kwargs["display_columns"], (0, 1, 8, 9, 2, 10, 3, 7))
         captions = [call.args[0] for call in ui.caption.call_args_list]
         cot_caption = next(text for text in captions if text.startswith("COT-Kontext:"))
         self.assertIn("erwarteten planmäßigen CFTC-Bericht", cot_caption)

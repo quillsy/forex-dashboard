@@ -4997,7 +4997,7 @@ def parse_live_cot_frames(symbol_code, frames, now):
                         result.update(status="INVALID", reason="COT-Positionsspalten widersprechen sich.")
                         return result
                 matching[normalized] = matching[normalized].map(
-                    lambda value: value if pd.notna(value) and value >= 0 and float(value).is_integer() else np.nan)
+                    lambda value: value if pd.notna(value) and 0 <= value < 2**53 and float(value).is_integer() else np.nan)
             selected_frames.append(matching[["as_of", "long", "short"]])
         if not selected_frames:
             result["reason"] = "Für diesen COT-Kontrakt sind keine Berichte verfügbar."
@@ -5026,8 +5026,20 @@ def parse_live_cot_frames(symbol_code, frames, now):
         if len(sample) < 5:
             result["reason"] = "Weniger als fünf gültige eindeutige COT-Berichte verfügbar."
             return result
+        # Reports may shift by a day on holidays. Compare calendar weeks,
+        # including across New Year, without bridging a missing report.
+        weeks = [stamp.date() - timedelta(days=stamp.weekday()) for stamp in sample["as_of"]]
+        if len(set(weeks)) != len(weeks):
+            result.update(status="INVALID", reason="Mehrere COT-Stichtage in derselben Kalenderwoche.")
+            return result
         net = sample["long"] - sample["short"]
-        result.update(percentile=float((net <= net.iloc[-1]).sum() / len(net) * 100.0),
+        current = int(net.iloc[-1])
+        adjacent = weeks[-1] - weeks[-2] == timedelta(weeks=1)
+        result.update(net_contracts=current,
+                      weekly_change=current - int(net.iloc[-2]) if adjacent else None,
+                      previous_as_of=sample["as_of"].iloc[-2].strftime("%Y-%m-%d") if adjacent else None,
+                      missing_weeks=(weeks[-1] - weeks[0]).days // 7 + 1 - len(weeks),
+                      percentile=float((net <= net.iloc[-1]).sum() / len(net) * 100.0),
                       status="VALID", reason="Berichtsdatum zulässig; Veröffentlichungszeit nicht geprüft.")
         return result
     except Exception:
@@ -5166,6 +5178,9 @@ def _live_cot_select(curr, frames, manual, now, context=None):
         if isinstance(context, dict) and context.get("last_error") == "COT_WEEKLY_INVALID":
             result.update(status="UNAVAILABLE", percentile=None,
                           reason="Die wöchentliche CFTC-Datei hat die Datenprüfung nicht bestanden.")
+        if result["status"] != "VALID":
+            for key in ("net_contracts", "weekly_change", "previous_as_of", "missing_weeks"):
+                result.pop(key, None)
     else:
         result = _live_cot_result(now, reason="Keine automatische COT-Kontraktzuordnung für diese Währung.")
         result["source"] = "Keine automatische COT-Quelle zugeordnet"
@@ -5199,13 +5214,21 @@ def get_live_cot_rows(now=None):
         details = (_live_cot_select(curr, frames, manual, checked, context) if checked is not None
                    else _live_cot_result(None, "INVALID", "COT-Prüfzeit ist ungültig."))
         percentile = details["percentile"]
-        position_warning = ("Extrem bullish" if percentile > 80 else "Extrem bearish" if percentile < 20 else "") if percentile is not None else ""
+        net = details.get("net_contracts")
+        change = details.get("weekly_change")
         status = {"VALID": "Berichtsdatum zulässig", "STALE": "Veraltet", "INVALID": "Ungültig",
                   "UNAVAILABLE": "Nicht verfügbar"}[details["status"]]
-        reason = details["reason"] + (" " + position_warning if position_warning else "")
+        reason = details["reason"]
+        if details.get("missing_weeks"):
+            reason += f" Fehlende Wochen in der Stichprobe: {details['missing_weeks']}."
+        if net is not None and change is None:
+            reason += " Kein gültiger Bericht für die Vorwoche."
         rows.append(dict(details, currency=curr, **{
             "Währung": curr, "Perzentil": f"{percentile:.1f}%" if percentile is not None else "N/A",
             "Bericht (As-of)": details["as_of"] or "N/A",
+            "Netto (Kontrakte)": str(net) if net is not None else "N/A",
+            "Änderung zur Vorwoche": ("N/A" if change is None else format(change, "+d") if change else "0"),
+            "Vorwoche (As-of)": details.get("previous_as_of") or "N/A",
             "Stichprobe": str(details["sample_size"]) if details["input_mode"] == "automatic" else "Manuell",
             "Planmäßiger Termin": details.get("scheduled_release_at") or "N/A",
             "Amtlicher Abruf": details.get("fetched_at") or "N/A",
@@ -5718,7 +5741,8 @@ if not getattr(st, "_mock_mode", False):
             st.write(f"**Berichtsdatum zulässig:** {usable_count}/8 Währungen")
             st.caption("As-of ist der Positionsstichtag. Automatische Werte werden mit dem planmäßigen CFTC-Bericht abgeglichen; tatsächliche Veröffentlichungszeit unbekannt. Abruf und Plantermin stehen in den Details.")
             render_table(st, pd.DataFrame(cot_live_rows)[[
-                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", defer_download=operator_is_authorized(), display_columns=(0, 1))
+                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
+                "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", defer_download=operator_is_authorized(), display_columns=(0, 1))
     
         if operator_is_authorized():
             with st.expander('API-Konfiguration', expanded=False):
@@ -7267,7 +7291,11 @@ if not getattr(st, "_mock_mode", False):
         st.header("Positionierung · COT")
         st.caption("COT-Kontext: bis zu 156 eindeutige Wochenberichte, mindestens fünf. As-of ist der Positionsstichtag. Der Datenstatus wird mit dem erwarteten planmäßigen CFTC-Bericht abgeglichen; die tatsächliche Veröffentlichungszeit bleibt unbekannt.")
         
-        st.info("COT dient als ergänzender Kontext. Manuelle Korrekturen sind ausschließlich im geschützten Betreiberzugang möglich.")
+        st.write("**Netto** ist die Zahl der Long- minus Short-Kontrakte der nichtkommerziellen Händler. "
+                 "Die **Wochenänderung** zeigt die Differenz zur Vorwoche in Kontrakten.")
+        st.caption("Das Perzentil zeigt, in wie viel Prozent der Berichte die Nettoposition kleiner oder gleich "
+                   "dem aktuellen Wert war. Ein hoher Rang ist auch bei negativer Nettoposition möglich. "
+                   "COT dient als Kontext und fließt nicht in den CORE-Score ein.")
         
         if operator_is_authorized():
             with st.expander('Manuelle COT-Daten eingeben / aktualisieren'):
@@ -7296,8 +7324,9 @@ if not getattr(st, "_mock_mode", False):
         if cot_live_rows is None:
             cot_live_rows = get_live_cot_rows()
         render_table(st, pd.DataFrame(cot_live_rows)[[
-            "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]],
-            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", defer_download=operator_is_authorized(), display_columns=(0, 1, 2, 7))
+            "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
+                "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]],
+            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", defer_download=operator_is_authorized(), display_columns=(0, 1, 8, 9, 2, 10, 3, 7))
 
         render_cme_context_links()
     

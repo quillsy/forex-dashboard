@@ -317,6 +317,18 @@ class LiveCOTPublicationIntegrationTests(unittest.TestCase):
         self.assertIn("unbekannt", result["reason"])
         self.ns["load_cot_year_cached"].assert_not_called()
 
+    def test_unconfirmed_or_stale_receipt_withholds_net_and_change(self):
+        for changes in ({"weekly_codes": []}, {"last_error": "COT_WEEKLY_INVALID"},
+                        {"fetched_at": "2026-12-04T18:00:00Z"}):
+            with self.subTest(changes=changes):
+                details = self.read(**changes)
+                self.assertNotEqual(details["status"], "VALID")
+                for key in ("net_contracts", "weekly_change", "previous_as_of"):
+                    self.assertIsNone(details.get(key))
+                row = next(r for r in self.ns["get_live_cot_rows"](self.now) if r["currency"] == "GBP")
+                for key in ("Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"):
+                    self.assertEqual(row[key], "N/A")
+
     def test_ten_day_old_report_is_not_current_after_next_scheduled_release(self):
         result = self.read("2026-11-24")
         self.assertEqual(result["status"], "STALE")
@@ -368,6 +380,69 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
         result = self.ns["get_live_cot_details"]("GBP", NOW)
         self.assertTrue(REQUIRED_DETAILS <= result.keys())
         return result
+
+    def weekly_row(self, values, now=NOW):
+        self.ns["load_live_cot_context"].return_value = snapshot(values)
+        return next(r for r in self.ns["get_live_cot_rows"](now) if r["currency"] == "GBP")
+
+    def test_high_rank_can_be_net_short_and_falling(self):
+        row = self.weekly_row(frame((-9, -8, -7, -6, -1, -3)).iloc[::-1])
+        self.assertEqual(row["Perzentil"], "83.3%")
+        self.assertEqual(row["Netto (Kontrakte)"], "-3")
+        self.assertEqual(row["Änderung zur Vorwoche"], "-2")
+        self.assertEqual(row["Vorwoche (As-of)"], "2026-10-05")
+        self.assertNotRegex(row["Status / Warnung"].lower(), "bullish|bearish")
+
+    def test_weekly_zero_and_positive_crossing_are_distinct_from_missing(self):
+        row = self.weekly_row(frame((1, 2, 3, 0, 0)))
+        self.assertEqual(row["Netto (Kontrakte)"], "0")
+        self.assertEqual(row["Änderung zur Vorwoche"], "0")
+        row = self.weekly_row(frame((1, 2, 3, -4, 5)))
+        self.assertEqual(row["Änderung zur Vorwoche"], "+9")
+
+    def test_shifted_report_at_year_boundary_and_exact_duplicate(self):
+        now = datetime(2026, 1, 6, tzinfo=timezone.utc)
+        values = frame(end=now)
+        values.loc[4, DATE] = "2025-12-29"
+        row = self.weekly_row(pd.concat([values, values.tail(1)]), now)
+        self.assertEqual(row["Stichprobe"], "6")
+        self.assertEqual(row["Vorwoche (As-of)"], "2025-12-29")
+        self.assertEqual(row["Änderung zur Vorwoche"], "-3")
+        self.assertEqual(row["missing_weeks"], 0)
+
+    def test_missing_or_unusable_week_does_not_turn_into_two_week_change(self):
+        values = frame()
+        values.loc[4, LONG] = -1
+        for data in (values, values.drop(4)):
+            row = self.weekly_row(data)
+            self.assertEqual(row["Netto (Kontrakte)"], "2")
+            self.assertEqual(row["Änderung zur Vorwoche"], "N/A")
+            self.assertEqual(row["Vorwoche (As-of)"], "N/A")
+            self.assertIn("Kein gültiger Bericht für die Vorwoche", row["Status / Warnung"])
+        row = self.weekly_row(frame().drop(1))
+        self.assertIn("Fehlende Wochen in der Stichprobe: 1", row["Status / Warnung"])
+        self.assertEqual(row["Änderung zur Vorwoche"], "-3")
+
+    def test_different_dates_in_one_week_are_not_two_weekly_reports(self):
+        values = frame()
+        values.loc[3, DATE] = "2026-10-06"
+        row = self.weekly_row(values)
+        self.assertEqual(row["status"], "INVALID")
+        self.assertEqual(row["Netto (Kontrakte)"], "N/A")
+        self.assertEqual(row["Änderung zur Vorwoche"], "N/A")
+        self.assertEqual(row["Perzentil"], "N/A")
+
+    def test_manual_rank_does_not_acquire_an_automatic_weekly_change(self):
+        self.ns["load_live_manual_cot"].return_value = {"GBP": manual(0.0)}
+        row = self.weekly_row(frame())
+        self.assertEqual(row["Perzentil"], "0.0%")
+        self.assertEqual(row["Netto (Kontrakte)"], "N/A")
+        self.assertEqual(row["Änderung zur Vorwoche"], "N/A")
+
+    def test_position_outside_exact_float_integer_range_is_not_rounded(self):
+        values = frame()
+        values.loc[5, LONG] = 2**53 + 1
+        self.assertEqual(self.weekly_row(values)["status"], "INVALID")
 
     def test_public_views_never_load_or_export_operator_entries(self):
         from dashboard_ui import table_csv
@@ -904,7 +979,8 @@ class ActualLiveCOTUITests(unittest.TestCase):
             self.assertIsInstance(table, pd.DataFrame)
             self.assertEqual(len(table), 8)
             self.assertEqual(set(table.columns), {"Währung", "Perzentil", "Bericht (As-of)",
-                                                 "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"})
+                                                 "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
+                                                 "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"})
         pd.testing.assert_frame_equal(*displayed)
         return displayed[0], ui
 
