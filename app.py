@@ -6903,12 +6903,22 @@ if not getattr(st, "_mock_mode", False):
         st.markdown("---")
     
     # ----------------- TAB 2: FUNDAMENTAL SCORE & DEEP-DIVE -----------------
-    from signal_history import load_yield_points
+    # During a rolling update the running server may still have the previous
+    # table schema in memory. Keep the primary quotes usable in that case.
+    bond_rows = live_data.bond_table(factor_rows)
     try:
-        archived_yields = load_yield_points(Path(__file__).with_name("live_signals.json"))
-    except (OSError, ValueError, RecursionError):
-        archived_yields = {}
-    bond_rows = live_data.bond_table(factor_rows, archived_yields)
+        from signal_history import load_yield_points
+    except ImportError:
+        load_yield_points = None
+    if load_yield_points is not None and hasattr(live_data, "_bond_changes"):
+        try:
+            archived_yields = load_yield_points(Path(__file__).with_name("live_signals.json"))
+            bond_rows = live_data.bond_table(factor_rows, archived_yields)
+        except (OSError, ValueError, RecursionError):
+            pass
+    for bond in bond_rows:
+        bond.setdefault("Vergleichstag 1W", "—")
+        bond.setdefault("Vergleichstag 1M", "—")
 
     with tab2, st.container():
         st.header("CORE-Details")
