@@ -166,3 +166,14 @@ completed collector runs. The supplement covers 93 records with observation
 dates from 9 November 2026 onward. It cannot admit a rejected history row.
 Future captures carry their own check times. These descriptive comparisons
 require no provider request and never affect CORE or signal eligibility.
+
+### Calendar downloads
+
+The calendar tab offers a single import into a calendar app for the next
+14 days or all currently listed releases with verified times. Both files
+respect the selected currency filter. The export shares the displayed
+schedule and omits dates without confirmed times, internal deadlines,
+expired events and index-only notices. It contains UTC point events,
+stable public identifiers and publisher names. No subscriptions, reminders,
+attendees or account details are embedded. The export makes no network
+requests and has no effect on the model.

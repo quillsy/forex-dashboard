@@ -7220,8 +7220,14 @@ if not getattr(st, "_mock_mode", False):
     # ----------------- TAB 9: OFFICIAL RELEASES AND NEWS -----------------
     with tab9, st.container():
         st.header("Wirtschaftskalender & News")
-        from release_calendar import render_release_calendar
-        render_release_calendar(st, base_curr, quote_curr)
+        try:
+            from calendar_view import render_release_calendar
+        except ModuleNotFoundError as error:
+            if error.name != "calendar_view":
+                raise
+            st.info("Der Kalender wird aktualisiert. Bitte die Seite in Kürze neu laden.")
+        else:
+            render_release_calendar(st, base_curr, quote_curr)
         st.subheader("Weitere Ereignisse prüfen")
         st.markdown("Weitere Zinsentscheidungen, Reden und kurzfristige Meldungen können fehlen. "
                     "Prüfen Sie vor einer Entscheidung die Originalquellen und den "

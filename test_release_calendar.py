@@ -420,3 +420,111 @@ class PolicyScheduleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CalendarExportTests(unittest.TestCase):
+    def downloads(self, data, pair=None, now=NOW):
+        ui = MagicMock()
+        ui.checkbox.return_value = bool(pair)
+        before = copy.deepcopy(data)
+        with patch.object(live, "load", return_value=data) as load, patch.object(live, "now_utc", return_value=now), \
+                patch("requests.sessions.Session.request", side_effect=AssertionError):
+            calendar.render_release_calendar(ui, *(pair or ("USD", "EUR")))
+        load.assert_called_once_with()
+        self.assertEqual(data, before)
+        files = {}
+        for call in ui.container.return_value.download_button.call_args_list:
+            self.assertEqual(call.kwargs["mime"], "text/calendar")
+            self.assertEqual(call.kwargs["on_click"], "ignore")
+            raw = call.kwargs["data"]
+            self.assertTrue(raw.endswith(b"END:VCALENDAR\r\n"))
+            self.assertNotIn(b"\n", raw.replace(b"\r\n", b""))
+            for line in raw.split(b"\r\n"):
+                self.assertLessEqual(len(line), 75)
+                line.decode("utf-8")
+            files[call.kwargs["file_name"]] = raw.replace(b"\r\n ", b"").decode("utf-8")
+        return files
+
+    def test_pair_only_includes_verified_times_within_the_window(self):
+        data = batch()
+        canada(data)["observation"]["source_title"] = "PRIVATE_MARKER"
+        nz(data)
+        data["eligible_factors"] = 2
+        files = self.downloads(data, ("CAD", "EUR"))
+        short = files["FX-CAD-EUR-14T.ics"]
+        self.assertEqual(short.count("BEGIN:VEVENT"), 2)
+        self.assertIn("DTSTART:20261214T133000Z", short)
+        self.assertIn("DTSTART:20261217T131500Z", short)
+        self.assertIn("SUMMARY:CAD · Verbraucherpreise", short)
+        self.assertIn("SUMMARY:EUR · Zinsentscheidung", short)
+        self.assertNotIn("NZD", short)
+        self.assertNotIn("PRIVATE_MARKER", str(files))
+        full = files["FX-CAD-EUR-Alle.ics"]
+        self.assertEqual(full.count("BEGIN:VEVENT"), 3)
+        self.assertIn("DTSTART:20270127T144500Z", full)
+        for field in ("URL:", "ATTENDEE:", "VALARM", "ORGANIZER:", "METHOD:", "DTEND:", "DURATION:"):
+            self.assertNotIn(field, full)
+
+    def test_unconfirmed_clocks_cannot_turn_into_midnight_appointments(self):
+        data = batch()
+        nz(data)
+        self.assertEqual(self.downloads(data, ("NZD", "GBP")), {})
+        full = self.downloads(data)["FX-G8-Alle.ics"]
+        self.assertNotIn("DTSTART:20261216T110000Z", full)
+        self.assertNotIn("Bank of Japan", full)
+        self.assertNotIn("Federal Reserve", full)
+        self.assertNotIn("Bank of England", full)
+        self.assertNotIn("Eurostat", full)
+
+    def test_standalone_announcements_survive_absent_batch_and_expire_on_time(self):
+        now = live.timestamp("2026-12-16T21:44:59Z")
+        data = self.downloads({}, ("JPY", "NZD"), now)
+        full = data["FX-JPY-NZD-Alle.ics"]
+        self.assertIn("DTSTART:20261216T214500Z", full)
+        self.assertIn("DTSTART:20270214T235000Z", full)
+        self.assertIn("4. Quartal 2026 · erste Schätzung", full)
+        self.assertIn("2026-Q3", full)
+        self.assertNotIn("BEA", full)
+        next_files = self.downloads({}, ("JPY", "NZD"), now + timedelta(seconds=1))
+        self.assertNotIn("DTSTART:20261216T214500Z", str(next_files))
+
+    def test_nonexistent_and_ambiguous_berlin_clocks(self):
+        from calendar_view import _timed_event
+        row = calendar.Event("CAD", "Inflation", "StatCan", "2027-03-28", "02:30", "MEZ")
+        self.assertIsNone(_timed_event(row))
+        self.assertIsNone(_timed_event(row._replace(zone="MESZ")))
+        row = row._replace(date="2027-10-31")
+        self.assertEqual(_timed_event(row).utc.isoformat(), "2027-10-31T01:30:00+00:00")
+        self.assertEqual(_timed_event(row._replace(zone="MESZ")).utc.isoformat(), "2027-10-31T00:30:00+00:00")
+        self.assertIsNone(_timed_event(row._replace(publisher="UNVERIFIED")))
+
+    def test_same_event_has_same_uid_across_downloads_and_filters(self):
+        def ids(data):
+            return {line for line in data.splitlines() if line.startswith("UID:")}
+        short = self.downloads({}, ("USD", "EUR"))["FX-USD-EUR-14T.ics"]
+        full = self.downloads({}, now=NOW + timedelta(minutes=5))["FX-G8-Alle.ics"]
+        self.assertEqual(len(ids(short)), 2)
+        self.assertTrue(ids(short) < ids(full))
+        self.assertEqual(len(ids(full)), full.count("BEGIN:VEVENT"))
+        starts = [line for line in full.splitlines() if line.startswith("DTSTART:")]
+        self.assertEqual(starts, sorted(starts))
+
+    def test_window_is_inclusive_with_no_past_or_duplicate_releases(self):
+        from calendar_view import Appointment, _downloads
+        item = Appointment(NOW + timedelta(days=14), "USD", "Arbeitsmarkt", "BLS")
+        ui = MagicMock()
+        _downloads(ui, [item, item, item._replace(utc=NOW), item._replace(utc=item.utc+timedelta(minutes=1)),
+                        item._replace(currency="CAD")], NOW, ("USD", "JPY"))
+        short, full = ui.download_button.call_args_list
+        self.assertEqual(short.kwargs["data"].count(b"BEGIN:VEVENT"), 1)
+        self.assertEqual(full.kwargs["data"].count(b"BEGIN:VEVENT"), 2)
+
+    def test_line_folding_and_escaping_cannot_inject_active_properties(self):
+        from calendar_view import Appointment, _ical
+        title = "ä" * 85 + ",;\\\r\nBEGIN:VALARM"
+        raw = _ical([Appointment(NOW+timedelta(hours=1), "USD", title, "BLS")], NOW)
+        for line in raw.split(b"\r\n"):
+            line.decode("utf-8")
+            self.assertLessEqual(len(line), 75)
+        self.assertNotIn(b"\r\nBEGIN:VALARM", raw)
+        self.assertIn(r"\,\;\\\nBEGIN:VALARM", raw.replace(b"\r\n ", b"").decode("utf-8"))
