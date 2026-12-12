@@ -282,12 +282,18 @@ def _weekly_positional_records(text, now):
             code = row[3].strip()
             # The all-markets file also contains alphanumeric CFTC IDs such
             # as 1170E1 (CBOE VIX). Only the exact seven FX codes qualify.
-            if not re.fullmatch(r"[0-9][0-9A-Z]{5}", code):
-                raise ValueError("COT_INVALID_CONTRACT")
             market = " ".join(row[0].upper().split())
+            if not re.fullmatch(r"[0-9][0-9A-Z]{5}", code):
+                if market in _WEEKLY_MARKETS.values():
+                    raise ValueError("COT_INVALID_CONTRACT_FX")
+                if len(code) != 6:
+                    raise ValueError("COT_INVALID_CONTRACT_WIDTH")
+                if re.fullmatch(r"[A-Z][0-9A-Z]{5}", code):
+                    raise ValueError("COT_INVALID_CONTRACT_PREFIX")
+                raise ValueError("COT_INVALID_CONTRACT_CHARACTERS")
             if code not in LIVE_CODES:
                 if market in _WEEKLY_MARKETS.values():
-                    raise ValueError("COT_MARKET_CONFLICT")
+                    raise ValueError("COT_MARKET_CONFLICT_UNEXPECTED_CODE")
                 continue
             if market != _WEEKLY_MARKETS[code]:
                 raise ValueError("COT_MARKET_CONFLICT")
@@ -353,7 +359,7 @@ def _csv_records(body, now, *, weekly=False):
             # just because the ID was shifted or damaged.
             if any(col in row and " ".join(row[col].upper().split()) in _WEEKLY_MARKETS.values()
                    for col in ("Market and Exchange Names", "Market_and_Exchange_Names")):
-                raise ValueError("COT_MARKET_CONFLICT")
+                raise ValueError("COT_MARKET_CONFLICT_UNEXPECTED_CODE")
             continue
         if len(set(codes)) != 1:
             raise ValueError("COT_CONTRACT_CONFLICT")
@@ -407,7 +413,13 @@ def _weekly_diagnostic(exc):
     groups = {
         "CSV": ("COT_INVALID_CSV",),
         "LAYOUT": ("COT_WEEKLY_COLUMNS", "COT_ROW_WIDTH", "COT_DUPLICATE_COLUMNS", "COT_MISSING_COLUMNS"),
-        "IDENTITY": ("COT_INVALID_CONTRACT", "COT_CONTRACT_CONFLICT", "COT_MARKET_CONFLICT"),
+        "FX_CODE_FORMAT": ("COT_INVALID_CONTRACT_FX",),
+        "OTHER_CODE_WIDTH": ("COT_INVALID_CONTRACT_WIDTH",),
+        "OTHER_CODE_PREFIX": ("COT_INVALID_CONTRACT_PREFIX",),
+        "OTHER_CODE_CHARACTERS": ("COT_INVALID_CONTRACT_CHARACTERS",),
+        "CODE_COLUMNS_DISAGREE": ("COT_CONTRACT_CONFLICT",),
+        "FX_NAME_UNEXPECTED_CODE": ("COT_MARKET_CONFLICT_UNEXPECTED_CODE",),
+        "FX_CODE_UNEXPECTED_NAME": ("COT_MARKET_CONFLICT",),
         "COVERAGE": ("COT_NO_LIVE_CODES",),
         "DATE": ("COT_DATE_CONFLICT", "COT_WEEKLY_MIXED_DATES", "COT_INVALID_DATE"),
         "POSITIONS": ("COT_INVALID_POSITION", "COT_POSITION_CONFLICT"),

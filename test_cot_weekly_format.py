@@ -7,6 +7,7 @@ Annual archives stay named; software tests do not establish live availability.
 import csv
 from datetime import date, timedelta
 import io
+import json
 from pathlib import Path
 import socket
 import tempfile
@@ -297,7 +298,6 @@ class WeeklyFormatTests(unittest.TestCase):
     def test_only_checked_calendar_dates_can_reach_an_output(self):
         from publication_guard import validate_outputs
         from test_cot_freshness import page, annual_table
-        import json
         client = full_client()
         html = page(annual_table(), annual_table(2027)) + '<script>private-marker</script>'
         client.responses[cot.CALENDAR_URL] = html.encode()
@@ -322,10 +322,48 @@ class WeeklyFormatTests(unittest.TestCase):
         self.assertNotIn("private-marker", target.read_text())
         self.assertEqual(json.loads(target.read_text())["fetched_at"], data["fetched_at"])
 
+    def test_weekly_identity_diagnostics_never_echo_source_fields(self):
+        from contextlib import redirect_stdout
+        code, name = MARKETS["EUR"]
+        other = "private-marker"
+        named = [name, code, "261201", "2026-12-01", 0, 0]
+        alias = "CFTC_Contract_Market_Code"
+        cases = {
+            "CODE_COLUMNS_DISAGREE": csv_body([named + [other]], ANNUAL_HEADER + [alias]),
+            "FX_NAME_UNEXPECTED_CODE": csv_body([[name, "555555"] + named[2:]], ANNUAL_HEADER),
+            "FX_CODE_UNEXPECTED_NAME": csv_body([[other] + named[1:]], ANNUAL_HEADER),
+        }
+        for market, identifier, label in (
+            (name, other, "FX_CODE_FORMAT"),
+            (other, "12345", "OTHER_CODE_WIDTH"),
+            (other, "A12345", "OTHER_CODE_PREFIX"),
+            (other, "1234!5", "OTHER_CODE_CHARACTERS"),
+            (name, "555555", "FX_NAME_UNEXPECTED_CODE"),
+            (other, code, "FX_CODE_UNEXPECTED_NAME"),
+        ):
+            row = weekly_row()
+            row[0], row[3] = market, identifier
+            cases["positional/" + label] = headerless([weekly_row("JPY"), row])
+        for case, body in cases.items():
+            with self.subTest(case=case):
+                self.path.unlink(missing_ok=True)
+                client = full_client()
+                client.responses[cot.WEEKLY_URL] = body
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    result = cot.collect_context(client, NOW, self.path)
+                self.assertEqual(result["reason"], "COT_WEEKLY_INVALID")
+                self.assertEqual(output.getvalue().strip(),
+                                 "COT weekly validation: " + case.split("/")[-1])
+                self.assertNotIn(other, self.path.read_text())
+                self.assertEqual(json.loads(self.path.read_text())["records"], [])
+                self.assertEqual(cot.collect_context(client, NOW, self.path)["status"], "COOLDOWN")
+                self.assertEqual(client.calls, [cot.CALENDAR_URL, cot.WEEKLY_URL])
+
     def test_parser_diagnostic_uses_closed_categories_and_keeps_cooldown(self):
         from contextlib import redirect_stdout
         for exc, category in ((ValueError("COT_WEEKLY_COLUMNS"), "LAYOUT"),
-                              (ValueError("COT_INVALID_CONTRACT"), "IDENTITY"),
+                              (ValueError("COT_INVALID_CONTRACT_FX private-marker"), "UNKNOWN"),
                               (ValueError("COT_DATE_CONFLICT"), "DATE"),
                               (ValueError("COT_INVALID_POSITION"), "POSITIONS"),
                               (ValueError("COT_NO_LIVE_CODES"), "COVERAGE"),
