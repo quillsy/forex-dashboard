@@ -147,3 +147,22 @@ fixed missing-key diagnostics are expected. The checker reads no credentials
 and logs a fixed error on refusal. An unexpected pre-staged change stops the
 commit. Collector status files also have dedicated field projections. Pattern
 checks cannot recognize every personal name or unlabeled opaque string.
+
+### Changes in two-year yields
+
+The bond table and currency detail view use the current eligible rate and
+the same nominal two-year series from the project's daily history. The
+difference is in basis points. The comparison dates are exactly seven days
+and one calendar month before the observation, capped at the end of the
+shorter month. An absent, conflicting or later-captured comparison remains
+unavailable. No interpolation or nearest-day substitution is used.
+
+The history reader checks the archived currency record, the instrument and
+the monetary score. It uses the original successful factor check time.
+For legacy records captured before this field existed, the pinned file
+`research_data/legacy_yield_checks.json` contains only SHA-256 fingerprints
+of the exact currency records and check timestamps from their matching
+completed collector runs. The supplement covers 93 records with observation
+dates from 9 November 2026 onward. It cannot admit a rejected history row.
+Future captures carry their own check times. These descriptive comparisons
+require no provider request and never affect CORE or signal eligibility.

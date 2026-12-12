@@ -6903,6 +6903,13 @@ if not getattr(st, "_mock_mode", False):
         st.markdown("---")
     
     # ----------------- TAB 2: FUNDAMENTAL SCORE & DEEP-DIVE -----------------
+    from signal_history import load_yield_points
+    try:
+        archived_yields = load_yield_points(Path(__file__).with_name("live_signals.json"))
+    except (OSError, ValueError, RecursionError):
+        archived_yields = {}
+    bond_rows = live_data.bond_table(factor_rows, archived_yields)
+
     with tab2, st.container():
         st.header("CORE-Details")
         st.caption("Detaillierte Aufschlüsselung der makroökonomischen Faktoren, Berechnungsformeln und Zeitreihen für jede der 8 G8-Währungen.")
@@ -6968,11 +6975,13 @@ if not getattr(st, "_mock_mode", False):
     
             st.subheader("Trend & Momentum")
             if use_live_core_cache():
-                st.caption("Für den Live-Betrieb liegen keine zentral geprüften Trend-Zeitreihen vor. Fehlende Trends sind keine Nullwerte.")
+                st.caption("Die Änderungen der Zweijahresrendite stehen in Basispunkten (BP). "
+                           "Die Vergleichstage findest du unter Renditen & Laufzeiten. Fehlende Werte bleiben offen.")
             y_trends = get_yield_trends(sel_curr_fund)
             cpi_trend_pts = get_series_trend_points(CPI_SERIES.get(sel_curr_fund, "CPIAUCSL"), datetime.now().strftime("%Y-%m-%d"))
             unemp_trend_pts = get_series_trend_points(UNEMP_SERIES.get(sel_curr_fund, "UNRATE"), datetime.now().strftime("%Y-%m-%d"), reverse=True)
-            pmi_trend_pts = get_series_trend_points(PMI_SERIES.get(sel_curr_fund, "MANEMP") if sel_curr_fund in PMI_SERIES else "USISMT", datetime.now().strftime("%Y-%m-%d"))
+            # Employment and business survey proxies cannot substantiate a PMI trend.
+            pmi_trend_pts = None
             gdp_trend_pts = get_series_trend_points(GDP_SERIES.get(sel_curr_fund, "GDPC1"), datetime.now().strftime("%Y-%m-%d"))
     
             trend_metrics = [
@@ -6985,6 +6994,11 @@ if not getattr(st, "_mock_mode", False):
                 {"Faktor": "GDP Trend Points", "Wert": f"{gdp_trend_pts:+.1f} pts" if gdp_trend_pts is not None else "N/A"},
                 {"Faktor": "Gesamte Trend-Korrektur (Trend Score)", "Wert": f"{details_f['_trend_score']:+.2f}" if details_f.get('_trend_score') is not None and details_f.get('_context_status') != "NOT_COLLECTED" else "N/A"}
             ]
+            if use_live_core_cache():
+                current_bond = next((r for r in bond_rows if r["Währung"] == sel_curr_fund), {})
+                for index, horizon in enumerate(("1W", "1M")):
+                    label = f"Veränderung {horizon} (2Y)"
+                    trend_metrics[index] = {"Faktor": label, "Wert": current_bond.get(label, "N/A")}
             render_table(st, pd.DataFrame(trend_metrics), hide_index=True, use_container_width=True, title='Trend & Momentum', key="fx_table_trends", layout="records")
             
         with col_deep2, st.expander("Modell, Gewichtung & Kontext", expanded=False):
@@ -7079,8 +7093,12 @@ if not getattr(st, "_mock_mode", False):
         
         # Bond Market & Yield Curve
         st.subheader("Renditen & Laufzeiten")
-        render_table(st, live_data.bond_table(factor_rows), title="Renditen & Laufzeiten",
-                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 10, 4, 5, 6, 9))
+        st.caption("Änderung der Zweijahresrendite in Basispunkten (BP). 100 BP entsprechen einem Prozentpunkt. "
+                   "Verglichen wird mit dem Stand genau sieben Tage oder einen Kalendermonat zuvor, "
+                   "bei kürzeren Monaten mit dem Monatsende. Fehlt für den Vergleichstag ein geprüfter Archivwert, "
+                   "bleibt die Änderung offen. Die Vergleiche fließen nicht in den CORE-Score ein.")
+        render_table(st, bond_rows, title="Renditen & Laufzeiten",
+                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 7, 13, 8, 14, 10))
 
     # ----------------- TAB 4: INFLATION / CPI -----------------
     with tab4, st.container():

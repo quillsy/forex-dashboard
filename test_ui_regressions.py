@@ -130,10 +130,12 @@ class UIRegressions(unittest.TestCase):
                     self.assertIn('Freigabeprüfung (gespeichert)', history.columns)
                     self.assertIn('Modellversion', history.columns)
                     self.assertIn('Sperrhinweise (gespeichert)', history.columns)
-                    bond_table = next(frame for frame in rendered_records(app) if 'Trend (2Y)' in frame.columns)
-                    missing_trends = bond_table.loc[bond_table['2Y Rendite'] == 'N/A', 'Trend (2Y)']
-                    self.assertGreater(len(missing_trends), 0)
-                    self.assertEqual(set(missing_trends), {'N/A'})
+                    bond_table = next(frame for frame in rendered_records(app) if '2Y Rendite' in frame.columns)
+                    unavailable = bond_table[bond_table['2Y Rendite'] == 'N/A']
+                    self.assertGreater(len(unavailable), 0)
+                    for horizon in ('1W', '1M'):
+                        self.assertEqual(set(unavailable[f'Veränderung {horizon} (2Y)']), {'N/A'})
+                        self.assertEqual(set(unavailable[f'Vergleichstag {horizon}']), {'—'})
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
                     self.assertNotIn('Zugangsdaten sicher hinterlegen', [e.label for e in app.sidebar.get('expander')])

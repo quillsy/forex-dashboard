@@ -310,3 +310,122 @@ class PublicHistoryTests(unittest.TestCase):
                 payload = json.loads(ui.download_button.call_args.kwargs["data"])
                 self.assertEqual(payload["currencies"], render_table.call_args_list[0].args[1])
                 self.assertEqual(payload["pairs"], render_table.call_args_list[1].args[1])
+
+
+class YieldComparisonTests(unittest.TestCase):
+    """Synthetic records exercise the same projection as the public reader."""
+
+    def history(self, value=3.0):
+        from official_yields import TREASURY_SOURCE, TREASURY_XML_URL
+        item = currency()
+        item["factor_checked_at"] = {f: TIMES["collector_completed_at"] for f in FACTORS if f != "PMI"}
+        item["observations"]["Geldpolitik"].update(
+            source=TREASURY_SOURCE, series_id="BC_2YEAR (FRED equivalent DGS2)",
+            source_url=TREASURY_XML_URL + "?data=daily_treasury_yield_curve",
+            date=DAY, policy_rate=6-value, yield_2y=value, needs_hourly_check=True,
+            frequency="daily", unit="percent per annum")
+        return item
+
+    def points(self, records, clocks=None):
+        from signal_history import _yield_points
+        return _yield_points(public_history(records, NOW)[0], records, clocks or {})
+
+    def shown(self, points, day="2026-11-09", value=3.01, code="USD", status="Verfügbar"):
+        from live_data import bond_table
+        row = {"Währung": code, "Faktor": "Geldpolitik", "Wert": value, "Status": status,
+               "Referenzperiode": day, "Quelle": "test", "Veröffentlichungsstatus": "",
+               "Erfolgreich geprüft": day + "T23:00:00Z", "Letzter Abruf": "Siehe Prüfzeit"}
+        return bond_table([row], points)[0]
+
+    def test_exact_week_and_real_zero_without_exposing_other_record_fields(self):
+        points = self.points({CURR: self.history()})
+        shown = self.shown(points)
+        self.assertEqual(shown["Veränderung 1W (2Y)"], "+1 BP")
+        self.assertEqual(shown["Vergleichstag 1W"], DAY)
+        self.assertEqual(shown["Veränderung 1M (2Y)"], "N/A")
+        self.assertEqual(self.shown(points, value=3)["Veränderung 1W (2Y)"], "0 BP")
+        self.assertNotIn(PRIVATE, repr((points, shown)))
+        self.assertNotIn("yield_2y", json.dumps(public_history({CURR: self.history()}, NOW)))
+
+    def test_no_nearby_date_other_currency_or_expired_live_value(self):
+        points = self.points({CURR: self.history()})
+        for row in (self.shown(points, day="2026-11-10"), self.shown(points, code="EUR"),
+                    self.shown(points, status="Gesperrt"), self.shown(points, value=None)):
+            self.assertEqual(row["Veränderung 1W (2Y)"], "N/A")
+            self.assertEqual(row["Vergleichstag 1W"], "—")
+
+    def test_calendar_month_short_february_and_fractional_basis_points(self):
+        from datetime import date
+        stamp = datetime(2024, 2, 29, 23, tzinfo=timezone.utc)
+        points = {("JPY", date(2024, 2, 29)): (1.202, stamp)}
+        row = self.shown(points, "2024-03-29", 1.163, "JPY")
+        self.assertEqual(row["Veränderung 1M (2Y)"], "-3,9 BP")
+        row = self.shown({("USD", date(2023, 2, 28)): (3., stamp.replace(year=2023, day=28))},
+                         "2023-03-31")
+        self.assertEqual(row["Vergleichstag 1M"], "2023-02-28")
+        self.assertEqual(row["Veränderung 1M (2Y)"], "+1 BP")
+
+    def test_later_archive_capture_cannot_fill_an_earlier_comparison(self):
+        from datetime import date
+        points = {("USD", date.fromisoformat(DAY)): (3., NOW)}
+        self.assertEqual(self.shown(points)["Veränderung 1W (2Y)"], "N/A")
+
+    def test_unverified_instrument_estimate_score_or_clock_cannot_supply_yield(self):
+        for field, value in (("unit", "points"), ("source_url", PRIVATE), ("series_id", "10Y"),
+                             ("frequency", "weekly"), ("is_estimate", True),
+                             ("yield_2y", True), ("yield_2y", 4), ("date", "2026-11-01")):
+            item = self.history()
+            item["observations"]["Geldpolitik"][field] = value
+            self.assertEqual(self.points({CURR: item}), {}, field)
+        item = self.history()
+        item["factor_checked_at"]["Geldpolitik"] = DAY + "T17:00:01Z"
+        self.assertFalse(self.points({CURR: item}))
+
+    def test_legacy_proof_is_bound_to_entire_record_and_hourly_cutoff(self):
+        import hashlib
+        item = self.history()
+        del item["factor_checked_at"]
+        self.assertFalse(self.points({CURR: item}))
+        fingerprint = hashlib.sha256(json.dumps(item, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        valid = {fingerprint: TIMES["collector_completed_at"]}
+        self.assertTrue(self.points({CURR: item}, valid))
+        self.assertFalse(self.points({CURR: item}, {fingerprint: DAY+"T17:00:01Z"}))
+        item["observations"]["Geldpolitik"].update(policy_rate=4., yield_2y=2.)
+        self.assertFalse(self.points({CURR: item}, valid))
+
+    def test_duplicate_observation_conflict_survives_repetition(self):
+        records = {CURR: self.history()}
+        for when, rate in (("2026-11-03", 2.), ("2026-11-04", 3.)):
+            item = self.history(rate)
+            stamp = when + "T18:00:00Z"
+            item.update(date=when, collector_completed_at=stamp, eligibility_checked_at=stamp)
+            item["factor_checked_at"] = dict.fromkeys(item["factor_checked_at"], stamp)
+            records[CURR.replace(DAY, when)] = item
+        self.assertEqual(self.points(records), {})
+
+    def test_reader_keeps_yields_out_of_public_export_and_invalidates_changed_archive(self):
+        from signal_history import load_yield_points
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "data.json"
+            path.write_text(json.dumps({CURR: self.history()}))
+            data = load_yield_points(path)
+            self.assertTrue(data)
+            data.clear()
+            self.assertTrue(load_yield_points(path))
+            self.assertNotIn("yield_2y", json.dumps(load_public_history(path)))
+            path.write_text("{}")
+            self.assertFalse(load_yield_points(path))
+            path.write_text('{"same": {}, "same": {}}')
+            with self.assertRaises(ValueError):
+                load_yield_points(path)
+
+    def test_signed_changes_sort_numerically_and_csv_only_accepts_literal_units(self):
+        import pandas as pd
+        from dashboard_ui import table_view, table_csv
+        frame = pd.DataFrame({"Wert": ["+3,9 BP", "-9 BP", "N/A", "-12 BP"]})
+        self.assertEqual(table_view(frame, sort_index=0)["Wert"].tolist(),
+                         ["-12 BP", "-9 BP", "+3,9 BP", "N/A"])
+        text = table_csv(frame).decode("utf-8-sig")
+        self.assertIn('"+3,9 BP"', text)
+        self.assertNotIn("'-9 BP", text)
+        self.assertIn("'+1 BP+2", table_csv([{"Wert": "+1 BP+2"}]).decode("utf-8-sig"))

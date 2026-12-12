@@ -1830,21 +1830,56 @@ def _display_value(row):
     return value, status
 
 
-def bond_table(rows):
-    """Preserve export columns. Only two-year rates have qualified live data."""
+def _bond_changes(row, value, points):
+    """Exact calendar comparisons in basis points. Never substitute a nearby trading day."""
+    from datetime import date
+    from decimal import Decimal
+
+    code = row["Währung"]
+    missing = ("N/A", "N/A", "—", "—")
+    checked = timestamp(row.get("Erfolgreich geprüft"))
+    if value is None or checked is None or not points or code not in ("USD", "EUR", "JPY"):
+        return missing
+    try:
+        day = date.fromisoformat(row["Referenzperiode"])
+        if day > checked.date() or day.weekday() >= 5:
+            return missing
+        month_end = day.replace(day=1) - timedelta(days=1)
+        month = month_end.replace(day=min(day.day, month_end.day))
+        week = day - timedelta(days=7)
+    except (ValueError, TypeError, OverflowError):
+        return missing
+
+    def change(target):
+        prior = points.get((code, target))
+        if prior is None or prior[1] > checked:
+            return "N/A", "—"
+        delta = (Decimal(str(value)) - Decimal(str(prior[0]))) * 100
+        label = "0" if not delta else format(delta.normalize(), "+f").replace(".", ",")
+        return label + " BP", target.isoformat()
+
+    weekly, week_date = change(week)
+    monthly, month_date = change(month)
+    return weekly, monthly, week_date, month_date
+
+
+def bond_table(rows, points=None):
+    """Keep live eligibility separate from optional archived comparisons."""
     result = []
     for row in rows:
         if row["Faktor"] != "Geldpolitik":
             continue
         value, status = _display_value(row)
         precision = 3 if row["Währung"] == "JPY" else 2
+        weekly, monthly, week_date, month_date = _bond_changes(row, value, points)
         result.append({
             "Währung": row["Währung"], "Status (2Y)": status, "Status (5Y)": "Nicht verfügbar",
             "2Y Rendite": f"{value:.{precision}f} %".replace(".", ",") if value is not None else "N/A",
             "5Y Rendite": "N/A", "10Y Rendite": "N/A", "2Y-10Y Spread": "N/A",
-            "Veränderung 1W (2Y)": "N/A", "Veränderung 1M (2Y)": "N/A", "Trend (2Y)": "N/A",
+            "Veränderung 1W (2Y)": weekly, "Veränderung 1M (2Y)": monthly, "Trend (2Y)": "N/A",
             "Quelle 2Y": row["Quelle"] or "—", "Quelle 5Y": "N/A",
             "Beobachtungstag": row["Referenzperiode"] if value is not None else "—",
+            "Vergleichstag 1W": week_date, "Vergleichstag 1M": month_date,
         })
     return result
 

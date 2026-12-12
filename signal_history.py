@@ -233,12 +233,12 @@ _CHECKS_FILE = Path(__file__).with_name("research_data") / "legacy_inflation_che
 _CHECKS_SHA256 = "50b1c46531cea291de4fa833591ea70faaae2995f0fa85f309cea7fd2cbadc23"
 
 
-def _legacy_checks(path):
+def _legacy_checks(path, expected=_CHECKS_SHA256):
     try:
         if path.is_symlink() or path.stat().st_size > 16384:
             return {}
         raw = path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != _CHECKS_SHA256:
+        if hashlib.sha256(raw).hexdigest() != expected:
             return {}
         return json.loads(raw, object_pairs_hook=_unique)
     except (OSError, ValueError):
@@ -261,6 +261,48 @@ def _annotate_checks(rows, records, clocks):
             continue
 
 
+# Only fingerprints and original collector check times. These rows predate
+# factor_checked_at. Never infer a yield check time from a policy check.
+_YIELD_CHECKS = _CHECKS_FILE.with_name("legacy_yield_checks.json")
+_YIELD_SHA256 = "e428308d93faf67a09335ac999b621fceb7254473ddb8999c06a519980f0af3b"
+
+
+def _yield_points(rows, records, clocks):
+    """Project only validated nominal two-year observations for descriptive changes."""
+    from live_data import _monetary_score_matches, _verified_2y
+
+    points = {}
+    for key, row in rows:
+        code = row["currency"]
+        if code not in ("USD", "EUR", "JPY") or "Geldpolitik" in row["missing_factors"]:
+            continue
+        try:
+            raw = records[key]
+            obs = raw["observations"]["Geldpolitik"]
+            _check(_verified_2y(code, obs) and obs.get("is_estimate") in (False, None))
+            value = _number(obs["yield_2y"])
+            _number(obs["policy_rate"])
+            _check(_monetary_score_matches({"observation": obs, "score": row["factor_scores"]["Geldpolitik"]}))
+            captured = _timestamp(row["eligibility_checked_at"])
+            if "factor_checked_at" in raw:
+                verified = _timestamp(raw["factor_checked_at"]["Geldpolitik"])
+            else:
+                canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                verified = _timestamp(clocks[hashlib.sha256(canonical.encode()).hexdigest()])
+            _check(verified <= _timestamp(row["collector_completed_at"]) <= captured < verified + timedelta(hours=1))
+            day = date.fromisoformat(obs["date"])
+            _check(day <= verified.date() and day.weekday() < 5)
+            identity = (code, day)
+            # Multiple captures of a single observation must agree. A conflict
+            # stays blocked, even if a later record repeats one of the values.
+            previous = points.get(identity, (value, captured))
+            points[identity] = ((value, min(previous[1], captured))
+                                if previous is not None and previous[0] == value else None)
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+    return {key: value for key, value in points.items() if value is not None}
+
+
 def _revision(path):
     stat = path.stat()
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
@@ -275,10 +317,17 @@ def _load(path, revision):
     _check(_revision(path) == revision)
     result = public_history(records, datetime.now(timezone.utc))
     _annotate_checks(result[0], records, _legacy_checks(_CHECKS_FILE))
-    return result
+    points = _yield_points(result[0], records, _legacy_checks(_YIELD_CHECKS, _YIELD_SHA256))
+    return result, points
 
 
 def load_public_history(path):
     path = Path(path)
     _check(not path.is_symlink())
-    return _load(path, _revision(path))
+    return _load(path, _revision(path))[0]
+
+
+def load_yield_points(path):
+    path = Path(path)
+    _check(not path.is_symlink())
+    return dict(_load(path, _revision(path))[1])

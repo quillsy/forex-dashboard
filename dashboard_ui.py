@@ -79,7 +79,7 @@ def _numeric_table_column(frame, index):
     values = [_table_text(value) for value in frame.iloc[:, index]]
     values = [value for value in values if value not in ('—', 'N/A', 'Unbekannt', 'Pending')]
     return (pd.api.types.is_numeric_dtype(frame.iloc[:, index])
-            or (bool(values) and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?\s*(?:%|pp|pts|/\d+)?', value) for value in values)))
+            or (bool(values) and all(re.fullmatch(r'[+-]?\d+(?:[.,]\d+)?\s*(?:%|pp|BP|pts|/\d+)?', value) for value in values)))
 
 
 def table_view(frame, query='', sort_index=-1, descending=False):
@@ -120,7 +120,7 @@ def _csv_text(value):
         return value
     text = re.sub(r'^[\s\x00-\x1f\ufeff\u200b-\u200f\u2060]+', '', value)
     if text.startswith(('=', '@', '+', '-', '＝', '＠', '＋', '－')):
-        if not re.fullmatch(r'[+-][0-9]+(?:[.,][0-9]+)?(?: ?(?:%|pp|Pp\.|σ|pts))?', text):
+        if not re.fullmatch(r'[+-][0-9]+(?:[.,][0-9]+)?(?: ?(?:%|pp|BP|Pp\.|σ|pts))?', text):
             return "'" + value
     return value
 
