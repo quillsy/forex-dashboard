@@ -154,6 +154,35 @@ class WeeklyFormatTests(unittest.TestCase):
         self.assertFalse(any(row["code"] == "1170E1" for row in snapshot["records"]))
         self.assert_actual_ui(snapshot, NOW)
 
+    def test_consolidated_index_codes_do_not_block_or_change_fx_records(self):
+        # CFTC Historical Special Announcements, May 5, 2023. Synthetic positions.
+        rows = [weekly_row(currency) for currency in MARKETS]
+        indices = []
+        for name, code in (("S&P 500", "13874+"), ("NASDAQ 100", "20974+"), ("DJIA", "12460+")):
+            row = weekly_row(long=17, short=9)
+            row[0], row[3] = name + " CONSOLIDATED", code
+            indices.append(row)
+        self.assertEqual(self.parse(indices + rows), self.parse(rows))
+        client = full_client()
+        client.responses[cot.WEEKLY_URL] = headerless(indices + rows)
+        self.assertEqual(cot.collect_context(client, NOW, self.path)["status"], "UPDATED")
+        snapshot = cot.decode_context(self.path.read_bytes(), NOW)
+        self.assertEqual(set(snapshot["weekly_codes"]), cot.LIVE_CODES)
+        self.assertTrue(all(r["code"] in cot.LIVE_CODES for r in snapshot["records"]))
+        self.assert_actual_ui(snapshot, NOW)
+
+    def test_plus_suffix_cannot_replace_fx_codes_or_mask_invalid_identifiers(self):
+        for currency in MARKETS:
+            row = weekly_row(currency)
+            row[3] = "13874+"
+            with self.subTest(currency=currency), self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                self.parse([weekly_row("JPY"), row])
+        for bad in ("1387++", "+38741", "138+41", "1387A+", "13874-", "13874＋", "13874+1"):
+            row = weekly_row()
+            row[0], row[3] = "OTHER MARKET", bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "COT_INVALID_CONTRACT"):
+                self.parse([row, weekly_row("JPY")])
+
     def test_alphanumeric_identifier_cannot_override_tracked_currency(self):
         row = weekly_row()
         row[3] = "1170E1"

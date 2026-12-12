@@ -280,10 +280,11 @@ def _weekly_positional_records(text, now):
             if len(row) != width or len(row) < 10:
                 raise ValueError("COT_WEEKLY_COLUMNS")
             code = row[3].strip()
-            # The all-markets file also contains alphanumeric CFTC IDs such
-            # as 1170E1 (CBOE VIX). Only the exact seven FX codes qualify.
+            # All markets include alphanumeric IDs (1170E1) and consolidated
+            # equity indices (13874+, 20974+, 12460+, CFTC notice 2023-05-05).
+            # The plus is literal. Only the exact seven FX codes qualify below.
             market = " ".join(row[0].upper().split())
-            if not re.fullmatch(r"[0-9][0-9A-Z]{5}", code):
+            if not re.fullmatch(r"[0-9][0-9A-Z]{5}|[0-9]{5}\+", code):
                 if market in _WEEKLY_MARKETS.values():
                     raise ValueError("COT_INVALID_CONTRACT_FX")
                 if len(code) != 6:
