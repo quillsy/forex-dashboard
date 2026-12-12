@@ -729,6 +729,19 @@ h1 {
 [data-testid="stDownloadButton"] button:hover:enabled {
     color:var(--fx-text); border-color:currentColor;
 }
+/* During a rerun Streamlit can retire a media file while its old button
+   is still on screen. Preserve its space, but remove it from focus and clicks. */
+[data-stale="true"] [data-testid="stDownloadButton"] {
+    position:relative; cursor:progress;
+}
+[data-stale="true"] [data-testid="stDownloadButton"] button {
+    visibility:hidden;
+}
+[data-stale="true"] [data-testid="stDownloadButton"]::after {
+    content:"Export wird aktualisiert"; position:absolute; inset:0;
+    display:flex; align-items:center; justify-content:center;
+    font-size:.78rem; line-height:1.25; text-align:center; color:var(--fx-text);
+}
 [data-testid="stExpander"] summary { padding:.7rem 0; }
 [data-testid="stExpander"] summary p { font-size:.77rem; }
 [data-testid="stAlert"] { border:0; border-left:2px solid currentColor; border-radius:0; }

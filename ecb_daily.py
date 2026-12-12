@@ -44,6 +44,12 @@ def parse_bulletin(raw, retrieved):
     _check(not len(root[0]) and len(root[1]) == 1 and not len(root[1][0]) and
            not any(node.attrib for node in (root, root[0], root[1], root[1][0], root[2])))
     _check(len(root[2]) == 1 and root[2][0].tag == CUBE)
+    # Only the subject and issuer contain text. Rates and dates must come
+    # exclusively from attributes, with no competing inline or trailing value.
+    for node in root.iter():
+        _check(not (node.tail or '').strip())
+        if node is not root[0] and node is not root[1][0]:
+            _check(not (node.text or '').strip())
     day = root[2][0]
     _check(day.attrib == {'time': _reference_day(retrieved)})
     by_code = {}

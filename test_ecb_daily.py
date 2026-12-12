@@ -93,6 +93,30 @@ class ECBTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ecb.parse_bulletin(bulletin().replace(old,new),NOW)
 
+    def test_conflicting_xml_text_never_replaces_previous_bulletin(self):
+        previous = json.dumps(ecb.parse_bulletin(bulletin(), NOW)).encode()
+        self.path.write_bytes(previous)
+        later = NOW + timedelta(days=3)
+        fresh = bulletin().replace(b'2026-12-11', b'2026-12-14')
+        for original, conflict in (
+            (b'<g:Sender>', b'<g:Sender>Different issuer'),
+            (b'</g:name>', b'</g:name>Different issuer'),
+            (b'<Cube>', b'<Cube>2026-12-11'),
+            (b'1.2300"/>', b'1.2300">2.0000</Cube>'),
+            (b'1.2300"/>', b'1.2300"/> 2.0000 '),
+        ):
+            with self.subTest(conflict=conflict):
+                self.response.iter_content.return_value = [fresh.replace(original, conflict, 1)]
+                with self.assertRaises(ValueError):
+                    ecb.collect(self.client, self.path, lambda: later)
+                self.assertEqual(self.path.read_bytes(), previous)
+                self.assertIsNone(ecb.read_current(self.path, later))
+
+    def test_xml_indentation_preserves_published_rates(self):
+        indented = bulletin().replace(b'><', b'>\r\n  <')
+        self.assertEqual(ecb.parse_bulletin(indented, NOW)['rates'],
+                         {code: '1.2300' for code in ecb.CURRENCIES})
+
     def test_pinned_only_cooldown_and_cache_expiry(self):
         from shared_snapshot import PROJECT_API, Limited
         revision='3'*40
