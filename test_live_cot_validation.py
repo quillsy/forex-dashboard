@@ -360,6 +360,7 @@ class LiveCOTPublicationIntegrationTests(unittest.TestCase):
 class LiveCOTRowsAndManualTests(unittest.TestCase):
     def setUp(self):
         self.ns = functions_namespace()
+        self.ns["operator_is_authorized"] = lambda: True
 
     def details(self, entry=None, automatic=None):
         self.ns["load_live_manual_cot"].return_value = {} if entry is None else {"GBP": entry}
@@ -367,6 +368,20 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
         result = self.ns["get_live_cot_details"]("GBP", NOW)
         self.assertTrue(REQUIRED_DETAILS <= result.keys())
         return result
+
+    def test_public_views_never_load_or_export_operator_entries(self):
+        from dashboard_ui import table_csv
+        self.ns["operator_is_authorized"] = lambda: False
+        entry = dict(manual(19.0), source_reference="https://example.org/cot/private-csv-canary")
+        self.ns["load_live_manual_cot"].return_value = {"GBP": entry}
+        self.ns["load_live_cot_context"].return_value = snapshot(frame())
+        self.assertEqual(self.ns["get_live_cot_details"]("GBP", NOW)["input_mode"], "automatic")
+        rows = self.ns["get_live_cot_rows"](NOW)
+        self.ns["load_live_manual_cot"].assert_not_called()
+        self.assertTrue(all(r["input_mode"] == "automatic" for r in rows))
+        self.assertNotIn(b"private-csv-canary", table_csv(rows))
+        self.ns["operator_is_authorized"] = lambda: True
+        self.assertEqual(self.ns["get_live_cot_details"]("GBP", NOW)["percentile"], 19.0)
 
     def test_all_eight_rows_exist_without_any_valid_data(self):
         rows = self.ns["get_live_cot_rows"](NOW)
@@ -500,6 +515,18 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
                 if value:
                     self.assertNotIn(value, result["reason"])
 
+    def test_private_or_encoded_manual_source_never_reaches_display_or_export(self):
+        for reference in ("https://localhost/report", "https://a.internal/report", "https://127.0.0.1/report",
+                          "https://example.org/report/qa%2540example.invalid", "https://example.org/api_key/sample",
+                          "https://example.org/access%255ftoken/example", "https://example.org/r%3Fkey%3Ddemo",
+                          "https://example.org/r%2523example", "https://example.org/" + "sk-" + "a" * 34):
+            with self.subTest(reference=reference):
+                result = self.details(manual(source_reference=reference))
+                self.assertIsNone(result["percentile"])
+                self.assertNotIn(reference, str(result))
+        valid = "https://example.org/reports/Release%20Notes-2026.pdf"
+        self.assertIn(valid, self.details(manual(source_reference=valid))["source"])
+
     def test_invalid_legacy_manual_can_use_valid_automatic_with_visible_warning(self):
         legacy = {"position": "Neutral", "net_position": 0, "percentile": 99,
                   "date": "2024-01-01"}
@@ -556,7 +583,8 @@ class LiveCOTWriterTests(unittest.TestCase):
                 path = Path("manual_cot.json")
                 path.write_text(json.dumps(self.old), encoding="utf-8")
                 self.write(percentile=0.0, net_pos=-7)
-                result = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), self.old)
+                result = json.loads(Path(".manual_cot.private.json").read_text(encoding="utf-8"))
                 self.assertEqual(result["USD"], self.old["USD"])
                 self.assertEqual(result["EUR"]["percentile"], 0.0)
                 self.assertEqual(result["EUR"]["net_position"], -7)
@@ -586,6 +614,14 @@ class LiveCOTWriterTests(unittest.TestCase):
             self.write(source_reference=reference)
         self.assertNotIn(reference, str(caught.exception))
         self.assertNotIn("synthetic-private", str(caught.exception))
+        self.ns["open"].assert_not_called()
+
+    def test_nested_contact_or_credentials_are_rejected_before_write(self):
+        self.ns["operator_is_authorized"] = lambda: True
+        for path in ("qa%2540example.invalid", "token/demo", "r%3Fkey%3Ddemo", "r%2523private"):
+            with self.assertRaises(ValueError) as caught:
+                self.write(source_reference="https://example.org/" + path)
+            self.assertNotIn(path, str(caught.exception))
         self.ns["open"].assert_not_called()
 
 
@@ -641,7 +677,7 @@ class TemporaryStorePreservationTests(unittest.TestCase):
         self.original_cwd = os.getcwd()
         self.directory = tempfile.TemporaryDirectory(prefix="fx-cot-offline-test-")
         os.chdir(self.directory.name)
-        self.path = Path("manual_cot.json")
+        self.path = Path(".manual_cot.private.json")
         self.original = {"USD": {"legacy": True, "percentile": 50,
                                  "date": "2022-01-01", "unknown_field": "retain"}}
         self.path.write_text(json.dumps(self.original), encoding="utf-8")
@@ -675,7 +711,7 @@ class TemporaryStorePreservationTests(unittest.TestCase):
         self.assertEqual(saved["GBP"]["percentile"], 0.0)
         self.assertEqual(saved["GBP"]["net_position"], -7)
         self.assertEqual(saved["GBP"]["source_reference"], SOURCE_REFERENCE)
-        self.assertEqual({path.name for path in Path(".").iterdir()}, {"manual_cot.json"})
+        self.assertEqual({path.name for path in Path(".").iterdir()}, {".manual_cot.private.json"})
 
     def test_failed_atomic_replace_keeps_original_bytes_and_cleans_temporary_file(self):
         before = self.path.read_bytes()
@@ -684,7 +720,7 @@ class TemporaryStorePreservationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.write()
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual({path.name for path in Path(".").iterdir()}, {"manual_cot.json"})
+        self.assertEqual({path.name for path in Path(".").iterdir()}, {".manual_cot.private.json"})
 
     def test_failed_serialization_keeps_original_bytes_and_cleans_temporary_file(self):
         before = self.path.read_bytes()
@@ -693,13 +729,14 @@ class TemporaryStorePreservationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.write()
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual({path.name for path in Path(".").iterdir()}, {"manual_cot.json"})
+        self.assertEqual({path.name for path in Path(".").iterdir()}, {".manual_cot.private.json"})
 
 
 class StrictLiveManualReaderTests(unittest.TestCase):
     """Read actual temporary JSON without ever accepting forgiving last-wins data."""
     def setUp(self):
         self.ns = functions_namespace(real_manual_reader=True)
+        self.ns["operator_is_authorized"] = lambda: True
         self.ns.update(open=builtins.open, os=os, json=json)
         self.original_cwd = os.getcwd()
         self.directory = tempfile.TemporaryDirectory(prefix="fx-cot-live-reader-test-")
@@ -734,6 +771,28 @@ class StrictLiveManualReaderTests(unittest.TestCase):
                 self.assertIsNone(row["percentile"])
                 self.assertEqual(row["Perzentil"], "N/A")
         self.ns["load_manual_cot"].assert_not_called()
+
+    def test_public_reader_does_not_open_any_store(self):
+        self.ns["operator_is_authorized"] = lambda: False
+        self.ns["open"] = Mock(side_effect=forbidden)
+        self.path.write_bytes(b"not-json")
+        self.assertEqual(self.ns["load_live_manual_cot"](), {})
+        self.ns["open"].assert_not_called()
+
+    def test_private_store_takes_precedence_and_symlinks_are_rejected(self):
+        self.path.write_text(json.dumps({"GBP": manual(1.0)}))
+        private = Path(".manual_cot.private.json")
+        private.write_text(json.dumps({"GBP": manual(2.0)}))
+        self.assertEqual(self.ns["load_live_manual_cot"]()["GBP"]["percentile"],2.0)
+        private.unlink()
+        private.symlink_to(self.path)
+        with self.assertRaises(ValueError):
+            self.ns["load_live_manual_cot"]()
+        with self.assertRaises(ValueError):
+            self.ns["save_manual_cot_entry"]("GBP", "Neutral", 0, 3.0,
+                datetime.now(timezone.utc).date().isoformat(), source_reference=SOURCE_REFERENCE)
+        self.assertTrue(private.is_symlink())
+        self.assertEqual(json.loads(self.path.read_text())["GBP"]["percentile"],1.0)
 
     def test_missing_manual_file_is_empty_and_is_not_created_by_reader(self):
         self.assertEqual(self.ns["load_live_manual_cot"](), {})
@@ -800,6 +859,7 @@ class ActualLiveCOTUITests(unittest.TestCase):
         """Run the original shared assignment, sidebar and Tab 11 table ASTs."""
         ns = functions_namespace()
         ns["load_live_cot_context"].return_value = snapshot(frame())
+        ns["operator_is_authorized"] = lambda: True
         if manual_zero:
             ns["load_live_manual_cot"].return_value = {"USD": manual(0.0)}
         if store_error:

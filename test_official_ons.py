@@ -251,6 +251,22 @@ class ONSFollowingReleaseTests(unittest.TestCase):
         return {'date': period, 'source': 'ONS', 'source_url': CPI_URL,
                 'series_id': 'D7G7', 'release_date_known': vintage}
 
+    def test_december_cpi_vintage_period_and_check_must_all_advance(self):
+        from datetime import timedelta
+        from official_ons import CPI_2026_NOVEMBER_DUE as at, ons_live_release_metadata
+        old = self.cpi_observation('2026-10-01', '2026-11-18')
+        new = self.cpi_observation('2026-11-01', '2026-12-16')
+        before = at - timedelta(seconds=1)
+        def due(data, now, checked):
+            return ons_live_release_metadata('Inflation', data, now=now, checked_at=checked)['next_due_at']
+        self.assertEqual(due(old,before,before), '2026-12-16T07:00:00+00:00')
+        self.assertIsNone(due(new,at,at))
+        for data, now, checked in ((new,before,before),(new,at,before),(old,at,at),
+                                   (dict(new,date=old['date']),at,at),
+                                   (dict(old,date=new['date']),at,at)):
+            with self.assertRaises(ValueError):
+                due(data,now,checked)
+
     @staticmethod
     def gdp_observation(period='2026-06-30', dataset='QNA', vintage='2026-09-30'):
         return {'date': period, 'source': 'ONS', 'source_url': BASE + dataset.lower(),
@@ -519,6 +535,30 @@ class LabourTests(unittest.TestCase):
         data = self.fixture('2026 JUN', '2026 MAY-JUL')
         data['description']['releaseDate'] = release
         return data
+
+    def test_december_labour_deadline_uses_vintage_and_check_even_without_cached_due(self):
+        from datetime import timedelta
+        from official_ons import parse_ons_labour, LABOUR_2026_DECEMBER_DUE as at
+        from live_data import build_record, eligible
+        before = at - timedelta(seconds=1)
+        prior = self.release_fixture('2026-11-17T00:00:00Z')
+        current = self.release_fixture('2026-12-15T00:00:00Z')
+        # Match the rolling periods. Refreshing a July observation in
+        # December would correctly fail the independent max-age check.
+        prior['months'] = self.fixture('2026 AUG', '2026 JUL-SEP')['months']
+        current['months'] = self.fixture('2026 SEP', '2026 AUG-OCT')['months']
+        obs = parse_ons_labour(prior, now=before)
+        self.assertEqual(obs['next_due_at'], '2026-12-15T07:00:00+00:00')
+        self.assertEqual(obs['next_due_precision'], 'official_scheduled_time')
+        with self.assertRaisesRegex(ValueError, 'ONS_FUTURE_RELEASE'):
+            parse_ons_labour(current, now=before)
+        with self.assertRaisesRegex(ValueError, 'ONS_RELEASE_DUE'):
+            parse_ons_labour(prior, now=at)
+        fresh = parse_ons_labour(current, now=at)
+        for data, checked, expected in ((obs,at,False),(fresh,before,False),(fresh,at,True)):
+            record = build_record('Arbeitsmarkt', 10, dict(data,next_due_at=None,next_due_precision=None),
+                                  'FRESH', checked.isoformat())
+            self.assertEqual(eligible(record, at, factor='Arbeitsmarkt', currency='GBP')[0],expected)
 
     def test_labour_calendar_deadline_and_hourly_checks(self):
         from official_ons import parse_ons_labour

@@ -1,0 +1,145 @@
+"""Read-only views of archived public CORE scores and actual forward observations."""
+from datetime import date
+from pathlib import Path
+
+from live_data import CURRENCIES, FACTORS, MODEL
+from signal_history import load_public_history
+
+
+def _read(ui, base, quote):
+    if base not in CURRENCIES or quote not in CURRENCIES or base == quote:
+        ui.info("Bitte zwei unterschiedliche Währungen für den Vergleich auswählen.")
+        return None
+    try:
+        # Same file and revision-aware public projection as the history tab.
+        return load_public_history(Path(__file__).with_name("live_signals.json"))
+    except (OSError, ValueError, RecursionError):
+        ui.warning("Die Historie konnte nicht sicher gelesen werden. Die Auswertung bleibt gesperrt.")
+        return None
+
+
+def _date(day):
+    return date.fromisoformat(day).strftime("%d.%m.%Y")
+
+
+def _points(value):
+    if value is None:
+        return "N/A"
+    text = f"{value:+.2g}" if 0 < abs(value) < 0.005 else f"{value:+.2f}"
+    return text.replace(".", ",")
+
+
+def _comparison(current, previous):
+    """Compare adjacent verified observations, never jump over a change of basis."""
+    if previous is None:
+        return None, "Kein früherer geprüfter Stand vorhanden."
+    if (previous["currency"] != current["currency"]
+            or previous["model_version"] != current["model_version"]):
+        return None, "Währung oder Modell weicht ab."
+    if previous["date"] >= current["date"] or (
+            previous["collector_completed_at"] >= current["collector_completed_at"]):
+        return None, "Es fehlen zwei zeitlich aufeinanderfolgende Datenläufe."
+    if set(current["missing_factors"]) != set(previous["missing_factors"]):
+        return None, "Die verfügbaren Faktoren haben sich geändert."
+    if current["core_score"] is None or previous["core_score"] is None:
+        return None, "Die Abdeckung lag bei mindestens einem Stand unter 50 %."
+    return current["core_score"] - previous["core_score"], None
+
+
+def render_history_comparison(ui, base, quote):
+    ui.subheader("Historischer CORE-Vergleich")
+    history = _read(ui, base, quote)
+    if history is None:
+        return
+    currencies, _, _ = history
+    by_code = {code: {} for code in (base, quote)}
+    for _, record in currencies:
+        if record["currency"] in by_code:
+            by_code[record["currency"]][record["date"]] = record
+    dates = sorted(set(by_code[base]) | set(by_code[quote]), reverse=True)
+    if not dates:
+        ui.info("Für diese Währungen fehlen geprüfte historische Stände.")
+        return
+    ui.caption(f"{MODEL} · {_date(dates[-1])} bis {_date(dates[0])} · {len(dates)} Stichtage. "
+               "Verglichen wird je Währung mit dem vorherigen belegten Stand. "
+               "Die Punktänderung misst keine Wechselkursrendite.")
+    day = ui.selectbox("Stichtag der Aufzeichnung (UTC)", dates, format_func=_date,
+                       key="fx_history_as_of")
+    for code, col in zip((base, quote), ui.columns(2)):
+        records = by_code[code]
+        current = records.get(day)
+        if current is None:
+            col.info(f"{code} · Für diesen Stichtag fehlt ein geprüfter Stand.")
+            continue
+        prior_day = max((d for d in records if d < day), default=None)
+        prior = records.get(prior_day)
+        change, reason = _comparison(current, prior)
+        delta = None if change is None else f"{_points(change)} Punkte"
+        col.metric(f"{code} · CORE", _points(current["core_score"]), delta=delta, delta_color="off")
+        missing = ", ".join(current["missing_factors"]) or "keine"
+        col.caption(f"Abdeckung {current['data_quality']:g} % · Fehlend {missing}")
+        for dated in (current, prior):
+            if dated and dated.get("archived_inflation_check"):
+                stamp = dated["archived_inflation_check"]
+                col.caption(f"{_date(dated['date'])} · Inflationsprüfung aus dem Sammellauf "
+                            f"vom {_date(stamp[:10])} um {stamp[11:19]} UTC.")
+            if dated and dated["hourly_without_timestamp"]:
+                col.caption(f"{_date(dated['date'])} · Einzelne Prüfzeit fehlt für "
+                            + ", ".join(dated["hourly_without_timestamp"]) + ".")
+        if prior:
+            col.caption(f"Vergleich vom {_date(prior_day)} · CORE {_points(prior['core_score'])} "
+                        f"· Abdeckung {prior['data_quality']:g} %")
+        if reason:
+            col.caption("Kein Vergleich möglich. " + reason)
+        else:
+            changed = []
+            for name in FACTORS:
+                value = current["factor_scores"][name]
+                if value is not None:
+                    difference = value - prior["factor_scores"][name]
+                    if abs(difference) >= 0.005:
+                        changed.append(f"{name} {_points(difference)}")
+            col.caption("Faktoränderungen in Punkten · " + " · ".join(changed) if changed else
+                        "Keine Faktoränderung ab 0,005 Punkten.")
+    ui.caption("Die Werte beruhen auf damals gespeicherten Beobachtungen. "
+               "Bei Lücken können mehrere Tage zwischen zwei Ständen liegen.")
+
+
+def render_forward_status(ui, base, quote):
+    ui.subheader("Beobachtete Paarergebnisse")
+    history = _read(ui, base, quote)
+    if history is None:
+        return
+    currencies, pairs, excluded = history
+    pair = f"{base}/{quote}"
+    selected = [row for row in pairs if row["FX-Paar"] == pair]
+    if not selected:
+        ui.info(f"{pair} · Keine auswertbare Paaraufzeichnung. Erforderlich sind "
+                "100 % CORE für beide Währungen im selben Lauf und ein gültiger Einstiegskurs.")
+        for code in (base, quote):
+            # The public projection is newest first. Historical evidence is not a live check.
+            latest = next((r for _, r in currencies if r["currency"] == code), None)
+            if latest:
+                missing = ", ".join(latest["missing_factors"]) or "keine"
+                ui.caption(f"{code} · Letzter archivierter Stand vom {_date(latest['date'])} · "
+                           f"{latest['data_quality']:g} % Abdeckung · Fehlend {missing}")
+        if excluded["invalid_entry"]:
+            ui.caption(f"Im gesamten Archiv wurden {excluded['invalid_entry']} Paaraufzeichnungen "
+                       "wegen ungültiger Einstiegskurse ausgeschlossen.")
+        return
+    directional = [row for row in selected if row["Signal"] != "NEUTRAL"]
+    ui.caption(f"{pair} · {_date(selected[-1]['Datum'])} bis {_date(selected[0]['Datum'])} · "
+               f"{len(selected)} Aufzeichnungen, davon {len(selected) - len(directional)} neutral.")
+    if not directional:
+        ui.info("Nur neutrale Beobachtungen vorhanden. Für diese gibt es keine Handelsrendite.")
+        return
+    complete = sum(row["Status"] == "COMPLETED" for row in directional)
+    ui.write(f"Mit Richtung · {complete} vollständig erfasst · {len(directional) - complete} noch offen")
+    ui.caption("Je Zeitraum zählen nur Beobachtungen mit Richtung. Ein Ergebnis mit 0 % ist ausgewertet. "
+               "Die Zeiträume zählen beobachtete Handelstage ab dem Einstieg.")
+    for col, horizons in zip(ui.columns(2), ((1, 3, 5), (10, 15, 20))):
+        for horizon in horizons:
+            pending = sum(row[f"Rendite {horizon}T"] == "Offen" for row in directional)
+            label = "1 Handelstag" if horizon == 1 else f"{horizon} Handelstage"
+            col.write(f"**{label}** · {len(directional) - pending} ausgewertet · {pending} offen")
+    ui.caption("Die Einzelwerte stehen in der Signalhistorie. Die Anzahl ist keine Trefferquote.")

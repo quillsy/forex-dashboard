@@ -15,8 +15,6 @@ import re
 import tempfile
 import zipfile
 
-import pandas as pd
-
 from cot_freshness import (parse_cftc_release_calendar, expected_cot_report,
                            check_cot_freshness)
 
@@ -44,6 +42,13 @@ _ERRORS = frozenset({"COT_ATTEMPT_IN_PROGRESS", "COT_CALENDAR_UNAVAILABLE", "COT
                      "COT_WEEKLY_UNAVAILABLE", "COT_WEEKLY_INVALID", "COT_WEEKLY_NOT_CURRENT",
                      "COT_HISTORY_UNAVAILABLE", "COT_HISTORY_INVALID", "COT_RECORD_CONFLICT",
                      "COT_STATE_WRITE_FAILED"})
+
+
+def market_name(code):
+    """Expected label only. The USD index is not a live mapping for USD."""
+    if code == "098662":
+        return "USD INDEX - ICE FUTURES U.S."
+    return _WEEKLY_MARKETS.get(code)
 
 
 def _now(value=None):
@@ -112,6 +117,24 @@ def _json(raw):
     return json.loads(raw, object_pairs_hook=object_pairs, parse_constant=constant)
 
 
+def _public_calendar(calendar):
+    """Keep the existing reader format, encoding only verified release dates."""
+    months = ('January February March April May June July August September '
+              'October November December').split()
+    parts = ['<p>Commitments of Traders schedule, 3:30 p.m. Eastern</p>']
+    for year in calendar.years:
+        parts.append(f'<h3>{year} Release Schedule</h3><table><tr><th>Month</th><th>Dates</th></tr>')
+        for month, name in enumerate(months, 1):
+            days = [str(d.day) + ('*' if d.weekday() != 4 else '') for d in calendar.releases
+                    if d.year == year and d.month == month]
+            parts.append(f'<tr><th>{name}</th><td>{", ".join(days)}</td></tr>')
+        parts.append('</table>')
+    html = ''.join(parts)
+    if parse_cftc_release_calendar(html) != calendar:
+        raise ValueError("COT_CALENDAR_INVALID")
+    return html
+
+
 def decode_context(raw, now=None):
     """Validate the public snapshot allowlist; never infer publication or fetch.
 
@@ -165,7 +188,9 @@ def decode_context(raw, now=None):
                 return None
             if any(_day(r["as_of"]) > current for r in records):
                 return None
-            parse_cftc_release_calendar(html)
+            # Legacy snapshots can contain an entire third-party page. Never
+            # copy its arbitrary text into a new reservation or later failure.
+            raw = dict(raw, calendar_html=_public_calendar(parse_cftc_release_calendar(html)))
         elif (raw["last_error"] is None or raw["weekly_as_of"] is not None or codes
               or raw["weekly_sha256"] is not None or raw["fetched_at"] is not None
               or raw["calendar_checked_at"] is not None or html):
@@ -255,11 +280,16 @@ def _weekly_positional_records(text, now):
             if len(row) != width or len(row) < 10:
                 raise ValueError("COT_WEEKLY_COLUMNS")
             code = row[3].strip()
-            if not re.fullmatch(r"[0-9]{6}", code):
+            # The all-markets file also contains alphanumeric CFTC IDs such
+            # as 1170E1 (CBOE VIX). Only the exact seven FX codes qualify.
+            if not re.fullmatch(r"[0-9][0-9A-Z]{5}", code):
                 raise ValueError("COT_INVALID_CONTRACT")
+            market = " ".join(row[0].upper().split())
             if code not in LIVE_CODES:
+                if market in _WEEKLY_MARKETS.values():
+                    raise ValueError("COT_MARKET_CONFLICT")
                 continue
-            if " ".join(row[0].upper().split()) != _WEEKLY_MARKETS[code]:
+            if market != _WEEKLY_MARKETS[code]:
                 raise ValueError("COT_MARKET_CONFLICT")
             short_date = row[1].strip()
             as_of = _day(row[2].strip())
@@ -275,6 +305,17 @@ def _weekly_positional_records(text, now):
     return _merge(records, now)
 
 
+def _named_rows(reader, columns):
+    # A CSV library must not infer an index from an extra leading value.
+    try:
+        for cells in reader:
+            if len(cells) != len(columns):
+                raise ValueError("COT_ROW_WIDTH")
+            yield dict(zip(columns, cells))
+    except csv.Error:
+        raise ValueError("COT_INVALID_CSV") from None
+
+
 def _csv_records(body, now, *, weekly=False):
     if not isinstance(body, bytes) or not 0 < len(body) <= MAX_FILE_BYTES:
         raise ValueError("COT_INVALID_CSV")
@@ -282,7 +323,8 @@ def _csv_records(body, now, *, weekly=False):
     if text.lstrip().startswith("<"):
         raise ValueError("COT_INVALID_CSV")
     try:
-        header = next(csv.reader(io.StringIO(text), strict=True))
+        reader = csv.reader(io.StringIO(text), strict=True)
+        header = next(reader)
     except (csv.Error, StopIteration):
         raise ValueError("COT_INVALID_CSV") from None
     clean = [name.strip() for name in header]
@@ -303,19 +345,21 @@ def _csv_records(body, now, *, weekly=False):
         raise ValueError("COT_DUPLICATE_COLUMNS")
     if not complete:
         raise ValueError("COT_MISSING_COLUMNS")
-    frame = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False)
-    frame.columns = clean
     records = []
-    for _, row in frame.iterrows():
-        codes = [str(row[col]).strip().zfill(6) for col in present["code"]]
+    for row in _named_rows(reader, clean):
+        codes = [row[col].strip().zfill(6) for col in present["code"]]
         if not any(code in LIVE_CODES for code in codes):
+            # A tracked FX name must not disappear as an unrelated market
+            # just because the ID was shifted or damaged.
+            if any(col in row and " ".join(row[col].upper().split()) in _WEEKLY_MARKETS.values()
+                   for col in ("Market and Exchange Names", "Market_and_Exchange_Names")):
+                raise ValueError("COT_MARKET_CONFLICT")
             continue
         if len(set(codes)) != 1:
             raise ValueError("COT_CONTRACT_CONFLICT")
-        if codes[0] == "099741":
-            for col in ("Market and Exchange Names", "Market_and_Exchange_Names"):
-                if col in frame and " ".join(str(row[col]).upper().split()) != "EURO FX - CHICAGO MERCANTILE EXCHANGE":
-                    raise ValueError("COT_MARKET_CONFLICT")
+        for col in ("Market and Exchange Names", "Market_and_Exchange_Names"):
+            if col in row and " ".join(row[col].upper().split()) != _WEEKLY_MARKETS[codes[0]]:
+                raise ValueError("COT_MARKET_CONFLICT")
         days = [_day(row[col].strip()) for col in present["iso"]]
         for col in present["shortdate"]:
             value = row[col].strip()
@@ -354,6 +398,26 @@ def _initial(now):
                 fetched_at=None, calendar_checked_at=None, last_attempt_at=now.isoformat(),
                 last_error="COT_ATTEMPT_IN_PROGRESS", calendar_html="", weekly_as_of=None,
                 weekly_codes=[], weekly_sha256=None, records=[])
+
+
+def _weekly_diagnostic(exc):
+    """Fixed log vocabulary. No input, exception text or response fragments."""
+    if isinstance(exc, UnicodeDecodeError):
+        return "ENCODING"
+    groups = {
+        "CSV": ("COT_INVALID_CSV",),
+        "LAYOUT": ("COT_WEEKLY_COLUMNS", "COT_ROW_WIDTH", "COT_DUPLICATE_COLUMNS", "COT_MISSING_COLUMNS"),
+        "IDENTITY": ("COT_INVALID_CONTRACT", "COT_CONTRACT_CONFLICT", "COT_MARKET_CONFLICT"),
+        "COVERAGE": ("COT_NO_LIVE_CODES",),
+        "DATE": ("COT_DATE_CONFLICT", "COT_WEEKLY_MIXED_DATES", "COT_INVALID_DATE"),
+        "POSITIONS": ("COT_INVALID_POSITION", "COT_POSITION_CONFLICT"),
+        "CONFLICT": ("COT_RECORD_CONFLICT",),
+    }
+    if type(exc) is ValueError and len(exc.args) == 1 and type(exc.args[0]) is str:
+        for label, reasons in groups.items():
+            if exc.args[0] in reasons:
+                return label
+    return "UNKNOWN"
 
 
 def collect_context(client, now=None, path="cot_context.json"):
@@ -420,7 +484,7 @@ def collect_context(client, now=None, path="cot_context.json"):
         records = _merge(history + weekly, checked)
         candidate = dict(schema_version=1, report_type="legacy_fut", source=WEEKLY_URL,
                          fetched_at=checked.isoformat(), calendar_checked_at=checked.isoformat(),
-                         last_attempt_at=checked.isoformat(), last_error=None, calendar_html=html,
+                         last_attempt_at=checked.isoformat(), last_error=None, calendar_html=_public_calendar(calendar),
                          weekly_as_of=weekly_as_of, weekly_codes=sorted({r["code"] for r in weekly}),
                          weekly_sha256=hashlib.sha256(body).hexdigest(), records=records)
         if decode_context(candidate, checked) is None:
@@ -428,7 +492,7 @@ def collect_context(client, now=None, path="cot_context.json"):
         error = "COT_STATE_WRITE_FAILED"
         _write(path, candidate)
         return {"status": "UPDATED", "reason": "COT_SCHEDULE_MATCH_OBSERVED"}
-    except Exception:
+    except Exception as exc:
         # The transport owns request telemetry. Public state contains only our
         # fixed stage code, including for unexpected parser/client failures.
         state["last_error"] = error
@@ -436,4 +500,6 @@ def collect_context(client, now=None, path="cot_context.json"):
             _write(path, state)
         except (OSError, ValueError, TypeError):
             error = "COT_STATE_WRITE_FAILED"
+        if error == "COT_WEEKLY_INVALID":
+            print("COT weekly validation:", _weekly_diagnostic(exc))
         return {"status": "ERROR", "reason": error}

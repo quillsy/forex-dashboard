@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -15,8 +16,11 @@ from pathlib import Path
 import certifi
 import requests
 
-REF_URL = 'https://api.github.com/repos/quillsy/forex-dashboard/git/ref/heads/main'
-RAW_BASE = 'https://raw.githubusercontent.com/quillsy/forex-dashboard/'
+PROJECT_API = 'https://api.github.com/repositories/1277233514'
+REF_URL = PROJECT_API + '/git/ref/heads/main'
+# Set only from the canonical response to the fixed numeric project lookup.
+# The owner is never persisted in a local pointer, error message or manifest.
+_public_raw_base = None
 FILES = ('live_core_data.json', 'data_collection_status.json', '.policy_rates_cache.json')
 MAX_BYTES = 2 * 1024 * 1024
 POLL_SECONDS = 300
@@ -29,6 +33,8 @@ FRONTIER_SERIES = {
     ('NZD', 'Arbeitsmarkt'): ('Stats NZ', 'HLFS:unemployment_rate:Total:SA:Q'),
     ('NZD', 'GDP'): ('Stats NZ GDP expenditure', 'SNEQ.SG02RSC00B15'),
     ('EUR', 'GDP'): ('Eurostat', 'namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.EA21'),
+    ('EUR', 'Arbeitsmarkt'): ('Eurostat', 'une_rt_m:M.SA.TOTAL.PC_ACT.T.EA21'),
+    ('EUR', 'Inflation'): ('Eurostat', 'prc_hicp_minr:M.RCH_A.TOTAL.EA21'),
 }
 FRONTIER_PRECISIONS = {None, 'official_scheduled_time', 'date_only_start_of_NZ_day', 'date_only_start_of_AU_day'}
 POLICY = set('currency rate previous_rate upper_bound instrument central_bank rate_effective_date last_policy_decision_date verified_at verification_timestamp last_verified_at primary_source secondary_source verification_evidence verification_status last_attempt_at last_attempt_error candidate_rate'.split())
@@ -153,22 +159,22 @@ def _validate_frontier(frontier, currency, factor, completed):
     latest = _frontier_day(frontier['latest_date'], completed)
     if latest < reference or frontier['next_due_precision'] not in FRONTIER_PRECISIONS:
         raise Invalid()
-    if (currency, factor) == ('EUR', 'GDP'):
+    if currency == 'EUR' and factor in ('GDP', 'Inflation', 'Arbeitsmarkt'):
         import calendar
         if (frontier['next_due_at'] is not None or frontier['next_due_precision'] is not None
-                or any(day.month not in (3, 6, 9, 12)
+                or any((factor == 'GDP' and day.month not in (3, 6, 9, 12))
                        or day.day != calendar.monthrange(day.year, day.month)[1]
                        for day in (reference, latest))):
             raise Invalid()
-    if frontier['next_due_at'] is None:
-        if (currency, factor) != ('EUR', 'GDP') or frontier['next_due_precision'] is not None:
-            raise Invalid()
+    elif frontier['next_due_at'] is None:
+        raise Invalid()
     else:
         _time(frontier['next_due_at'])
 
 
 def _validate(documents, now):
     import live_data
+    from source_contracts import held_pmi_payload
     core, status, policies = [documents[name] for name in FILES]
     _keys(core, {'model_version', 'last_attempt_at', 'currencies', 'eligible_factors', 'status', 'completed_at',
                  'bls_pdf_attempts', 'bls_pdf_reservations', 'bls_api_attempts', 'bls_api_reservations',
@@ -196,7 +202,15 @@ def _validate(documents, now):
                 _validate_frontier(record['release_frontier'], currency, factor, completed)
             observation = record['observation']
             _keys(observation, live_data.OBS_FIELDS)
+            if factor == 'PMI' and held_pmi_payload(currency, record):
+                raise Invalid()
             if any(isinstance(v, (dict, list)) for v in observation.values()):
+                raise Invalid()
+            # Do not admit a bundle containing metadata the collector would
+            # have stripped. Sparse observations may omit optional fields.
+            public = live_data.public_observation(observation)
+            if any(value is not None and public.get(key) != value
+                   for key, value in observation.items()):
                 raise Invalid()
             if ((currency, factor) == ('EUR', 'GDP')
                     and (record.get('next_due_at') is not None
@@ -336,22 +350,36 @@ def _generation(root, commit):
     return path
 
 
+def _shared_manifest(root):
+    """Read only the trusted local generation boundary, never any observations."""
+    pointer_file = root / '.shared-current.json'
+    if pointer_file.is_symlink() or not pointer_file.is_file() or pointer_file.stat().st_size > 1024:
+        raise Invalid()
+    pointer = _decode(pointer_file.read_bytes())
+    _keys(pointer, {'commit', 'completed_at'}, {'commit', 'completed_at'})
+    path = _generation(root, pointer['commit'])
+    meta = path / 'manifest.json'
+    if meta.is_symlink() or not meta.is_file() or meta.stat().st_size > 4096:
+        raise Invalid()
+    manifest = _decode(meta.read_bytes())
+    _keys(manifest, {'commit', 'completed_at', 'hashes'}, {'commit', 'completed_at', 'hashes'})
+    if manifest['commit'] != pointer['commit'] or manifest['completed_at'] != pointer['completed_at']:
+        raise Invalid()
+    _keys(manifest['hashes'], FILES, FILES)
+    _time(manifest['completed_at'])
+    for name in FILES:
+        digest = manifest['hashes'][name]
+        file = path / name
+        if (not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest)
+                or file.is_symlink() or (file.exists() and not file.is_file())):
+            raise Invalid()
+    return path, manifest
+
+
 def current_shared_directory(runtime_root):
     """Return a verified existing generation; remote fields never select a path."""
     try:
-        root = Path(runtime_root)
-        if (root / '.shared-current.json').is_symlink():
-            raise Invalid()
-        pointer = _decode((root / '.shared-current.json').read_bytes())
-        _keys(pointer, {'commit', 'completed_at'}, {'commit', 'completed_at'})
-        path = _generation(root, pointer['commit'])
-        if (path / 'manifest.json').is_symlink():
-            raise Invalid()
-        manifest = _decode((path / 'manifest.json').read_bytes())
-        _keys(manifest, {'commit', 'completed_at', 'hashes'}, {'commit', 'completed_at', 'hashes'})
-        if manifest['commit'] != pointer['commit'] or manifest['completed_at'] != pointer['completed_at']:
-            raise Invalid()
-        _keys(manifest['hashes'], FILES, FILES)
+        path, manifest = _shared_manifest(Path(runtime_root))
         docs = {}
         for name in FILES:
             file = path / name
@@ -364,7 +392,7 @@ def current_shared_directory(runtime_root):
                 raise Invalid()
             docs[name] = _decode(raw)
         completed = _validate(docs, datetime.now(timezone.utc))
-        if completed != _time(pointer['completed_at']):
+        if completed != _time(manifest['completed_at']):
             raise Invalid()
         return path
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
@@ -374,6 +402,50 @@ def current_shared_directory(runtime_root):
 class Limited(Exception):
     def __init__(self, until):
         self.until = until
+
+
+def _raw_base(ref):
+    match = re.fullmatch(
+        r'https://api[.]github[.]com/repos/([A-Za-z0-9][A-Za-z0-9-]{0,38})/forex-dashboard/git/refs/heads/main',
+        ref.get('url') or '')
+    if not match:
+        raise Invalid()
+    return 'https://raw.githubusercontent.com/' + match[1] + '/forex-dashboard/'
+
+
+def context_url(client, revision, filename):
+    """Fixed optional paths, pinned even on a restart before the next ref poll."""
+    if (filename not in ('cot_context.json', 'research_data/ecb_daily.json')
+            or not isinstance(revision, str) or not SHA.fullmatch(revision)):
+        raise Invalid()
+    base = _public_raw_base
+    if base:
+        return base + revision + '/' + filename
+    client.headers['Accept'] = 'application/vnd.github.raw+json'
+    return PROJECT_API + '/contents/' + filename + '?ref=' + revision
+
+
+def _response_chunks(response):
+    """Use bounded, partial reads so a slow stream need not fill a whole block."""
+    from urllib3.exceptions import HTTPError
+    from urllib3.response import HTTPResponse
+
+    raw = getattr(response, "raw", None)
+    if not isinstance(raw, HTTPResponse) or not callable(getattr(raw, "read1", None)):
+        # Older transports and test clients lack a partial-read interface.
+        yield from response.iter_content(chunk_size=1)
+        return
+    try:
+        while True:
+            chunk = raw.read1(16384, decode_content=True)
+            if not isinstance(chunk, bytes):
+                raise Invalid()
+            if not chunk:
+                return
+            yield chunk
+    except HTTPError:
+        # The lower-level reader bypasses requests' exception translation.
+        raise Invalid() from None
 
 
 def _get(client, url, now, deadline):
@@ -400,18 +472,56 @@ def _get(client, url, now, deadline):
         length = response.headers.get('Content-Length')
         if length is not None and (not str(length).isdigit() or int(length) > MAX_BYTES):
             raise Invalid()
-        data = bytearray(); began = time.monotonic()
-        for chunk in response.iter_content(chunk_size=1):
-            if time.monotonic() >= deadline or time.monotonic() - began > 15 or len(data) + len(chunk) > MAX_BYTES:
+        data = bytearray()
+        stop = min(deadline, time.monotonic() + 15)
+        if time.monotonic() >= stop:
+            raise Invalid()
+        for chunk in _response_chunks(response):
+            if time.monotonic() >= stop or len(data) + len(chunk) > MAX_BYTES:
                 raise Invalid()
             data.extend(chunk)
+        if time.monotonic() >= stop:
+            raise Invalid()
+        if length is not None and not response.headers.get("Content-Encoding") and len(data) != int(length):
+            raise Invalid()
         return bytes(data)
     finally:
         response.close()
 
 
+_POLL_FAILURES = ('UNAVAILABLE', 'INVALID_STATE', 'RATE_LIMITED', 'TLS_ERROR', 'TIMEOUT', 'CONNECTION_ERROR')
+
+
+def _poll_result(root, checked, outcome, **fields):
+    # Keep the existing reservation format compatible with older readers.
+    # This file is diagnostic only and never authorizes or schedules an HTTP call.
+    state = outcome if outcome in _POLL_FAILURES else 'CONFIRMED'
+    try:
+        _atomic(root / '.shared-health.json', {'attempted_at': checked.isoformat(), 'state': state})
+    except OSError:
+        pass
+    return {'outcome': outcome, **fields}
+
+
+def _throttled(root, attempted):
+    result = {'outcome': 'THROTTLED'}
+    try:
+        path = root / '.shared-health.json'
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 512:
+            return result
+        data = _decode(path.read_bytes())
+        _keys(data, {'state', 'attempted_at'}, {'state', 'attempted_at'})
+        if (_time(data['attempted_at']) == attempted
+                and data['state'] in (*_POLL_FAILURES, 'CONFIRMED')):
+            result['last_check'] = data['state']
+    except (OSError, ValueError, RecursionError, OverflowError, TypeError):
+        pass
+    return result
+
+
 def refresh_shared_snapshot(now=None, root=None, client=None):
     """Poll at most once per five minutes, including failures and process restarts."""
+    global _public_raw_base
     from live_data import runtime_directory
     try:
         checked = _now(now)
@@ -423,6 +533,8 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
             except BlockingIOError:
                 return {'outcome': 'BUSY'}
             marker = root / '.shared-poll.json'
+            if marker.is_symlink() or (marker.exists() and (not marker.is_file() or marker.stat().st_size > 1024)):
+                return {'outcome': 'INVALID_STATE'}
             if marker.exists():
                 state = _decode(marker.read_bytes())
                 _keys(state, {'attempted_at', 'next_poll_at'}, {'attempted_at', 'next_poll_at'})
@@ -430,7 +542,7 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                 if attempted > checked or following < attempted + timedelta(seconds=POLL_SECONDS):
                     return {'outcome': 'INVALID_STATE'}
                 if checked < following:
-                    return {'outcome': 'THROTTLED'}
+                    return _throttled(root, attempted)
             _atomic(marker, {'attempted_at': checked.isoformat(), 'next_poll_at': (checked + timedelta(seconds=POLL_SECONDS)).isoformat()})
             own = client is None
             if own:
@@ -450,18 +562,28 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                 commit = obj.get('sha')
                 if ref.get('ref') != 'refs/heads/main' or obj.get('type') != 'commit' or not isinstance(commit, str) or not SHA.fullmatch(commit):
                     raise Invalid()
+                base = _raw_base(ref)
+                _public_raw_base = base
                 old = current_shared_directory(root)
-                if (root / '.shared-current.json').exists() and old is None:
-                    raise Invalid()
-                if old and old.name == commit:
-                    return {'outcome': 'UNCHANGED', 'commit': commit}
-                raw = {name: _get(client, RAW_BASE + commit + '/' + name, checked, deadline) for name in FILES}
+                boundary = None
+                pointer = root / '.shared-current.json'
+                if pointer.exists() or pointer.is_symlink():
+                    # A lost or damaged data file must not pin a dead generation
+                    # forever. Preserve its timestamp as a strict rollback fence.
+                    try:
+                        path, prior = _shared_manifest(root)
+                        boundary = _time(prior['completed_at'])
+                    except (OSError, ValueError, RecursionError, TypeError, OverflowError):
+                        return _poll_result(root, checked, 'INVALID_STATE')
+                    if boundary > checked or (old is None and path.name == commit):
+                        return _poll_result(root, checked, 'INVALID_STATE')
+                    if old is not None and path == old and old.name == commit:
+                        return _poll_result(root, checked, 'UNCHANGED', commit=commit)
+                raw = {name: _get(client, base + commit + '/' + name, checked, deadline) for name in FILES}
                 docs = {name: _decode(value) for name, value in raw.items()}
                 completed = _validate(docs, checked)
-                if old:
-                    prior = _decode((old / 'manifest.json').read_bytes())
-                    if completed <= _time(prior['completed_at']):
-                        return {'outcome': 'OLDER'}
+                if boundary is not None and completed <= boundary:
+                    return _poll_result(root, checked, 'OLDER' if old is not None else 'INVALID_STATE')
                 target = _generation(root, commit)
                 target.parent.mkdir(exist_ok=True)
                 if target.exists():
@@ -472,7 +594,7 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                     if manifest != expected_manifest or any((target / name).is_symlink() or (target / name).read_bytes() != raw[name] for name in FILES):
                         raise Invalid()
                     _atomic(root / '.shared-current.json', {'commit': commit, 'completed_at': docs[FILES[0]]['completed_at']})
-                    return {'outcome': 'UPDATED', 'commit': commit}
+                    return _poll_result(root, checked, 'UPDATED', commit=commit)
                 staging = Path(tempfile.mkdtemp(prefix='.incoming-', dir=target.parent))
                 for name, value in raw.items():
                     with (staging / name).open('wb') as file:
@@ -487,12 +609,20 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                 finally:
                     os.close(directory_fd)
                 _atomic(root / '.shared-current.json', {'commit': commit, 'completed_at': docs[FILES[0]]['completed_at']})
-                return {'outcome': 'UPDATED', 'commit': commit}
+                return _poll_result(root, checked, 'UPDATED', commit=commit)
             except Limited as error:
                 _atomic(marker, {'attempted_at': checked.isoformat(), 'next_poll_at': error.until.isoformat()})
-                return {'outcome': 'RATE_LIMITED'}
+                return _poll_result(root, checked, 'RATE_LIMITED')
+            # These subclasses overlap. Classify them without retaining the
+            # request, URL, response body or exception text.
+            except requests.exceptions.SSLError:
+                return _poll_result(root, checked, 'TLS_ERROR')
+            except requests.exceptions.Timeout:
+                return _poll_result(root, checked, 'TIMEOUT')
+            except requests.exceptions.ConnectionError:
+                return _poll_result(root, checked, 'CONNECTION_ERROR')
             except (requests.RequestException, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
-                return {'outcome': 'UNAVAILABLE'}
+                return _poll_result(root, checked, 'UNAVAILABLE')
             finally:
                 if staging is not None:
                     shutil.rmtree(staging, ignore_errors=True)
@@ -500,6 +630,109 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                     client.close()
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
         return {'outcome': 'INVALID_STATE'}
+
+
+class _DisplayPoll:
+    """Share one in-flight public snapshot read across Streamlit sessions.
+
+    The existing reader owns throttling, validation and atomic publication.
+    No session, provider credentials or UI callbacks are passed to the worker.
+    """
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.task = None
+        self.failure = None
+
+    def _read(self, root, finished, output):
+        try:
+            result = refresh_shared_snapshot(root=root)
+            outcome = result['outcome']
+            with self.lock:
+                if outcome == 'THROTTLED':
+                    last = result.pop('last_check', None)
+                    if last in _POLL_FAILURES:
+                        self.failure = (root, last)
+                    elif last == 'CONFIRMED':
+                        self.failure = None
+                if outcome in _POLL_FAILURES:
+                    self.failure = (root, outcome)
+                elif outcome in ('UPDATED', 'UNCHANGED', 'OLDER'):
+                    self.failure = None
+                elif outcome == 'THROTTLED' and self.failure and self.failure[0] == root:
+                    result = {'outcome': self.failure[1]}
+                output.update(result)
+        except Exception:
+            # Never surface transport details, even via a thread traceback.
+            with self.lock:
+                self.failure = (root, 'UNAVAILABLE')
+                output['outcome'] = 'UNAVAILABLE'
+        finally:
+            finished.set()
+
+    def pending(self):
+        with self.lock:
+            return self.task is not None and not self.task[0].is_set()
+
+    def poll(self, wait=0.075):
+        from live_data import runtime_directory
+        root = runtime_directory()
+        with self.lock:
+            if self.task and not self.task[0].is_set():
+                return {'outcome': 'PENDING'}
+            finished, output = threading.Event(), {}
+            self.task = finished, output
+            try:
+                threading.Thread(target=self._read, args=(root, finished, output),
+                                 name='public-snapshot', daemon=True).start()
+            except RuntimeError:
+                finished.set()
+                return {'outcome': 'UNAVAILABLE'}
+        if finished.wait(wait):
+            return dict(output)
+        return {'outcome': 'PENDING'}
+
+
+display_poll = _DisplayPoll()
+
+
+def display_context(reader):
+    """Keep optional public files off the render path during a slow download.
+
+    Only immutable commit IDs can start a remote read. Cache the pending job
+    rather than caching a temporary absence for the whole polling interval.
+    """
+    from copy import deepcopy
+    from functools import wraps
+    import streamlit as st
+
+    @st.cache_resource(ttl=POLL_SECONDS, max_entries=4, show_spinner=False)
+    @wraps(reader)
+    def start(revision):
+        finished = threading.Event()
+        result = [None]
+
+        def run():
+            try:
+                result[0] = reader(revision)
+            except Exception:
+                # Optional context never invalidates the central snapshot.
+                result[0] = None
+            finally:
+                finished.set()
+
+        threading.Thread(target=run, name='public-context', daemon=True).start()
+        return finished, result
+
+    @wraps(reader)
+    def read(revision):
+        if not isinstance(revision, str) or not SHA.fullmatch(revision):
+            return reader(revision) if revision == "bundled" else None
+        finished, result = start(revision)
+        if finished.wait(0.075):
+            return deepcopy(result[0])
+        return None
+
+    return read
 
 
 def bundled_snapshot_directory(source, runtime_root):

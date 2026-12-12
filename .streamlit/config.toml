@@ -1,4 +1,10 @@
-# Presentation only; credentials belong in excluded secrets.toml.
+# Credentials belong in the excluded secrets.toml.
+[client]
+showErrorDetails = "none"
+
+[browser]
+gatherUsageStats = false
+
 [theme]
 base = "dark"
 font = "sans serif"

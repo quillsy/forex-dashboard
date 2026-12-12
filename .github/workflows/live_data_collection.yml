@@ -84,6 +84,8 @@ jobs:
           PY
           git config user.name "GitHub Action"
           git config user.email "action@github.com"
+          python -B publication_guard.py daily_collection_status.json
+          git diff --cached --quiet || exit 1
           git add -- daily_collection_status.json
           if git diff --cached --quiet; then
             echo "No new durable provider attempt; refusing provider requests."
@@ -108,12 +110,8 @@ jobs:
         if: steps.provider_reservation.outcome == 'success'
         env:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
-          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
-          EODHD_API_KEY: ${{ secrets.EODHD_API_KEY }}
           FCS_API_KEY: ${{ secrets.FCS_API_KEY }}
           ESTAT_APP_ID: ${{ secrets.ESTAT_APP_ID }}
-          STATS_NZ_API_KEY: ${{ secrets.STATS_NZ_API_KEY }}
-          OCP_APIM_SUBSCRIPTION_KEY: ${{ secrets.OCP_APIM_SUBSCRIPTION_KEY }}
         run: |
           if [ "${{ steps.preflight.outputs.collector_mode }}" = "daily" ]; then
             python run_data_collection.py
@@ -131,12 +129,21 @@ jobs:
         continue-on-error: true
         run: python collect_ec_industry.py
 
+      - name: Refresh public ECB reference bulletin when due
+        if: ${{ always() && steps.provider_reservation.outcome == 'success' && (vars.FX_ECB_DAILY == '' || vars.FX_ECB_DAILY == 'enabled') }}
+        continue-on-error: true
+        run: python ecb_daily.py
+
       - name: Commit and push changes
         if: ${{ always() && steps.provider_reservation.outcome == 'success' }}
         run: |
           git config --global user.name "GitHub Action"
           git config --global user.email "action@github.com"
-          for file in live_signals.json live_core_data.json data_collection_status.json daily_collection_status.json cot_context.json .eodhd_bonds_cache.json .eodhd_events_cache.json .eodhd_status.json .policy_rates_cache.json research_data/bis_nz_policy.json research_data/status.json research_data/ec_industry.json research_data/ec_industry_status.json research_data/bis_nz_policy_vintages.json research_data/ec_industry_vintages.json; do
+          python -B -c 'from run_data_collection import validate_public_status_files; validate_public_status_files()'
+          set -- live_signals.json live_core_data.json data_collection_status.json daily_collection_status.json cot_context.json .policy_rates_cache.json research_data/bis_nz_policy.json research_data/status.json research_data/ec_industry.json research_data/ec_industry_status.json research_data/bis_nz_policy_vintages.json research_data/ec_industry_vintages.json research_data/ecb_daily.json
+          python -B publication_guard.py "$@"
+          git diff --cached --quiet || exit 1
+          for file in "$@"; do
             if [ -f "$file" ]; then git add -- "$file"; fi
           done
           if ! git diff --cached --quiet; then

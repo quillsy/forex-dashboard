@@ -56,9 +56,9 @@ def _recent_attempt(root, now):
         _timestamp(root / "live_core_data.json", "completed_at"),
         _timestamp(root / "data_collection_status.json", "last_run_timestamp"),
     ]
-    if any(value is not None and value > now for value in timestamps):
-        return False
-    latest = max((value for value in timestamps if value is not None), default=None)
+    # A clock error in one file must not cancel the cooldown established
+    # by the other. A lone future status still permits the usual recovery.
+    latest = max((value for value in timestamps if value is not None and value <= now), default=None)
     return latest is not None and now - latest < MIN_INTERVAL
 
 

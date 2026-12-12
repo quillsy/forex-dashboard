@@ -27,9 +27,26 @@ def fixture(completed=NOW - timedelta(minutes=1)):
     return dict(zip(shared.FILES, [core, status, policies]))
 
 
+def eur_bond_fixture(checked):
+    return dict(policy_rate=2., yield_2y=2.2, date=checked.date().isoformat(),
+                source="Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)",
+                source_url="https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A",
+                frequency="daily", unit="percent per annum")
+
+
+def policy_fixture(verified):
+    instrument = "ECB Deposit Facility Rate"
+    row = dict(currency="EUR", rate=2., instrument=instrument)
+    proofs = [dict(**row, source_url="https://" + host + "/fixture", retrieved_at=verified.isoformat())
+              for host in ("www.ecb.europa.eu", "data-api.ecb.europa.eu")]
+    day = verified.date().isoformat()
+    return dict(**row, verification_evidence=proofs, rate_effective_date=day, last_policy_decision_date=day,
+                verified_at=verified.isoformat(), verification_status="🟢 VERIFIED")
+
+
 def frontier(currency='AUD', factor='Arbeitsmarkt'):
     source, series_id = shared.FRONTIER_SERIES[(currency, factor)]
-    if (currency, factor) == ('EUR', 'GDP'):
+    if currency == 'EUR' and factor in ('GDP', 'Inflation', 'Arbeitsmarkt'):
         return {'source': source, 'series_id': series_id, 'date': '2025-12-31',
                 'latest_date': '2025-12-31', 'next_due_at': None, 'next_due_precision': None}
     return {'source': source, 'series_id': series_id, 'date': '2026-01-01',
@@ -52,7 +69,9 @@ class Response:
 
 class Client:
     def __init__(self, docs=None, commit=COMMIT):
-        self.responses = [Response({'ref': 'refs/heads/main', 'object': {'type': 'commit', 'sha': commit}})]
+        self.responses = [Response({'ref': 'refs/heads/main',
+                                    'url': 'https://api.github.com/repos/fixture/forex-dashboard/git/refs/heads/main',
+                                    'object': {'type': 'commit', 'sha': commit}})]
         self.responses += [Response((docs or fixture())[name]) for name in shared.FILES]
         self.calls = []
     def get(self, url, **kwargs):
@@ -61,6 +80,94 @@ class Client:
         if isinstance(response, Exception):
             raise response
         return response
+
+
+class SnapshotStreamTests(unittest.TestCase):
+    def response(self, data, compressed=False):
+        import gzip
+        import io
+        import requests
+        from urllib3.response import HTTPResponse
+        payload = gzip.compress(data) if compressed else data
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Length"] = str(len(payload))
+        if compressed:
+            response.headers["Content-Encoding"] = "gzip"
+        response.raw = HTTPResponse(body=io.BytesIO(payload), headers=response.headers,
+                                    preload_content=False, decode_content=False)
+        return response
+
+    def read(self, response):
+        client = Client()
+        client.responses[0] = response
+        return shared._get(client, shared.REF_URL, NOW, shared.time.monotonic() + 30)
+
+    def test_partial_reader_preserves_compressed_and_plain_bytes(self):
+        data = bytes(range(256)) * 290
+        for compressed in (True, False):
+            response = self.response(data, compressed)
+            self.assertEqual(self.read(response), data)
+            self.assertTrue(response.raw.closed)
+
+    def test_decoded_size_limit_still_applies_at_the_last_byte(self):
+        for size in (shared.MAX_BYTES, shared.MAX_BYTES + 1):
+            data = b"x" * size
+            response = self.response(data, True)
+            if size > shared.MAX_BYTES:
+                with self.assertRaises(shared.Invalid):
+                    self.read(response)
+            else:
+                self.assertEqual(self.read(response), data)
+            self.assertTrue(response.raw.closed)
+
+    def test_incomplete_stream_is_not_a_valid_document(self):
+        partial = Response(b"{}", headers={"Content-Length": "3"})
+        with self.assertRaises(shared.Invalid):
+            self.read(partial)
+        self.assertTrue(partial.closed)
+        from urllib3.exceptions import ProtocolError
+        response = self.response(b"{}")
+        if hasattr(response.raw, "read1"):
+            with patch.object(response.raw, "read1", side_effect=[b"{", ProtocolError("private diagnostic")]):
+                with self.assertRaises(shared.Invalid) as err:
+                    self.read(response)
+            self.assertNotIn("private diagnostic", str(err.exception))
+            self.assertTrue(response.raw.closed)
+
+    def test_slow_eof_on_http_stream_closes_without_returning_a_partial_document(self):
+        clock = [0.]
+        response = self.response(b"{}")
+        if not hasattr(response.raw, "read1"):
+            self.skipTest("Partial reads unavailable on this urllib3 version")
+        def read(size, decode_content):
+            self.assertTrue(decode_content)
+            self.assertGreater(size, 1)
+            if clock[0] == 0:
+                clock[0] = 1.
+                return b"{}"
+            clock[0] = 16.
+            return b""
+        with patch.object(response.raw, "read1", side_effect=read), \
+                patch.object(shared.time, "monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaises(shared.Invalid):
+                self.read(response)
+        self.assertTrue(response.raw.closed)
+
+    def test_deadlines_cover_final_eof_and_slow_partial_reads(self):
+        for final_chunk in (b"", b"}"):
+            clock = [0.]
+            response = Response(b"{}")
+            def partial(chunk_size):
+                yield b"{"
+                clock[0] = 15.1
+                if final_chunk:
+                    yield final_chunk
+            response.iter_content = partial
+            with patch.object(shared.time, "monotonic", side_effect=lambda: clock[0]):
+                with self.assertRaises(shared.Invalid):
+                    self.read(response)
+            self.assertTrue(response.closed)
 
 
 class SharedSnapshotTests(unittest.TestCase):
@@ -73,6 +180,60 @@ class SharedSnapshotTests(unittest.TestCase):
         self.guard.stop(); self.temp.cleanup()
     def refresh(self, client=None, now=NOW):
         return shared.refresh_shared_snapshot(now=now, root=self.root, client=client or Client())
+
+    def test_display_reuses_in_progress_reader_across_sessions(self):
+        poll = shared._DisplayPoll()
+        gate = threading.Event()
+        def delayed(*, root):
+            gate.wait(5)
+            return {"outcome": "UNAVAILABLE"}
+        with patch.object(shared, "refresh_shared_snapshot", side_effect=delayed) as read:
+            try:
+                self.assertEqual(poll.poll(wait=0), {"outcome": "PENDING"})
+                self.assertTrue(poll.pending())
+                self.assertEqual(poll.poll(), {"outcome": "PENDING"})
+            finally:
+                gate.set()
+                self.assertTrue(poll.task[0].wait(3))
+            self.assertFalse(poll.pending())
+            read.assert_called_once_with(root=live_data.runtime_directory())
+
+    def test_display_failure_stays_visible_until_confirmed_refresh(self):
+        poll = shared._DisplayPoll()
+        for failure in ("UNAVAILABLE", "INVALID_STATE", "RATE_LIMITED", "TLS_ERROR", "TIMEOUT", "CONNECTION_ERROR"):
+            with patch.object(shared, "refresh_shared_snapshot", side_effect=[
+                    {"outcome": outcome} for outcome in (failure,"THROTTLED","UNCHANGED","THROTTLED")]):
+                self.assertEqual([poll.poll(wait=2)["outcome"] for _ in range(4)],
+                                 [failure, failure, "UNCHANGED", "THROTTLED"])
+
+    def test_display_failure_does_not_cross_runtime_roots_or_echo_exceptions(self):
+        poll = shared._DisplayPoll()
+        with patch.object(shared, "refresh_shared_snapshot", side_effect=[
+                RuntimeError("private-test-marker"), {"outcome": "THROTTLED"}]):
+            self.assertEqual(poll.poll(wait=2), {"outcome": "UNAVAILABLE"})
+            with patch.object(live_data, "runtime_directory", return_value=self.root):
+                self.assertEqual(poll.poll(wait=2), {"outcome": "THROTTLED"})
+
+    def test_optional_context_waits_once_per_revision_and_returns_detached_results(self):
+        gate = threading.Event()
+        calls = []
+        @shared.display_context
+        def sample_reader(revision):
+            calls.append(revision)
+            gate.wait(3)
+            return {"codes": [revision]}
+        try:
+            self.assertIsNone(sample_reader("../private"))
+            self.assertIsNone(sample_reader("b" * 40))
+            self.assertIsNone(sample_reader("b" * 40))
+        finally:
+            gate.set()
+        first = sample_reader("b" * 40)
+        first["codes"].clear()
+        self.assertEqual(sample_reader("b" * 40), {"codes": ["b" * 40]})
+        self.assertEqual(sample_reader("c" * 40), {"codes": ["c" * 40]})
+        self.assertEqual(calls, ["b" * 40, "c" * 40])
+
     def test_eurostat_period_only_frontier_is_strictly_bound_and_has_no_invented_due(self):
         docs=fixture()
         row=docs[shared.FILES[0]]['currencies']['EUR']['GDP']
@@ -112,6 +273,22 @@ class SharedSnapshotTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as tmp:
                     result=shared.refresh_shared_snapshot(now=NOW,root=Path(tmp),client=Client(docs))
                     self.assertNotEqual(result['outcome'],'UPDATED')
+
+    def test_ea21_monthly_floor_requires_exact_identity_month_ends_and_no_deadline(self):
+        for factor in ('Inflation', 'Arbeitsmarkt'):
+            docs = fixture()
+            row = docs[shared.FILES[0]]['currencies']['EUR'][factor]
+            row['release_frontier'] = dict(frontier('EUR', factor), date='2025-11-30')
+            self.assertEqual(shared._validate(docs, NOW), shared._time(docs[shared.FILES[0]]['completed_at']))
+            for change in ({'date': '2025-11-29'}, {'latest_date': '2026-01-01'},
+                           {'source': 'other'}, {'series_id': 'other'},
+                           {'next_due_at': '2026-02-01T00:00:00+00:00'},
+                           {'next_due_precision': 'official_scheduled_time'}):
+                with self.subTest(factor=factor, change=change):
+                    bad = copy.deepcopy(docs)
+                    bad[shared.FILES[0]]['currencies']['EUR'][factor]['release_frontier'].update(change)
+                    with self.assertRaises(shared.Invalid):
+                        shared._validate(bad, NOW)
 
     def test_release_frontiers_survive_public_and_bundled_invalid_records(self):
         docs = fixture()
@@ -183,6 +360,35 @@ class SharedSnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(shared.refresh_shared_snapshot(NOW, root, Client(bad)), {'outcome': 'UNAVAILABLE'})
             self.assertIsNone(shared.current_shared_directory(root))
+    def test_canonical_owner_is_taken_only_from_the_fixed_project_response(self):
+        for value in (None, '', 'https://example.invalid/repos/a/forex-dashboard/git/refs/heads/main',
+                      'https://api.github.com/repos/../forex-dashboard/git/refs/heads/main',
+                      'https://api.github.com/repos/a/forex-dashboard/git/refs/heads/main?extra=1',
+                      'https://api.github.com/repos/a/another/git/refs/heads/main'):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as root:
+                client = Client()
+                ref = json.loads(client.responses[0].raw)
+                ref['url'] = value
+                client.responses[0] = Response(ref)
+                self.assertEqual(shared.refresh_shared_snapshot(NOW, root, client)['outcome'], 'UNAVAILABLE')
+                self.assertEqual(len(client.calls), 1)
+                self.assertRegex(client.calls[0][0], r'^https://api[.]github[.]com/repositories/[0-9]+/git/ref/heads/main$')
+
+    def test_context_is_pinned_before_and_after_first_poll(self):
+        client = shared.requests.Session()
+        self.addCleanup(client.close)
+        for file in ('cot_context.json', 'research_data/ecb_daily.json'):
+            with patch.object(shared, '_public_raw_base', None):
+                self.assertEqual(shared.context_url(client, COMMIT, file),
+                                 shared.PROJECT_API + '/contents/' + file + '?ref=' + COMMIT)
+                self.assertEqual(client.headers['Accept'], 'application/vnd.github.raw+json')
+            base = 'https://raw.githubusercontent.com/fixture/forex-dashboard/'
+            with patch.object(shared, '_public_raw_base', base):
+                self.assertEqual(shared.context_url(client, COMMIT, file), base + COMMIT + '/' + file)
+                for revision, name in [(COMMIT, '../other'), ('main', file), (COMMIT, file + '?extra')]:
+                    with self.assertRaises(shared.Invalid):
+                        shared.context_url(client, revision, name)
+
     def test_exact_pinned_urls_transport_and_unchanged_bytes(self):
         docs = fixture(); client = Client(docs)
         self.assertEqual(self.refresh(client)['outcome'], 'UPDATED')
@@ -190,7 +396,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual(path.name, COMMIT)
         for name in shared.FILES:
             self.assertEqual(json.loads((path / name).read_text()), docs[name])
-        self.assertEqual([u for u, _ in client.calls], [shared.REF_URL] + [shared.RAW_BASE + COMMIT + '/' + n for n in shared.FILES])
+        self.assertEqual([u for u, _ in client.calls], [shared.REF_URL] + ['https://raw.githubusercontent.com/fixture/forex-dashboard/' + COMMIT + '/' + n for n in shared.FILES])
         for _, kw in client.calls:
             self.assertFalse(kw['allow_redirects']); self.assertTrue(kw['stream']); self.assertTrue(kw['verify'])
     def test_persistent_poll_and_sha_change_rollback(self):
@@ -238,6 +444,143 @@ class SharedSnapshotTests(unittest.TestCase):
             client = Client(fixture(NOW + timedelta(minutes=4)), 'b' * 40); client.responses[index] = Response(status=500)
             self.refresh(client, NOW + timedelta(minutes=5 * (index + 1)))
             self.assertEqual((self.root / '.shared-current.json').read_bytes(), original)
+    def test_bad_payload_can_be_superseded_only_by_a_strictly_newer_complete_bundle(self):
+        for name in shared.FILES:
+            for missing in (False, True):
+                with self.subTest(name=name, missing=missing), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    def poll(index, docs, commit):
+                        return shared.refresh_shared_snapshot(NOW + timedelta(minutes=index * 5), root,
+                                                              Client(docs, commit))["outcome"]
+                    self.assertEqual(poll(0, fixture(), COMMIT), "UPDATED")
+                    path = shared.current_shared_directory(root)
+                    if missing:
+                        (path/name).unlink()
+                    else:
+                        (path/name).write_text("{}")
+                    self.assertIsNone(shared.current_shared_directory(root))
+                    pointer = (root/".shared-current.json").read_bytes()
+                    self.assertEqual(poll(1, fixture(), COMMIT), "INVALID_STATE")
+                    self.assertEqual(poll(2, fixture(), "b"*40), "INVALID_STATE")
+                    self.assertEqual(poll(3, fixture(NOW - timedelta(hours=1)), "c"*40), "INVALID_STATE")
+                    invalid = fixture(NOW + timedelta(minutes=19))
+                    invalid[shared.FILES[0]]["model_version"] = "invalid"
+                    self.assertEqual(poll(4, invalid, "d"*40), "UNAVAILABLE")
+                    self.assertEqual((root/".shared-current.json").read_bytes(), pointer)
+                    self.assertIsNone(shared.current_shared_directory(root))
+                    self.assertEqual(poll(5, fixture(NOW + timedelta(minutes=24)), "e"*40), "UPDATED")
+                    self.assertEqual(shared.current_shared_directory(root).name, "e"*40)
+                    if missing:
+                        self.assertFalse((path/name).exists())
+                    else:
+                        self.assertEqual((path/name).read_text(), "{}")
+
+    def test_recovery_refuses_ambiguous_time_hash_path_or_symlink(self):
+        for change in ("time", "hash", "alias", "link", "future"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                shared.refresh_shared_snapshot(NOW, root, Client())
+                path = shared.current_shared_directory(root)
+                manifest = json.loads((path/"manifest.json").read_text())
+                pointer = root/".shared-current.json"
+                if change == "time":
+                    manifest["completed_at"] = NOW.isoformat()
+                elif change == "hash":
+                    manifest["hashes"][shared.FILES[0]] = "invalid"
+                elif change == "alias":
+                    pointer.write_text(json.dumps({"commit": "../other", "completed_at": NOW.isoformat()}))
+                elif change == "future":
+                    manifest["completed_at"] = (NOW + timedelta(days=1)).isoformat()
+                    pointer.write_text(json.dumps({"commit": COMMIT, "completed_at": manifest["completed_at"]}))
+                else:
+                    file = path/shared.FILES[0]
+                    file.unlink()
+                    file.symlink_to(root/"absent")
+                (path/"manifest.json").write_text(json.dumps(manifest))
+                before = pointer.read_bytes()
+                other = Client(fixture(NOW + timedelta(minutes=4)), "b"*40)
+                self.assertEqual(shared.refresh_shared_snapshot(NOW + timedelta(minutes=5), root, other)["outcome"],
+                                 "INVALID_STATE")
+                self.assertEqual(pointer.read_bytes(), before)
+                self.assertEqual(len(other.calls), 1)
+
+    def test_poll_warning_survives_restart_and_cross_process_recovery_clears_it(self):
+        for response, code in ((Response(status=429, headers={"Retry-After": "600"}), "RATE_LIMITED"),
+                               (Response(b"not-json"), "UNAVAILABLE"),
+                               (shared.requests.exceptions.SSLError("private-marker"), "TLS_ERROR"),
+                               (shared.requests.exceptions.ConnectTimeout("private-marker"), "TIMEOUT"),
+                               (shared.requests.exceptions.ReadTimeout("private-marker"), "TIMEOUT"),
+                               (shared.requests.exceptions.ConnectionError("private-marker"), "CONNECTION_ERROR"),
+                               (OSError("private-marker"), "UNAVAILABLE")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                client = Client()
+                client.responses[0] = response
+                outcome = shared.refresh_shared_snapshot(NOW, root, client)
+                self.assertEqual(outcome["outcome"], code)
+                self.assertNotIn("private-marker", (root/".shared-health.json").read_text())
+                blocked = Client()
+                with patch.object(live_data, "runtime_directory", return_value=root):
+                    reader = shared._DisplayPoll()
+                    original = shared.refresh_shared_snapshot
+                    with patch.object(shared, "refresh_shared_snapshot",
+                                      side_effect=lambda root: original(NOW + timedelta(minutes=1), root, blocked)):
+                        self.assertEqual(reader.poll(wait=2), {"outcome": code})
+                    self.assertFalse(blocked.calls)
+                    self.assertEqual(original(NOW + timedelta(minutes=11), root, Client())["outcome"], "UPDATED")
+                    with patch.object(shared, "refresh_shared_snapshot",
+                                      side_effect=lambda root: original(NOW + timedelta(minutes=12), root, blocked)):
+                        self.assertEqual(reader.poll(wait=2), {"outcome": "THROTTLED"})
+                    self.assertFalse(blocked.calls)
+
+    def test_failed_transport_never_replaces_verified_generation_or_retries_early(self):
+        for exc, category in ((shared.requests.exceptions.SSLError, "TLS_ERROR"),
+                              (shared.requests.exceptions.ConnectTimeout, "TIMEOUT"),
+                              (shared.requests.exceptions.ConnectionError, "CONNECTION_ERROR")):
+            for index in range(4):
+                with self.subTest(category=category, index=index), tempfile.TemporaryDirectory() as work:
+                    root = Path(work)
+                    original = shared.refresh_shared_snapshot(NOW, root, Client())
+                    self.assertEqual(original["outcome"], "UPDATED")
+                    previous = shared.current_shared_directory(root)
+                    client = Client(commit="e" * 40)
+                    client.responses[index] = exc("private-marker")
+                    at = NOW + timedelta(minutes=5)
+                    result = shared.refresh_shared_snapshot(at, root, client)
+                    self.assertEqual(result, {"outcome": category})
+                    self.assertEqual(len(client.calls), index + 1)
+                    self.assertEqual(shared.current_shared_directory(root), previous)
+                    stopped = shared.refresh_shared_snapshot(at + timedelta(seconds=299), root, client)
+                    self.assertEqual(stopped, {"outcome": "THROTTLED", "last_check": category})
+                    self.assertEqual(len(client.calls), index + 1)
+                    for file in root.glob("*.json"):
+                        self.assertNotIn(b"private-marker", file.read_bytes())
+
+    def test_health_metadata_cannot_change_schedule_or_expose_raw_details(self):
+        self.refresh()
+        file = self.root/".shared-health.json"
+        marker = self.root/".shared-poll.json"
+        original = marker.read_bytes()
+        for state in ({"attempted_at": NOW.isoformat(), "state": "private-marker"},
+                      {"attempted_at": (NOW-timedelta(seconds=1)).isoformat(), "state": "UNAVAILABLE"},
+                      {"attempted_at": NOW.isoformat(), "state": "UNAVAILABLE", "note": "private-marker"}):
+            file.write_text(json.dumps(state))
+            other = Client()
+            self.assertEqual(self.refresh(other, NOW + timedelta(seconds=299)), {"outcome": "THROTTLED"})
+            self.assertEqual(marker.read_bytes(), original)
+            self.assertFalse(other.calls)
+        file.unlink()
+        file.symlink_to(marker)
+        self.assertEqual(self.refresh(now=NOW + timedelta(seconds=299)), {"outcome": "THROTTLED"})
+        self.assertEqual(self.refresh(now=NOW + timedelta(seconds=300))["outcome"], "UNCHANGED")
+        self.assertFalse(file.is_symlink())
+
+    def test_symlinked_reservation_cannot_trigger_requests(self):
+        (self.root/".shared-poll.json").symlink_to(self.root/"missing")
+        client = Client()
+        self.assertEqual(self.refresh(client), {"outcome": "INVALID_STATE"})
+        self.assertFalse(client.calls)
+
     def test_hash_tampering_and_path_traversal_fail(self):
         self.refresh(); path = shared.current_shared_directory(self.root)
         (path / shared.FILES[0]).write_text('{}'); self.assertIsNone(shared.current_shared_directory(self.root))

@@ -397,7 +397,7 @@ class BlsPdfFallbackTests(unittest.TestCase):
              patch("official_bls._pdf_text", return_value=self.TEXT):
             fetch_release_state("Arbeitsmarkt", session=session, now=self.CURRENT)
         self.assertEqual(len(sent), 2)
-        self.assertIn("https://github.com/quillsy/forex-dashboard", USER_AGENT)
+        self.assertEqual(USER_AGENT, "fx-dashboard-source-verification/1.0")
         self.assertNotIn("Mozilla", USER_AGENT)
         for prepared, options in sent:
             self.assertEqual(prepared.headers.get("Cookie"), "")

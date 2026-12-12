@@ -109,6 +109,32 @@ class CollectorPreflightTests(unittest.TestCase):
         self.write_time("live_core_data.json", "completed_at", -1)
         self.assertTrue(self.decision())
 
+    def test_future_status_cannot_override_recent_completion_or_start(self):
+        clocks = [("live_core_data.json", "completed_at"),
+                  ("data_collection_status.json", "last_run_timestamp")]
+        for (future, bad_field), (past, field) in (clocks, clocks[::-1]):
+            self.write_time(future, bad_field, -1)
+            for age, due in ((0, False), (1, False), (29, False), (30, True)):
+                with self.subTest(future=future, age=age):
+                    self.write_time(past, field, age)
+                    self.assertIs(self.decision(), due)
+                    self.assertIs(self.decision("push"), due)
+                    self.assertEqual(preflight_decision(
+                        "workflow_dispatch", "", "2026-09-23T11:47:00.000Z",
+                        self.root, self.now, "watchdog"), (due, "live"))
+
+    def test_future_completion_does_not_cancel_daily_rescue_cooldown(self):
+        now = self.now.replace(hour=22, minute=20)
+        (self.root / "live_core_data.json").write_text(json.dumps({
+            "completed_at": (now + timedelta(seconds=1)).isoformat()}))
+        for us, due in ((-1, False), (0, True)):
+            started = now - timedelta(minutes=30, microseconds=us)
+            (self.root / "data_collection_status.json").write_text(json.dumps({
+                "last_run_timestamp": started.isoformat(), "mode": "live"}))
+            self.assertEqual(preflight_decision("workflow_dispatch", "",
+                "2026-09-23T22:00:00.000Z", self.root, now, "watchdog"), (due, "daily"))
+            self.assertEqual(preflight_decision("push", "", "", self.root, now), (due, "daily"))
+
     def test_manual_and_primary_daily_run_bypass_provider_cooldown(self):
         self.write_time("live_core_data.json", "completed_at", 1)
         self.assertTrue(should_collect("workflow_dispatch", "", self.root, self.now,

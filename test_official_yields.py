@@ -1,4 +1,4 @@
-"""Offline checks for Japan MOF identity, date and failure handling."""
+"""Offline checks for Japan MOF and US Treasury identity, date and failure handling."""
 
 from datetime import datetime, timezone
 import unittest
@@ -62,6 +62,22 @@ class JapanMofYieldTests(unittest.TestCase):
     def test_missing_observation_is_not_zero(self):
         self.assertEqual(self.parse(FIXTURE.replace(",1.83,", ",-,"))["observation_date"], "2026-09-03")
 
+    def test_damaged_date_cannot_revalidate_previous_day(self):
+        for date in ("2026-9-4", "2026/9", "", "invalid"):
+            with self.subTest(date=date), self.assertRaises(ValueError):
+                self.parse(FIXTURE.replace("2026/9/4", date))
+
+    def test_only_plain_decimal_yields(self):
+        for value in ("1_2", "1e1", "1.83%", "１.８３"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.parse(FIXTURE.replace(",1.83,", f",{value},"))
+
+    def test_broken_csv_and_empty_metadata_are_handled(self):
+        client = Mock()
+        for text in ("\n" + FIXTURE, FIXTURE + '2026/9/7,1.3,"1.7'):
+            client.get.return_value.text = text
+            self.assertIsNone(fetch_japan_mof_2y("2026-09-07", client=client, now=NOW))
+
     def test_injected_transport_and_failure(self):
         client = Mock()
         client.get.return_value.text = FIXTURE
@@ -120,7 +136,50 @@ def treasury_fixture(rows=(('2026-09-03','4.34'),('2026-09-04','4.37'))):
     return f'''<feed xmlns="http://www.w3.org/2005/Atom" xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices" xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata"><title>DailyTreasuryYieldCurveRateData</title>{entries}</feed>'''
 
 
+def sortable_treasury_table():
+    # Minimal synthetic example of the December 2026 sortable TextView format.
+    keys = ('Date', '1.5 Month', '1 Yr', '2 Yr', '20 Yr')
+    header = ''.join(
+        f'<th><button data-dfu-sort-key="{key}"><span>{key.replace("Month", "Mo")}</span>'
+        '<span class="dfu-textview__table-sort-indicator" aria-hidden="true">↕</span>'
+        '</button></th>' for key in keys)
+    return ('<table data-dfu-textview-table="">'
+            '<caption>Daily Treasury Par Yield Curve Rates - September 2026</caption>'
+            f'<thead><tr>{header}</tr></thead><tbody>'
+            '<tr><th>09/04/2026</th><td>4.04</td><td>4.20</td><td>4.37</td><td>5.11</td></tr>'
+            '<tr><th>09/03/2026</th><td>4.05</td><td>4.21</td><td>4.34</td><td>5.13</td></tr>'
+            '</tbody></table>')
+
+
 class TreasuryYieldTests(unittest.TestCase):
+    def test_sortable_table_after_xml_timeout_preserves_series_and_observation_date(self):
+        client = Mock()
+        client.get.side_effect = [requests.Timeout(), Mock(text=sortable_treasury_table())]
+        result = fetch_treasury_2y('2026-09-07', client=client, now=NOW)
+        self.assertEqual((result['observation_date'], result['value']), ('2026-09-04', 4.37))
+        self.assertEqual(result['series_id'], 'BC_2YEAR')
+        self.assertTrue(result['source'].endswith('(TextView)'))
+        self.assertIsNone(result['published_at'])
+        self.assertEqual(client.get.call_count, 2)
+
+    def test_sortable_table_rejects_wrong_caption_and_ambiguous_columns(self):
+        html = sortable_treasury_table()
+        for case in (html.replace('Par Yield', 'Par Real Yield'),
+                     html.replace('September', 'August'), html + html,
+                     html.replace('>2 Yr<', '>20 Yr<'), html.replace('key="2 Yr"', 'key="5 Yr"'),
+                     html.replace('20 Yr', '2 Yr'), html.replace('↕', '5 Yr'),
+                     html.replace('<td>4.37</td>', '')):
+            with self.subTest(case=case[:70]), self.assertRaises(ValueError):
+                parse_treasury_textview_2y(case, NOW, '202609', now=NOW)
+
+    def test_malformed_number_rejected_in_both_treasury_formats(self):
+        for number in ('4.3_7', '４.３７', '4.37%'):
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                parse_treasury_textview_2y(sortable_treasury_table().replace('4.37', number),
+                                           NOW, '202609', now=NOW)
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                parse_treasury_2y(treasury_fixture().replace('4.37', number), NOW, now=NOW)
+
     def test_textview_exact_nominal_table_and_observation_date(self):
         now = datetime(2026, 9, 23, 9, tzinfo=timezone.utc)
         result = parse_treasury_textview_2y(

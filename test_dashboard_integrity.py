@@ -1,0 +1,456 @@
+"""Offline cross-view checks, including old browser state and restricted data."""
+import ast
+import os
+import shutil
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import Mock, patch
+
+import requests
+from streamlit.testing.v1 import AppTest
+from dashboard_ui import render_header
+
+
+ROOT = Path(__file__).resolve().parent
+
+
+class DashboardIntegrity(unittest.TestCase):
+    def test_only_documented_inflation_values_and_vintages(self):
+        import live_data as live
+        def row(code, value, **kw):
+            return dict({"Faktor": "Inflation", "Währung": code, "Wert": value, "Status": "Verfügbar",
+                "Quelle": "test", "Referenzperiode": "2026-10", "Veröffentlichungsstatus": "",
+                "Letzter Abruf": "Siehe Prüfzeit", "Grund": "fällig"}, **kw)
+        data = [row("CHF", 0), row("EUR", 1.5, Veröffentlichungsstatus="Amtlich vorläufig"),
+                row("NZD", -1.3, Referenzperiode="2026-Q3"),
+                row("USD", 99.87, Status="Gesperrt"),
+                row("CAD", 2.4, **{"Letzter Abruf":"Fehlgeschlagen; letzter geprüfter Wert"}),
+                row("AUD", None), row("JPY", False), row("GBP", float("nan")),
+                row("CHF", 77, Faktor="GDP")]
+        rows = live.inflation_table(data)
+        self.assertEqual(len(rows),8)
+        self.assertEqual([r["Index"] for r in rows],["HVPI","HVPI · EA21"]+["VPI"]*6)
+        self.assertEqual(rows[0]["Zum Vorjahr"],"0,00 %")
+        self.assertEqual(rows[1]["Status"], "Amtlich vorläufig")
+        self.assertEqual(rows[2]["Bezugszeitraum"], "2026-Q3")
+        self.assertEqual(rows[2]["Zum Vorjahr"], "-1,30 %")
+        self.assertNotIn("99", str(rows[3]))
+        self.assertIn("fehlgeschlagen",rows[4]["Status"])
+        for i in [3,5,6,7]:
+            self.assertEqual(rows[i]["Zum Vorjahr"],"—")
+            self.assertEqual(rows[i]["Bezugszeitraum"],"—")
+            self.assertIn("Gesperrt", rows[i]["Status"])
+
+    def test_factor_tables_hide_expired_values_keep_zero_and_show_failed_checks(self):
+        import live_data as live
+        from copy import deepcopy
+        source = {"Währung": "JPY", "Wert": 0.0, "Status": "Verfügbar",
+                  "Quelle": "test", "Referenzperiode": "2026-10", "Messzeitraum": "monthly",
+                  "Aktualität": "FRESH", "Veröffentlichungsstatus": "Amtlich vorläufig",
+                  "Letzter Abruf": "Fehlgeschlagen; letzter geprüfter Wert"}
+        for factor, value_field, date_field in (("Arbeitsmarkt", "Arbeitslosenquote", "Referenzperiode"),
+                                                ("GDP", "Reales BIP-Wachstum (YoY)", "Referenzperiode"),
+                                                ("Geldpolitik", "2Y Rendite", "Beobachtungstag")):
+            rows = [dict(source, Faktor=factor), dict(source, Faktor=factor, Wert=99.878,
+                    Status="Gesperrt", Grund="Neue Prüfung fällig", Referenzperiode="expired-period")]
+            before = deepcopy(rows)
+            out = live.bond_table(rows) if factor == "Geldpolitik" else live.macro_table(rows, factor)
+            status = "Status (2Y)" if factor == "Geldpolitik" else "Status"
+            self.assertEqual(len(out),2)
+            self.assertEqual(out[0][value_field], "0,000 %" if factor == "Geldpolitik" else "0,00 %")
+            self.assertIn("vorläufig",out[0][status])
+            self.assertIn("fehlgeschlagen",out[0][status])
+            self.assertIn("Gesperrt · Neue Prüfung fällig",out[1][status])
+            self.assertIn(out[1][value_field], ("N/A", "—"))
+            self.assertEqual(out[1][date_field],"—")
+            self.assertNotIn("99",str(out))
+            self.assertNotIn("expired-period",str(out))
+            self.assertEqual(rows,before)
+
+    def test_japan_yield_preserves_mof_precision_without_implying_a_trend(self):
+        from live_data import bond_table
+        row = {"Währung":"JPY","Faktor":"Geldpolitik","Wert":1.237,"Status":"Verfügbar",
+               "Referenzperiode":"2026-09-10","Quelle":"test",
+               "Veröffentlichungsstatus":"","Letzter Abruf":"Siehe Prüfzeit"}
+        result,other = bond_table([row,dict(row,Währung="USD",Wert=4.5)])
+        self.assertEqual(result["2Y Rendite"],"1,237 %")
+        self.assertEqual(other["2Y Rendite"],"4,50 %")
+        self.assertEqual(result["Beobachtungstag"],"2026-09-10")
+        self.assertTrue(all(result[field]=="N/A" for field in ("Trend (2Y)","2Y-10Y Spread","5Y Rendite")))
+
+    def test_no_unverified_legacy_surprise_events_or_benzinga_requests(self):
+        source = (ROOT / "app.py").read_text()
+        for symbol in ("REAL_HISTORICAL_SURPRISES", "compute_currency_surprise_score",
+                       "INDICATOR_SDEVS", "api.benzinga.com", "BENZINGA_API_KEY"):
+            self.assertNotIn(symbol, source)
+        self.assertEqual(source.count("def parse_numeric_calendar_value("),1)
+
+    def test_no_synthetic_generators_or_historical_fallbacks(self):
+        tree = ast.parse((ROOT / "app.py").read_text())
+        self.assertFalse(any(isinstance(n, (ast.Name, ast.FunctionDef)) and
+                             getattr(n, "id", getattr(n, "name", "")).startswith("generate_mock")
+                             for n in ast.walk(tree)))
+        functions = {n.name:n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        nodes = [functions[name] for name in ("check_demo_active", "get_worldbank_data",
+                                               "get_historical_correlation_matrix", "get_all_pmi_data")]
+        for n in nodes:
+            n.decorator_list = []
+        from datetime import datetime
+        ns = dict(datetime=datetime, fetch_worldbank_live=Mock(side_effect=RuntimeError()))
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<guards>", "exec"), ns)
+        self.assertIs(ns["check_demo_active"](), False)
+        self.assertIsNone(ns["get_worldbank_data"]("USA", "unavailable")[0])
+        self.assertEqual(ns["get_all_pmi_data"](None, None), {})
+        self.assertEqual(ast.unparse(nodes[2].body[-1]), "return (None, False)")
+
+    def test_public_links_do_not_forward_ambient_arguments(self):
+        ui = Mock()
+        ui.context.url = "https://example.org/app/private-route/?user=sentinel&access_token=hidden#customer"
+        render_header(ui, "GBP", "CHF")
+        html = ui.markdown.call_args.args[0]
+        self.assertNotIn("sentinel", html)
+        self.assertNotIn("access_token", html)
+        self.assertNotIn("customer", html)
+        self.assertIn("fx_base=GBP", html)
+        self.assertIn("fx_quote=CHF", html)
+
+    def test_pair_controls_stay_aligned_in_both_directions(self):
+        previous = Path.cwd()
+        with tempfile.TemporaryDirectory() as folder, \
+                patch("requests.sessions.Session.request", side_effect=requests.ConnectionError()), \
+                patch("urllib.request.urlopen", side_effect=OSError()), \
+                patch.dict(os.environ, {"PYTHON_DOTENV_DISABLED":"1"}):
+            try:
+                for file in ROOT.iterdir():
+                    if file.is_file() and file.suffix in {".json", ".py"}:
+                        shutil.copyfile(file, Path(folder, file.name))
+                os.chdir(folder)
+                app = AppTest.from_file(str(Path(folder, "app.py")), default_timeout=45)
+                app.query_params["fx_base"] = "CHF"
+                app.query_params["fx_quote"] = "JPY"
+                app.session_state["demo_mode_chk"] = True
+                with patch("cot_context.read_context", return_value={"last_error": "COT_WEEKLY_INVALID"}) as cot:
+                    app.run()
+                cot.assert_called()
+                self.assertTrue(any("CFTC-Datei hat die Datenprüfung nicht bestanden" in el.value
+                                    for el in app.markdown))
+
+                def verify(base, quote):
+                    self.assertFalse(app.exception)
+                    self.assertEqual(app.selectbox(key="sidebar_base").value, base)
+                    self.assertEqual(app.selectbox(key="pair_div_base").value, base)
+                    self.assertEqual(app.selectbox(key="sidebar_quote").value, quote)
+                    self.assertEqual(app.selectbox(key="pair_div_quote").value, quote)
+                    self.assertFalse(any("demo" in x.label.lower() for x in app.checkbox))
+                    self.assertFalse(any("DEMO MODE" in x.value for x in app.warning))
+                    overview = next(x.value for x in app.markdown if 'class="fx-summary"' in x.value)
+                    self.assertIn(f"{base} <span>/</span> {quote}", overview)
+                    self.assertEqual(overview.count('<article class="fx-record'), 8)
+                    self.assertIn(f"<h4>{base}<small>", overview.split("<details")[0])
+                    self.assertIn(f"<h4>{quote}<small>", overview.split("<details")[0])
+                    self.assertFalse(any("EZB-Referenzkurse · CSV" in x.label for x in app.expander))
+                verify("CHF", "JPY")
+                app.selectbox(key="pair_div_base").set_value("NZD").run()
+                verify("NZD", "JPY")
+                app.selectbox(key="sidebar_quote").set_value("CAD").run()
+                verify("NZD", "CAD")
+                app.selectbox(key="pair_div_quote").set_value("NZD").run()
+                verify("NZD", "NZD")
+                self.assertTrue(any("Ungültiges Währungspaar" in m.value for m in app.error))
+            finally:
+                os.chdir(previous)
+
+
+class RunLogTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        from live_data import MODEL
+        self.now = datetime(2026, 12, 12, 7, tzinfo=timezone.utc)
+        self.batch = dict(completed_at=self.now.isoformat(), status='PARTIAL', eligible_factors=27, model_version=MODEL)
+        self.status = dict(components={'live_core':dict(self.batch,total_factors=40)},
+                           history=[dict(timestamp="2026-12-12T06:00:00Z",status='SUCCESS'),
+                                    dict(timestamp="2026-12-12T06:59:00Z",status='PARTIAL',error='sentinel')],
+                           last_run_timestamp="2026-12-12T06:59:00Z",last_run_status='PARTIAL')
+
+    def test_only_times_and_known_labels_are_exposed(self):
+        from collection_log import public_runs
+        rows = public_runs(self.status, self.batch, self.now)
+        self.assertEqual([x[1] for x in rows], ['Teilweise', 'Vollständig'])
+        self.assertNotIn('sentinel', str(rows))
+
+    def test_mismatch_unrecognized_or_incomplete_rows_are_rejected(self):
+        from collection_log import public_runs
+        for changes in (dict(history=self.status['history'][::-1]),dict(last_run_status='SUCCESS'),
+                        dict(last_run_timestamp=None),dict(history=[]),dict(history=[{'status':'invalid'}]),
+                        dict(components=None)):
+            self.assertEqual(public_runs(dict(self.status,**changes),self.batch,self.now),[])
+        for changes in (dict(eligible_factors=28), dict(completed_at=None), dict(status='SUCCESS')):
+            self.assertEqual(public_runs(self.status,dict(self.batch,**changes),self.now),[])
+
+
+class OfficialDenialTests(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.json = json
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.path = self.root / 'data_collection_status.json'
+        self.attempt = '2026-12-12T00:31:10+00:00'
+        meta = dict(completed_at='2026-12-12T00:31:25+00:00', status='PARTIAL', eligible_factors=26)
+        self.reason = 'Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt'
+        self.gdp = dict(score=None, validation='UNVERIFIED', reason=self.reason,
+                        last_attempt_at=self.attempt, observation={'source':'BEA'})
+        self.batch = dict(meta, last_attempt_at=self.attempt, currencies={'USD': {'GDP': self.gdp}})
+        self.page = dict(status='HTTP_403', requests_this_run=1, outcomes_this_run={'HTTP_403':1},
+                         last_checked_at=self.attempt, error_detail='private-sentinel')
+        self.status = dict(components={'live_core':meta},providers={
+            'www.bea.gov': self.page, 'apps.bea.gov': dict(status='NOT_REQUESTED',requests_this_run=0)})
+
+    def test_denial_changes_explanation_only(self):
+        import live_data as live
+        self.path.write_text(self.json.dumps(self.status))
+        batch = live._explain_bea_denial(self.batch,self.root)
+        valid, reason = live.eligible(batch['currencies']['USD']['GDP'])
+        self.assertFalse(valid)
+        self.assertIn('Status 403',reason)
+        self.assertNotIn('private-sentinel',reason)
+        self.assertIsNone(self.gdp['score'])
+        self.assertEqual(self.gdp['observation'], {'source':'BEA'})
+
+    def test_no_diagnosis_without_same_run_evidence(self):
+        import live_data as live
+        from copy import deepcopy
+        for changes in (dict(last_checked_at='2026-12-11T00:31:10Z'),dict(status='HTTP_503'),
+                        dict(requests_this_run=2),dict(outcomes_this_run={})):
+            doc = deepcopy(self.status)
+            doc['providers']['www.bea.gov'].update(changes)
+            self.path.write_text(self.json.dumps(doc))
+            live._explain_bea_denial(self.batch,self.root)
+            self.assertEqual(self.gdp['reason'],self.reason)
+        self.status['components']['live_core']['completed_at'] = self.attempt
+        for raw in (self.json.dumps(self.status), '{broken', '{}'):
+            self.path.write_text(raw)
+            live._explain_bea_denial(self.batch,self.root)
+            self.assertEqual(self.gdp['reason'], self.reason)
+
+    def _swiss_fixture(self):
+        import live_data as live
+        self.row = live.build_record("Arbeitsmarkt", 0.0, dict(value=4.0, date="2026-09-30",
+            source="BFS (Swiss Labour Force Survey, ILO)", series_id="BFS:ts-x-03.03.01.03b:P:SA:Q",
+            frequency="quarterly"), "FRESH", "2026-12-12T00:01:00+00:00")
+        self.row.update(last_attempt_at=self.attempt, last_error="SOURCE_UNAVAILABLE")
+        self.batch["currencies"]["CHF"] = {"Arbeitsmarkt":self.row}
+        self.status["providers"]["opendata.swiss"] = dict(requests_this_run=1, status="NETWORK_ERROR",
+            outcomes_this_run={"TIMEOUT":1}, last_attempt_at=self.attempt,
+            last_failure_at=self.batch["completed_at"], error="private-sentinel")
+        self.path.write_text(self.json.dumps(self.status))
+
+    def test_swiss_timeout_preserves_hourly_cutoff_in_both_views(self):
+        import live_data as live
+        from unittest.mock import MagicMock
+        from copy import deepcopy
+        self._swiss_fixture()
+        prior = deepcopy(self.batch)
+        for when, valid in (("01:00:59", True), ("01:01:00", False)):
+            now = live.timestamp("2026-12-12T"+when+"Z")
+            with patch.object(live, "load", return_value=self.batch), patch.object(live, "now_utc", return_value=now), \
+                    patch.object(live, "selected_live_directory", return_value=self.root):
+                rows = live.render_status(MagicMock(), return_rows=True)
+            row, = [r for r in rows if r["Währung"] == "CHF" and r["Faktor"] == "Arbeitsmarkt"]
+            card, = live.macro_table([row], "Arbeitsmarkt")
+            for text in (row["Grund"],card["Status"]):
+                self.assertIn("BFS-Katalog",text)
+                self.assertNotIn("private-sentinel",text)
+                self.assertEqual("02:01:00" in text, valid)
+            self.assertEqual(row["Wert"] is not None,valid)
+            self.assertEqual(card["Arbeitslosenquote"] != "—",valid)
+        self.assertEqual(prior,self.batch)
+
+    def test_swiss_timeout_requires_a_single_failure_from_the_matching_run(self):
+        import live_data as live
+        self._swiss_fixture()
+        self.assertTrue(live._ch_labour_timeout(self.batch,self.root))
+        for changes in (dict(last_attempt_at="2026-12-11T00:00:00Z"),
+                        dict(last_failure_at="2026-12-13T00:00:00Z"),
+                        dict(requests_this_run=2),dict(outcomes_this_run={"TIMEOUT":True}),
+                        dict(outcomes_this_run={"HTTP_403":1}),dict(status="SUCCESS")):
+            with patch.dict(self.status["providers"]["opendata.swiss"], changes):
+                self.path.write_text(self.json.dumps(self.status))
+                self.assertFalse(live._ch_labour_timeout(self.batch,self.root))
+        self.path.write_text(self.json.dumps(self.status))
+        self.batch["eligible_factors"] += 1
+        self.assertFalse(live._ch_labour_timeout(self.batch,self.root))
+        self.path.write_text("{")
+        self.assertFalse(live._ch_labour_timeout(self.batch,self.root))
+
+    def test_never_echo_sensitive_failure_messages(self):
+        import live_data as live
+        for text in ('key=private-sentinel','/home/private-sentinel','https://example.invalid/private-sentinel',
+                     'user@private-sentinel','Bearer private-sentinel'):
+            valid, reason = live.eligible(dict(self.gdp,reason=text))
+            self.assertFalse(valid)
+            self.assertNotIn('private-sentinel',reason)
+
+
+class PairComparisonTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime, timezone
+        from test_shared_snapshot import fixture
+        from shared_snapshot import FILES
+        import live_data as live
+        self.now = datetime(2026,12,12,0,31,tzinfo=timezone.utc)
+        self.batch = fixture(self.now)[FILES[0]]
+        self.batch.update(status="PARTIAL", eligible_factors=2)
+        for code, source, series, url, value in (
+            ("CAD", "Statistics Canada", "v41690973",
+             "https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=1810000401",0.0),
+            ("GBP", "ONS","D7G7",
+             "https://www.ons.gov.uk/economy/inflationandpriceindices/timeseries/d7g7/mm23/data",1.3)):
+            obs = dict(source=source, series_id=series, source_url=url, value=value,
+                       reference_period="2026-10", date="2026-10-01", unit="annual percent change",
+                       release_date_known="2026-11-18", frequency="monthly",seasonal_adjustment="NSA")
+            self.batch["currencies"][code]["Inflation"] = live.build_record(
+                "Inflation",0,obs,"FRESH",self.now.isoformat())
+        self.first = self.batch["currencies"]["CAD"]["Inflation"]
+
+    def compare(self, base="CAD", quote="GBP", now=None):
+        from pair_comparison import comparison
+        return comparison(self.batch,base,quote,now or self.now)[1]
+
+    def test_symmetric_differences_including_true_zero_and_provisional_status(self):
+        from decimal import Decimal
+        from copy import deepcopy
+        self.first["observation"]["is_estimate"] = True
+        before = deepcopy(self.batch)
+        row = self.compare()[0]
+        self.assertEqual(row[3],Decimal("-1.3"))
+        self.assertEqual(self.compare("GBP","CAD")[0][3],-row[3])
+        self.assertTrue(row[1].provisional)
+        self.assertEqual(row[1].value, 0)
+        self.assertEqual(self.batch,before)
+        self.assertFalse(self.compare("GBP","GBP"))
+        self.assertFalse(self.compare("GBP","ZZZ"))
+
+    def test_wrong_contract_missing_period_or_unsupported_measure_is_unavailable(self):
+        from copy import deepcopy
+        old = deepcopy(self.first["observation"])
+        for change in (dict(source_url="https://example.invalid"),
+                       dict(source_url="https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=1410028701"),
+                       dict(unit="percent per month"),
+                       dict(frequency="quarterly"),dict(reference_period="2026-11"),
+                       dict(series_id="alternative"),dict(source="untrusted"),
+                       dict(seasonal_adjustment="SA"),dict(value=True)):
+            self.first["observation"] = dict(old,**change)
+            with self.subTest(change=change):
+                row = self.compare()[0]
+                self.assertIsNone(row[1])
+                self.assertIsNotNone(row[2])
+                self.assertIsNone(row[3])
+
+    def test_treasury_comparison_binds_approved_representation_to_its_url(self):
+        from official_yields import TREASURY_TEXTVIEW_URL, TREASURY_XML_URL, TREASURY_SOURCE
+        from datetime import timedelta
+        from decimal import Decimal
+        import live_data as live
+        xml = TREASURY_XML_URL + "?data=daily_treasury_yield_curve"
+        html = TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve"
+        text = TREASURY_SOURCE + " (TextView)"
+        self.batch["eligible_factors"] += 1
+        for source,url,valid in [(text,html,True), (TREASURY_SOURCE,xml,True), (text,xml,False),
+                                 (TREASURY_SOURCE,html,False), ("unconfirmed",html,False)]:
+            obs = dict(source=source, series_id="BC_2YEAR (FRED equivalent DGS2)",
+                       source_url=url, policy_rate=1.5, yield_2y=1.75, frequency="daily",
+                       date="2026-12-11",unit="percent per annum")
+            row = live.build_record("Geldpolitik",0,obs,"FRESH",self.now.isoformat())
+            self.batch["currencies"]["USD"]["Geldpolitik"] = row
+            reading = self.compare("USD","CAD")[3][1]
+            self.assertEqual(reading is not None,valid)
+            if valid:
+                self.assertEqual(reading.value, Decimal("1.75"))
+                self.assertIsNone(self.compare("USD","CAD",self.now+timedelta(hours=1))[3][1])
+                row["observation"]["series_id"]="DGS10"
+                self.assertIsNone(self.compare("USD","CAD")[3][1])
+
+    def test_bea_gdp_returns_only_as_yoy_after_verified_collection(self):
+        import live_data as live
+        from decimal import Decimal
+        from official_macro import BEA_GDP_WORKBOOK
+        obs = dict(source="BEA", series_id="BEA:T10106-Q:A191RX:YoY",
+                   source_url=BEA_GDP_WORKBOOK, reference_period="2026-Q3",
+                   date="2026-09-30", value=2.1, unit="percent YoY", frequency="quarterly",
+                   seasonal_adjustment="SAAR", is_estimate=True,
+                   transformation="Same-vintage real SAAR level / same quarter previous year - 1")
+        record = live.build_record("GDP",0,obs,"FRESH",self.now.isoformat())
+        self.batch["currencies"]["USD"]["GDP"] = record
+        self.batch["eligible_factors"] += 1
+        row = self.compare("USD","CAD")[2]
+        self.assertEqual(row[1].value, Decimal("2.1"))
+        self.assertTrue(row[1].provisional)
+        self.assertIn("SAAR",row[1].measure)
+        self.assertIsNone(row[3])
+        for change in (dict(unit="percent QoQ"), dict(transformation="annualized QoQ"),
+                       dict(seasonal_adjustment="SA"), dict(transformation=None)):
+            record["observation"] = dict(obs, **change)
+            self.assertIsNone(self.compare("USD","CAD")[2][1])
+        record.update(observation=obs,validation="UNVERIFIED")
+        self.assertIsNone(self.compare("USD","CAD")[2][1])
+
+    def test_no_calculation_for_different_periods_or_on_failed_recheck(self):
+        self.first["observation"].update(date="2026-11-01",reference_period="2026-11")
+        row = self.compare()[0]
+        self.assertTrue(row[1] and row[2])
+        self.assertIsNone(row[3])
+        self.assertEqual(row[4],"Andere Zeiträume")
+        self.first["last_error"] = "private-sentinel"
+        self.assertIsNone(self.compare()[0][1])
+
+    def test_no_reuse_across_expiry_or_incomplete_runs(self):
+        from datetime import timedelta
+        self.assertIsNone(self.compare(now=self.now+timedelta(hours=1))[0][3])
+        self.assertFalse(self.compare(now=self.now-timedelta(seconds=1)))
+        self.batch["status"] = "FAILED"
+        self.assertFalse(self.compare())
+        self.batch.update(status="PARTIAL",model_version="obsolete")
+        self.assertFalse(self.compare())
+
+    def test_no_hidden_values_in_markup(self):
+        import live_data as live
+        from pair_comparison import render_pair_comparison
+        self.first.update(validation="UNVERIFIED",reason="private-sentinel")
+        self.first["observation"]["value"]=99.123
+        ui=Mock()
+        with patch.object(live,"load",return_value=self.batch) as load,patch.object(live,"now_utc",return_value=self.now):
+            render_pair_comparison(ui,"CAD","GBP")
+        load.assert_called_once()
+        markup=ui.markdown.call_args.args[0]
+        self.assertIn("1,30 %",markup)
+        self.assertNotIn("99,123",markup)
+        self.assertNotIn("private-sentinel",markup)
+        self.assertNotIn("PMI",markup)
+
+    def test_historical_correlation_cannot_substitute_an_earlier_year(self):
+        import pandas as pd
+        from datetime import timedelta
+        tree = ast.parse((ROOT/"app.py").read_text())
+        node = next(n for n in tree.body if isinstance(n,ast.FunctionDef)
+                    and n.name == "get_historical_correlation_matrix")
+        node.decorator_list=[]
+        client=Mock()
+        ns=dict(requests=client,pd=pd,timedelta=timedelta)
+        exec(compile(ast.Module(body=[node],type_ignores=[]),"<correlation>","exec"),ns)
+        read=ns["get_historical_correlation_matrix"]
+        for invalid in ("invalid",None,"2026-03-01T04:05Z"):
+            self.assertEqual(read(invalid),(None,False))
+        client.get.assert_not_called()
+        client.get.return_value.status_code=200
+        client.get.return_value.json.return_value={"success":True,"data":{"rates":{"2025-12-31":{}}}}
+        self.assertEqual(read("2026-03-02"),(None,False))
+        self.assertEqual(client.get.call_args.kwargs["params"]["end_date"],"2026-03-02")
+
+    def test_release_workflow_guards_status_before_final_staging(self):
+        text = (ROOT/".github/workflows/live_data_collection.yml").read_text()
+        final = text.split("- name: Commit and push changes",1)[1]
+        self.assertLess(final.index("validate_public_status_files()"),final.index("git add --"))
+        self.assertNotIn("secrets.",final)

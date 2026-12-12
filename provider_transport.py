@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import re
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import requests as http
 
@@ -40,6 +40,27 @@ def credential_key_blocked(name):
     return bool(host and credential_rotation_required(host))
 
 
+def load_dashboard_environment(folder):
+    """Import only documented settings from this project's local file."""
+    if (os.environ.get("FX_FALLBACK_MODE") == "1"
+            or os.environ.get("PYTHON_DOTENV_DISABLED", "").lower() in {"1", "true", "t", "yes", "y", "on"}):
+        return
+    path = Path(folder) / ".env"
+    if not path.is_file() or path.is_symlink():
+        return
+    from dotenv import dotenv_values
+    # Keep local settings literal. Do not copy unrelated environment variables
+    # into credentials or let a local file switch the UI into collector mode.
+    settings = dotenv_values(path, interpolate=False)
+    for name in ("FX_ROTATED_PROVIDER_HOSTS", "FX_RBNZ_AUTOMATION_APPROVED",
+                 "FRED_API_KEY", "ESTAT_APP_ID", "FCS_API_KEY", "DASHBOARD_OPERATOR_PASSWORD"):
+        if name == "DASHBOARD_OPERATOR_PASSWORD" and os.environ.get("FX_COLLECTOR") == "1":
+            continue
+        value = settings.get(name)
+        if value and "${" not in value and not credential_key_blocked(name):
+            os.environ.setdefault(name, value)
+
+
 def provider_day_counts(info, day):
     """Local UTC-day counts; older interrupted usage stays explicitly unknown."""
     same_day = info.get("counted_day_utc") == day
@@ -58,6 +79,30 @@ def provider_day_counts(info, day):
             "prior_usage_uncertain": prior_uncertain,
             "usage_complete": (not prior_uncertain and uncertain == 0
                                and observed is not None and reserved is not None)}
+
+
+def _private_request(parsed, options):
+    """Recognize credential fields used by the collectors without logging values."""
+    if options.get("auth") or options.get("cookies"):
+        return True
+    # A POST redirect may resend the full original payload, including registration keys.
+    if options.get("data") is not None or options.get("json") is not None:
+        return True
+    for fields in (parse_qsl(parsed.query, keep_blank_values=True),
+                   options.get("params"), options.get("headers")):
+        if not fields:
+            continue
+        if isinstance(fields, dict):
+            names = fields.keys()
+        elif isinstance(fields, (tuple, list)):
+            names = (item[0] for item in fields)
+        else:
+            return True
+        for key in names:
+            normalized = re.sub("[^a-z0-9]", "", str(key).lower())
+            if normalized.endswith(("key", "token", "authorization", "cookie", "appid", "secret", "password")):
+                return True
+    return False
 
 
 class CollectorTransport:
@@ -218,7 +263,15 @@ class CollectorTransport:
     def request(self, method, url, *, before_request=None, after_request=None, **kwargs):
         if os.environ.get("FX_COLLECTOR") != "1":
             raise http.RequestException("LIVE_DATA_IS_COLLECTED_CENTRALLY")
-        host = urlparse(url).hostname or "unknown"
+        parsed = urlparse(url)
+        host = parsed.hostname
+        if not host or parsed.scheme != "https" or parsed.username is not None:
+            raise http.RequestException("INVALID_PROVIDER_ORIGIN")
+        private = _private_request(parsed, kwargs)
+        if private:
+            if "verify" in kwargs and not kwargs["verify"]:
+                raise http.RequestException("PROVIDER_TLS_REQUIRED")
+            kwargs["allow_redirects"] = False
         if (host == "rbnz.govt.nz" or host.endswith(".rbnz.govt.nz")) and os.environ.get("FX_RBNZ_AUTOMATION_APPROVED") != "1":
             raise http.RequestException("PROVIDER_AUTOMATION_PERMISSION_REQUIRED")
         if credential_rotation_required(host):
@@ -295,12 +348,14 @@ class CollectorTransport:
         self._persist_usage(host, completed=True, at=attempted_at)
         if after_request is not None:
             after_request(attempted_at)
-        if response.status_code >= 400:
-            # Existing UI debug code must not echo credentials from an error body.
+        if response.status_code >= 400 or (private and 300 <= response.status_code < 400):
+            # Neither provider bodies nor redirect locations belong in UI errors.
             clean = http.Response()
             clean.status_code = response.status_code
             clean._content = b""
             clean.url = "https://" + host
+            if response.status_code < 400:
+                raise http.RequestException("PROVIDER_REDIRECT_REFUSED")
             response = clean
         self.responses[identity] = response
         return response

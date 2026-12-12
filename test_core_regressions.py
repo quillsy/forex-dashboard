@@ -214,7 +214,17 @@ class CoreRegressionTests(unittest.TestCase):
         self.core.update(live_data=live, use_live_core_cache=lambda *args: True)
         return live, now, dataset
 
-    def test_live_pair_cannot_combine_opposite_incomplete_collector_runs(self):
+    def test_in_memory_survey_hold_blocks_otherwise_complete_pair(self):
+        live, now, dataset = self.live_pair_fixture()
+        with patch.object(live, 'load', return_value=dataset), patch.object(live, 'now_utc', return_value=now):
+            for curr in ('EUR', 'USD'):
+                details = live.details(curr)
+                self.assertEqual(details['_missing'], ['PMI'])
+                self.assertEqual(details['_completeness'], 80)
+            self.assertIsNone(self.core['get_pair_signal_and_badge']('EUR', 'USD')[2])
+
+    @patch("live_data.publication_hold", return_value=None)  # Simulate licensed surveys.
+    def test_live_pair_cannot_combine_opposite_incomplete_collector_runs(self, _licensed):
         live, now, first = self.live_pair_fixture()
         second = copy.deepcopy(first)
         first['currencies']['USD']['PMI']['validation'] = 'UNAVAILABLE'
@@ -227,7 +237,8 @@ class CoreRegressionTests(unittest.TestCase):
             self.assertIsNone(self.core['get_pair_signal_and_badge']('EUR', 'USD')[2])
         loader.assert_called_once_with()
 
-    def test_live_pair_frozen_weights_and_one_expiry_clock(self):
+    @patch("live_data.publication_hold", return_value=None)  # Simulate licensed surveys.
+    def test_live_pair_frozen_weights_and_one_expiry_clock(self, _licensed):
         live, now, dataset = self.live_pair_fixture()
         expires = now + timedelta(minutes=30)
         before = expires - timedelta(microseconds=1)
@@ -295,7 +306,11 @@ class CoreRegressionTests(unittest.TestCase):
         ui = text[text.index('    # ----------------- TAB 13:'):]
         for fabricated in ('64.3%', '1.42', '1.85', 'erfolgreich ausgeführt', '100% auf Point-in-Time'):
             self.assertNotIn(fabricated, ui)
-        self.assertIn('disabled=True, key="btn_run_bt_lab"', ui)
+        # No simulated backtest, including an apparently actionable placeholder.
+        self.assertNotIn('btn_run_bt_lab', ui)
+        self.assertNotIn('Backtest starten', ui)
+        self.assertIn('render_history_comparison(st, base_curr, quote_curr)', ui)
+        self.assertIn('keine Handelssimulation', ui)
         self.assertNotIn('CORE_V2_2_2026_08', text)
 
 

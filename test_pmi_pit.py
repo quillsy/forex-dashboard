@@ -1,47 +1,67 @@
-import os
-import streamlit as st
+"""Offline PMI and business confidence checks without importing app or reading keys."""
+import ast
+from datetime import datetime, timedelta
+from pathlib import Path
+import unittest
+from unittest.mock import Mock
+
 import pandas as pd
-from datetime import datetime
 
-# Mock st.session_state
-if "active_live_model_weights" not in st.session_state:
-    st.session_state["active_live_model_weights"] = None
-if "demo_mode_chk" not in st.session_state:
-    st.session_state["demo_mode_chk"] = False
 
-import app
+def isolated_readers():
+    tree = ast.parse(Path(__file__).with_name("app.py").read_text(encoding="utf-8"))
+    functions = {"get_all_pmi_data", "get_all_pmi_data_historical",
+                 "get_bci_value", "get_fred_data_historical"}
+    nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in functions]
+    for node in nodes:
+        node.decorator_list = []
+    ns = dict(pd=pd, datetime=datetime, FRED_KEY="offline")
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "<offline-readers>", "exec"), ns)
+    return ns
 
-def test_pmi_pit_look_ahead():
-    print("=== STARTING PMI POINT-IN-TIME AUDIT TEST ===")
-    
-    # Test dates
-    test_dates = ["2022-06-15", "2023-01-01", "2024-03-20"]
-    fred_key = os.getenv("FRED_API_KEY")
-    
-    for t_date in test_dates:
-        t_dt = pd.to_datetime(t_date)
-        print(f"\nAuditing target date: {t_date}")
-        
-        # 1. Fetch PMI historical
-        pmi_res = app.get_all_pmi_data_historical(fred_key, None, t_date)
-        for curr in ["EUR", "USD"]:
-            m_last = pmi_res.get(curr, {}).get("m_last")
-            m_ref = pmi_res.get(curr, {}).get("m_ref")
-            print(f" -> {curr} PMI: {m_last} (ref: {m_ref})")
-            
-            # Since S&P Global / ISM PMI is unavailable, m_last must be None
-            assert m_last is None, f"Methodology violation: BCI or future PMI leaked into baseline CORE PMI for {curr} on {t_date}!"
-            
-        # 2. Fetch BCI historical (separate research factor)
-        for curr in ["EUR", "USD"]:
-            bci_res = app.get_bci_value(curr, t_date)
-            if bci_res:
-                bci_val = bci_res["value"]
-                bci_date = pd.to_datetime(bci_res["date"])
-                print(f" -> {curr} BCI: {bci_val} (ref: {bci_res['date']})")
-                assert bci_date <= t_dt, f"Look-Ahead Bias detected: BCI reference date {bci_res['date']} is in the future relative to {t_date}!"
-                
-    print("\n🟢 No PMI Look-Ahead Bias detected! Point-in-Time validation PASSED successfully.")
+
+class PublicationTimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.readers = isolated_readers()
+
+    def test_pmi_hold_blocks_current_country_list_for_nearby_dates(self):
+        today = datetime.now().date()
+        browser = Mock(return_value={"USA": dict(last=51, previous=52, reference=today.isoformat())})
+        self.readers["parse_tradingeconomics_pmi"] = browser
+        for offset in (None, 0, -1, -2, 1, 2):
+            day = None if offset is None else (today + timedelta(days=offset)).isoformat()
+            with self.subTest(day=day):
+                self.assertEqual(self.readers["get_all_pmi_data"](None, None, day), {})
+        browser.assert_not_called()
+
+    def test_pmi_hold_blocks_historical_aliases_and_event_caches(self):
+        reader = Mock(side_effect=AssertionError("Unqualified historical source"))
+        ns = self.readers
+        ns.update(get_fred_data=reader, load_eodhd_events_cache=reader, get_eodhd_pmi_historical=reader)
+        for day in ("2022-06-15", "2023-01-01", "2024-03-20"):
+            for name in ("get_all_pmi_data", "get_all_pmi_data_historical"):
+                with self.subTest(day=day, reader=name):
+                    result = ns[name]("offline", "offline", day)
+                    for code in ("USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD"):
+                        for component in ("m_last", "s_last"):
+                            self.assertIsNone(result.get(code, {}).get(component))
+        reader.assert_not_called()
+
+    def test_bci_is_separate_and_ignores_later_observations(self):
+        ns = self.readers
+        for day in ("2022-06-15", "2023-01-01", "2024-03-20"):
+            before, after = (pd.Timestamp(day) + timedelta(days=n) for n in (-1, 1))
+            df = pd.DataFrame({"date": [after, before], "value": [9, 0]})
+            ns["get_fred_data"] = Mock(return_value=(df, None, True))
+            for currency in ("EUR", "USD"):
+                with self.subTest(day=day, currency=currency):
+                    record = ns["get_bci_value"](currency, day)
+                    self.assertEqual(record["date"], before.date().isoformat())
+                    self.assertEqual(record["value"], 50)
+                    self.assertEqual(ns["get_all_pmi_data"]("offline", None, day), {})
+            self.assertEqual(ns["get_fred_data"].call_count, 2)
+
 
 if __name__ == "__main__":
-    test_pmi_pit_look_ahead()
+    unittest.main()

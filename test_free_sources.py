@@ -1,6 +1,6 @@
 """Offline source-contract and public-write protection tests."""
 import ast
-from datetime import datetime
+from datetime import datetime, timedelta
 import html
 import io
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -16,8 +16,8 @@ import requests
 import live_data
 
 NAMES = {'fetch_fcs_history_live', 'parse_statsnz_cpi_release', 'get_statsnz_cpi_data', 'get_official_2y_data',
-         'get_genuine_2y_yield_historical', 'finite_number', 'observation_freshness',
-         'operator_is_authorized', 'save_manual_cot_entry'}
+         'get_genuine_2y_yield_historical', 'get_genuine_5y_yield_historical', 'get_yield_series', 'get_yield_details', 'finite_number', 'observation_freshness',
+         'operator_is_authorized', 'submit_operator_login', 'save_manual_cot_entry'}
 
 
 def load_sources():
@@ -25,7 +25,8 @@ def load_sources():
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in NAMES]
     for n in nodes:
         n.decorator_list = []
-    ns = dict(io=io, json=json, datetime=datetime, pd=pd, np=np, FRED_KEY=None, EODHD_KEY=None,
+    ns = dict(io=io, json=json, datetime=datetime, timedelta=timedelta, pd=pd, np=np, FRED_KEY=None, EODHD_KEY=None,
+              YIELD_2Y_SERIES=dict.fromkeys(live_data.CURRENCIES, "2Y"), YIELD_5Y_SERIES={"USD":"DGS5"}, YIELD_10Y_SERIES={"USD":"DGS10"},
               st=SimpleNamespace(session_state={}), load_api_key=lambda name: None,
               requests=SimpleNamespace(get=Mock(side_effect=AssertionError('Network forbidden')),
                                        RequestException=requests.RequestException),
@@ -298,7 +299,17 @@ class FreeSources(unittest.TestCase):
         frame=self.bbk(extra='2025-09-05,2.5,Estimated\n')
         self.assertEqual(len(frame),1)
 
-    def test_canada_exact_benchmark_series_and_latest_observation(self):
+    def test_bundesbank_missing_value_tokens_are_not_blank_flags(self):
+        for flag in ('NA', 'N/A', 'NULL', 'NaN'):
+            with self.subTest(flag=flag):
+                frame = self.bbk(extra=f'2025-09-05,2.5,{flag}\n')
+                self.assertEqual(frame['value'].tolist(), [-0.2])
+        self.assertEqual(self.bbk(extra='2025-09-05,0,\n')['value'].tolist(), [-0.2, 0.0])
+
+    # Exercise the adapter with an isolated response only. The real hold is
+    # tested separately on all three entry points below.
+    @patch("source_contracts.publication_hold", return_value=None)
+    def test_canada_exact_benchmark_series_and_latest_observation(self, _mock_hold):
         series='BD.CDN.2YR.DQ.YLD'
         payload={'seriesDetail':{series:{'label':'Benchmark bond yield: 2 year'}},
                  'observations':[{'d':'2025-09-04',series:{'v':'3.1'}},{'d':'2025-09-03',series:{'v':'3.0'}}]}
@@ -315,12 +326,97 @@ class FreeSources(unittest.TestCase):
         payload['seriesDetail'][series]['label']='Benchmark bond yield: 5 year'
         self.assertIsNone(self.n['get_official_2y_data']('CAD','2025-09-05'))
 
-    def test_official_failure_can_use_existing_cache_without_api_key(self):
-        self.n['get_official_2y_data']=lambda *args: None
-        self.n['load_eodhd_bonds_cache']=lambda:{'DE2Y.GBOND':{}}
-        self.n['get_eodhd_bond_historical']=lambda *args:(2.5,pd.Timestamp('2025-09-04'),True)
-        value,date,source=self.n['get_genuine_2y_yield_historical']('EUR','2025-09-05')
-        self.assertEqual(value,2.5)
+    @patch("source_contracts.publication_hold", return_value=None)
+    def test_canada_malformed_response_does_not_crash_or_use_partial_data(self, _mock_hold):
+        series = 'BD.CDN.2YR.DQ.YLD'
+        details = {series: {'label': 'Benchmark bond yield, 2-year'}}
+        valid = {'d': '2025-09-03', series: {'v': '3.0'}}
+        cases = [None, [], {'seriesDetail': None}, {'seriesDetail': {series: None}},
+                 {'seriesDetail': details, 'observations': None}]
+        for broken in (None, [], {'d': '2025-09-04', series: None},
+                       {'d': '2025-09-04', series: {}}, {'d': '2025-09-04', series: {'v': []}},
+                       {'d': '2025-09-04', series: {'v': False}},
+                       {'d': '2025-09-31', series: {'v': '3.1'}},
+                       {'d': ['2025-09-04'], series: {'v': '3.1'}}):
+            cases.append({'seriesDetail': details, 'observations': [valid, broken]})
+        for payload in cases:
+            with self.subTest(payload=payload):
+                response = SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None)
+                self.n['requests'].get = Mock(return_value=response)
+                self.assertIsNone(self.n['get_official_2y_data']('CAD', '2025-09-05'))
+                self.n['requests'].get.assert_called_once()
+
+    def test_cad_rights_hold_blocks_direct_historical_and_detail_lookups(self):
+        for cached in (False, True):
+            self.n['use_live_core_cache'] = lambda *args: cached
+            self.assertIsNone(self.n['get_official_2y_data']('CAD', '2025-09-05'))
+            self.assertIsNone(self.n['get_genuine_2y_yield_historical']('CAD', '2025-09-05')[0])
+            self.assertIsNone(self.n['get_yield_details']('CAD'))
+        self.n['requests'].get.assert_not_called()
+
+    def test_private_gbond_cache_cannot_substitute_for_qualified_yields(self):
+        # The archive reader is covered by test_eodhd_regressions. A cached
+        # value is insufficient evidence to clear a public source restriction.
+        self.n['get_official_2y_data'] = Mock(return_value=None)
+        self.n['load_eodhd_bonds_cache'] = Mock(return_value={'DE2Y.GBOND': {}})
+        self.n['get_eodhd_bond_historical'] = Mock(return_value=(2.5, pd.Timestamp('2025-09-04'), True))
+        self.n['get_eodhd_bond_data'] = Mock(return_value=pd.DataFrame({'value':[2.5]}))
+        for curr in live_data.CURRENCIES:
+            with self.subTest(curr=curr):
+                value, _, _ = self.n['get_genuine_2y_yield_historical'](curr, '2025-09-05')
+                self.assertIsNone(value)
+                if curr != 'USD':
+                    self.assertIsNone(self.n['get_yield_series'](curr))
+        for name in ('get_eodhd_bond_historical', 'load_eodhd_bonds_cache', 'get_eodhd_bond_data'):
+            self.n[name].assert_not_called()
+
+    def test_official_yield_details_keep_zero_date_and_source_without_made_up_changes(self):
+        source = 'Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)'
+        read = Mock(side_effect=[(0, pd.Timestamp('2025-09-04'), source), (None,None,''), (None,None,'')])
+        self.n['get_genuine_2y_yield_historical'] = read
+        row = self.n['get_yield_details']('EUR')
+        self.assertEqual(row, dict(value=0, date='2025-09-04', source=source,
+                                    series_id='BBSSY.D.REN.EUR.A610.000000WT0202.A',
+                                    chg_1w=None, chg_1m=None, trend='N/A'))
+        self.assertEqual([x.args[1] for x in read.call_args_list[1:]], ['2025-08-28','2025-08-05'])
+
+    def test_yield_changes_reject_later_or_unmatched_observations(self):
+        source = 'US Treasury nominal 2Y constant maturity'
+        for day, old_source in [('2025-08-29',source),('invalid',source),('2025-08-28','other')]:
+            read = Mock(side_effect=[(1, '2025-09-04', source), (1, day, old_source), (0,'2025-08-05',source)])
+            self.n['get_genuine_2y_yield_historical'] = read
+            row = self.n['get_yield_details']('USD')
+            self.assertIsNone(row['chg_1w'])
+            self.assertEqual(row['chg_1m'], 1.0)
+            self.assertEqual(row['series_id'], 'BC_2YEAR')
+
+    def test_optional_tenors_never_mix_private_cache_or_invent_flat_changes(self):
+        self.n["get_eodhd_bond_historical"] = Mock(side_effect=AssertionError("cache"))
+        for code in live_data.CURRENCIES:
+            self.assertIsNone(self.n["get_genuine_5y_yield_historical"](code, "2025-09-04")[0])
+        for series in ("YIELD_5Y_SERIES", "YIELD_10Y_SERIES"):
+            mock = Mock(side_effect=[(1, "2025-09-04", True), (1, "2025-08-28", True), (None,None,False)])
+            self.n["get_fred_data_historical"] = mock
+            mapping = self.n[series]
+            row = self.n["get_yield_details"]("USD", mapping, "offline")
+            self.assertEqual((row["series_id"],row["date"]), (mapping["USD"],"2025-09-04"))
+            self.assertEqual(row["chg_1w"], 0)
+            self.assertIsNone(row["chg_1m"])
+            self.assertTrue(all(call.args[0]==mapping["USD"] for call in mock.call_args_list))
+        self.n["get_eodhd_bond_historical"].assert_not_called()
+
+    def test_live_yield_series_ids_use_exact_observation_source_without_new_requests(self):
+        self.n['use_live_core_cache'] = lambda *args: True
+        for code, source, expected in (
+                ('USD','US Treasury nominal 2Y constant maturity (TextView)','BC_2YEAR'),
+                ('JPY','Japan MOF 2Y constant maturity','2Y'),
+                ('EUR','Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)',
+                 'BBSSY.D.REN.EUR.A610.000000WT0202.A')):
+            obs = dict(yield_2y=0, date='2025-09-04', source=source)
+            self.n['live_data'] = SimpleNamespace(details=lambda _: {'Geldpolitik': 0, '_observations': {'Geldpolitik': obs}})
+            row = self.n['get_yield_details'](code)
+            self.assertEqual((row['value'],row['source'],row['series_id']), (0,source,expected))
+        self.n['requests'].get.assert_not_called()
 
     def fcs(self):
         payload={'status':True,'info':{'symbol':'EUR/USD','period':'1D'},
@@ -363,7 +459,10 @@ class FreeSources(unittest.TestCase):
         self.n['load_api_key']=lambda name:'fixture-password-12345'
         self.assertFalse(self.n['operator_is_authorized']())
         self.n['st'].session_state['operator_password']='fixture-password-12345'
+        self.assertFalse(self.n['operator_is_authorized']())
+        self.n['submit_operator_login']()
         self.assertTrue(self.n['operator_is_authorized']())
+        self.assertNotIn('operator_password', self.n['st'].session_state)
 
 
 if __name__=='__main__':

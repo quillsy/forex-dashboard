@@ -43,12 +43,13 @@ class SnapshotReaderTests(unittest.TestCase):
             self.addCleanup(guard.stop)
         self.session = Mock(headers={})
 
+    @patch.object(shared_snapshot, "_public_raw_base", None)
     def test_selected_commit_is_the_only_remote_source(self):
         with patch.object(requests, "Session", return_value=self.session), \
              patch.object(shared_snapshot, "_get", return_value=self.raw) as get:
             result = self.ns["load_live_cot_context"]("a" * 40)
         self.assertEqual(result["weekly_as_of"], "2026-12-01")
-        self.assertEqual(get.call_args.args[1], shared_snapshot.RAW_BASE + "a" * 40 + "/cot_context.json")
+        self.assertEqual(get.call_args.args[1], shared_snapshot.PROJECT_API + "/contents/cot_context.json?ref=" + "a" * 40)
         self.assertFalse(self.session.trust_env)
         self.session.mount.assert_called_once()
         self.session.close.assert_called_once()

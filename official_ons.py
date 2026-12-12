@@ -28,6 +28,11 @@ Q2_2026_END = "2026-06-30"
 CPI_2026_SEPTEMBER_DUE = datetime(2026, 10, 21, 6, tzinfo=timezone.utc)
 GDP_2026_Q3_FIRST_DUE = datetime(2026, 11, 12, 7, tzinfo=timezone.utc)
 GDP_2026_Q3_REVISION_DUE = datetime(2026, 12, 22, 7, tzinfo=timezone.utc)
+# https://www.ons.gov.uk/releases/consumerpriceinflationuknovember2026timeseries
+# https://www.ons.gov.uk/releases/labourmarketstatisticstimeseriesdecember2026
+# Both releases are scheduled for 07:00 GMT, not API delivery guarantees.
+CPI_2026_NOVEMBER_DUE = datetime(2026, 12, 16, 7, tzinfo=timezone.utc)
+LABOUR_2026_DECEMBER_DUE = datetime(2026, 12, 15, 7, tzinfo=timezone.utc)
 CPI_2026_SEPTEMBER_START = "2026-09-01"
 GDP_2026_Q3_END = "2026-09-30"
 CPI_URL = "https://www.ons.gov.uk/economy/inflationandpriceindices/timeseries/d7g7/mm23/data"
@@ -129,6 +134,16 @@ def ons_live_release_metadata(factor, observation, *, now=None, checked_at=None)
             if successful_check is not None and successful_check < due:
                 raise ValueError("ONS_CHECK_BEFORE_RELEASE")
             due = None
+        if checked < CPI_2026_NOVEMBER_DUE:
+            if reference.isoformat() >= "2026-11-01" or (vintage and vintage >= CPI_2026_NOVEMBER_DUE.date()):
+                raise ValueError("ONS_FUTURE_RELEASE")
+            if reference.isoformat() == "2026-10-01" and vintage and vintage.isoformat() >= "2026-11-18":
+                due = CPI_2026_NOVEMBER_DUE
+        else:
+            if reference.isoformat() < "2026-11-01" or vintage is None or vintage < CPI_2026_NOVEMBER_DUE.date():
+                raise ValueError("ONS_RELEASE_DUE")
+            if successful_check is not None and successful_check < CPI_2026_NOVEMBER_DUE:
+                raise ValueError("ONS_CHECK_BEFORE_RELEASE")
     else:
         q3_end = _ons_day(GDP_2026_Q3_END, "ONS_REFERENCE_PERIOD_INVALID")
         if checked >= GDP_2026_Q3_FIRST_DUE:
@@ -375,6 +390,18 @@ def validate_ons_cpi(payload, *, now=None):
     return rows
 
 
+def ons_labour_december_due(vintage_day, checked, now):
+    """LMS can revise the same rolling period. Check vintage and retrieval separately."""
+    if now >= LABOUR_2026_DECEMBER_DUE:
+        if not vintage_day or vintage_day < LABOUR_2026_DECEMBER_DUE.date() or checked < LABOUR_2026_DECEMBER_DUE:
+            raise ValueError("ONS_RELEASE_DUE")
+    elif vintage_day and vintage_day >= LABOUR_2026_DECEMBER_DUE.date():
+        raise ValueError("ONS_FUTURE_RELEASE")
+    elif vintage_day and vintage_day.isoformat() >= "2026-11-17":
+        return LABOUR_2026_DECEMBER_DUE
+    return None
+
+
 def parse_ons_labour(payload, *, now=None):
     """MGSX rolling three-month unemployment, labelled by actual period ends."""
     checked = _now(now)
@@ -440,6 +467,9 @@ def parse_ons_labour(payload, *, now=None):
         if checked >= LABOUR_2026_OCTOBER_DUE:
             result['_validation'] = 'UNVERIFIED'
             result['_reason'] = 'ONS-Arbeitsmarkt-Veröffentlichung fällig; aktueller LMS-Stand nicht bestätigt'
+    due = ons_labour_december_due(release_day, checked, checked)
+    if due:
+        result.update(next_due_at=due.isoformat(), next_due_precision='official_scheduled_time')
     return result
 
 

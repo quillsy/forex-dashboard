@@ -13,6 +13,13 @@ from provider_transport import CollectorTransport
 import requests
 
 class FallbackTests(unittest.TestCase):
+    def setUp(self):
+        # Test-only endpoints for the fake HTTP clients below.
+        offline = {"official.example", "early.example", "both.example", "sleeping.example"}
+        hosts = patch.object(collector, "_PUBLIC_HOSTS", collector._PUBLIC_HOSTS | offline)
+        hosts.start()
+        self.addCleanup(hosts.stop)
+
     def resolver(self, secrets=None):
         import ast
         tree = ast.parse(Path(__file__).with_name('app.py').read_text())
@@ -367,5 +374,126 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual(ns['load_api_key']('FRED_API_KEY'),'test-only')
             self.assertIsNone(ns['load_api_key']('EODHD_API_KEY'))
             st.secrets.get.assert_not_called()
+
+class PublicStatusTests(unittest.TestCase):
+    at = "2026-09-27T22:04:00Z"
+    host = "api.stlouisfed.org"
+    private = "synthetic-private-marker"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(temp.name)
+        self.status = Path("data_collection_status.json")
+        self.marker = Path("daily_collection_status.json")
+
+    def test_first_start_reservation_and_completed_daily_run(self):
+        collector.validate_public_status_files()
+        self.assertFalse(self.status.exists())
+        self.assertFalse(self.marker.exists())
+        collector.update_daily_markers(self.at, {}, False, reserve_provider_attempt=True)
+        collector.validate_public_status_files()
+        self.assertEqual(json.loads(self.marker.read_text())["last_provider_attempt_at"], self.at)
+        components = {"live_core": {"status": "PARTIAL", "eligible_factors": 27, "total_factors": 40,
+                                    "completed_at": self.at},
+                      "snapshots": {"status": "SUCCESS", "written": 2},
+                      "outcomes": {"status": "SUCCESS", "skipped": 1}}
+        collector.update_daily_markers(self.at, components, False, finished_at=self.at)
+        collector.save_status({"components": components, "last_run_status": "PARTIAL"})
+        collector.validate_public_status_files()
+        self.assertEqual(json.loads(self.marker.read_text())["last_daily_completed_at"], self.at)
+        self.assertEqual(json.loads(self.status.read_text())["components"], components)
+
+    def test_only_documented_codes_and_fields_reach_disk(self):
+        detail = "https://example.invalid/?access_token=" + self.private
+        issue = {"item": self.private, "reason": detail, "severity": detail, "horizon": detail}
+        safe = {"item": "EUR/USD", "reason": "ENTRY_PRICE_STALE", "severity": "warning"}
+        status = {"last_run_error": detail, "last_run_timestamp": self.at, self.private: detail,
+                  "history": [{"timestamp": self.at, "status": "FAILED", "error": detail}],
+                  "components": {"snapshots": {"status": "PARTIAL", "issues": [issue, safe],
+                                               "pairs": {"status": "FAILED", "issues": [issue]}},
+                                 "policy_rates": {"status": "FAILED", "currencies": {"USD": detail}},
+                                 "live_core": {"status": "PARTIAL", "raw": detail}},
+                  "providers": {self.host: {"status": detail, "data_status": detail, "debug": detail,
+                                            "provider_response_status": detail, "budget_evidence": detail,
+                                            "outcomes_this_run": {self.private: 2, "HTTP_403": 1}}}}
+        collector.save_status(status)
+        collector.validate_public_status_files()
+        raw = self.status.read_text()
+        self.assertNotIn(self.private, raw)
+        clean = json.loads(raw)
+        self.assertEqual(clean["components"]["snapshots"]["issues"][1], safe)
+        self.assertEqual(clean["providers"][self.host]["outcomes_this_run"], {"HTTP_403": 1})
+        self.assertEqual(clean["history"][0]["error"], "COLLECTION_FAILED")
+
+    def test_unsafe_ledger_never_replaces_existing_attempts(self):
+        row = {"counted_day_utc": "2026-09-27", "requests_observed_utc_day": 4,
+               "requests_reserved_utc_day": 5, "requests_uncertain_utc_day": 1,
+               "status": "REQUEST_RESERVED", "usage_complete": False,
+               "retry_after_at": "2099-01-01T00:00:00Z"}
+        collector.save_status({"providers": {self.host: row}})
+        collector.validate_public_status_files()
+        before = self.status.read_bytes()
+        for change in ({"retry_after_at": None}, {"requests_reserved_utc_day": 4},
+                       {"retry_after_at": self.private}, {"usage_complete": True},
+                       {"requests_uncertain_utc_day": 0, "requests_reserved_utc_day": 4,
+                        "status": "SUCCESS"}, {"counted_day_utc": "2026-09-28"}):
+            with self.assertRaisesRegex(ValueError, "INVALID_COLLECTION_STATUS"):
+                collector.save_status({"providers": {self.host: dict(row, **change)}})
+        with self.assertRaises(ValueError):
+            collector.save_status({"providers": {}})
+        self.assertEqual(before, self.status.read_bytes())
+        rollover = dict(row, status="NOT_REQUESTED", counted_day_utc="2026-09-28",
+                        requests_uncertain_utc_day=0, requests_reserved_utc_day=0,
+                        requests_observed_utc_day=0, usage_complete=False, prior_usage_uncertain=True)
+        collector.save_status({"providers": {self.host: rollover}})
+        collector.validate_public_status_files()
+        self.assertEqual(json.loads(self.status.read_text())["providers"][self.host], rollover)
+        with self.assertRaises(ValueError):
+            collector.save_status({"providers": {self.host: dict(rollover, prior_usage_uncertain=False,
+                                                                usage_complete=True)}})
+
+    def test_final_guard_rejects_unsanitized_files_without_mutating_them(self):
+        for path, body in (
+                (self.status, {"last_run_error": self.private}),
+                (self.status, {"providers": {self.private + ".example": {}}}),
+                (self.status, {"providers": {self.host: {"data_status": self.private}}}),
+                (self.marker, {"last_provider_attempt_at": self.private}),
+                (self.marker, {"unknown": self.private})):
+            path.write_text(json.dumps(body))
+            before = path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "^UNSAFE_COLLECTION_STATUS$"):
+                collector.validate_public_status_files()
+            self.assertEqual(before, path.read_bytes())
+            path.unlink()
+
+    def test_invalid_or_duplicate_provider_attempt_markers_fail_closed(self):
+        for body in ('{"last_provider_attempt_at":"bad","last_provider_attempt_at":null}',
+                     json.dumps({"last_provider_attempt_at": self.private}), "invalid"):
+            self.marker.write_text(body)
+            with self.assertRaises(ValueError):
+                collector.update_daily_markers(self.at, {}, True, reserve_provider_attempt=True)
+            self.assertEqual(self.marker.read_text(), body)
+        self.marker.write_text("{}")
+        with self.assertRaises(ValueError):
+            collector.update_daily_markers(self.at + self.private, {}, True, reserve_provider_attempt=True)
+        self.assertEqual(self.marker.read_text(), "{}")
+
+    def test_partial_run_does_not_log_custom_exception_names_or_status_text(self):
+        from io import StringIO
+        client = Mock()
+        app = Mock(requests=CollectorTransport(client, status_path=self.status), FRED_KEY=None)
+        app.refresh_all_verified_policy_rates.side_effect = type(self.private, (Exception,), {})()
+        with patch.dict(os.environ, {}, clear=True), patch("sys.argv", ["collector", "--live-only"]), \
+             patch.object(collector, "import_collection_app", return_value=app), \
+             patch.object(live_data, "collect", return_value={"status": self.private}), \
+             patch("sys.stdout", new_callable=StringIO) as output:
+            self.assertEqual(collector.main(), 1)
+        collector.validate_public_status_files()
+        self.assertNotIn(self.private, self.status.read_text() + output.getvalue())
+        self.assertEqual(json.loads(self.status.read_text())["last_run_status"], "FAILED")
+        self.assertEqual(client.mock_calls, [])
+
 
 if __name__=='__main__':unittest.main()

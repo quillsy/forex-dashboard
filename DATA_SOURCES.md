@@ -1,63 +1,81 @@
 # Live data release V2.8
 
-Current model: `CORE_V2_8_2026_09`. Pair signals require five qualified factors on both currencies AND an unexpired collector check. Unknown release calendars expire after one hour. Known future release deadlines are represented separately from maximum observation ages. A failed fetch never renews the successful-check timestamp.
+[The 40-factor matrix](CORE_SOURCE_AUDIT.md) identifies the policy, inflation, labour, PMI and GDP series used by `CORE_V2_8_2026_09`. The current release status comes from the last completed collector batch and the read-time eligibility checks. Both currencies must qualify on all five factors. A currency can appear in descriptive research at 50% coverage. Coverage measures available model weight and conveys no probability of a successful trade.
 
-## Additional qualification, September 7
+## Source and release checks
 
-The user explicitly approved labelled official provisional releases and the UK official rolling three-month unemployment rate. The live probe now qualifies 25/40 factors (no pair reaches 100% because PMI remains unqualified).
+The reference period, release time, source verification time and collector completion serve separate purposes. A failed request never refreshes verification. An unknown calendar requires hourly rechecking. A known release deadline can expire before the maximum age for a series. A date without a verified hour is handled conservatively from the start of the corresponding local day.
 
-- EUR HICP: current `prc_hicp_minr:M.RCH_A.TOTAL.EA21`, direct annual rate. August 2026 3.2%, official estimated flag `e`, visibly labelled. No private forecast substituted.
-- JPY CPI: current 2025-base table `0004052037`, all-Japan all-items direct YoY1.9% July; exact metadata and monthly time-code guards. No old-base fallback.
-- AUD CPI: exact ABS `CPI/3.10001.10.50.M`, series unitPCT and all five dimensions validated; July3.5% YoY.
-- GBP GDP: ONS IHYR PN2/QNA quarterly real YoY; latestQ2 1.2%. Both publication families checked; conflicting same-release values block.
-- GBP labour: ONS MGSX/LMS, 4.9% April–June rolling three-month rate. Never represented as a standalone May monthly reading.
+Official preliminary estimates carry their release status. The CPI tables distinguish HICP for Switzerland and the euro area from national CPI. Swiss HICP comes from the Federal Statistical Office. Eurostat uses the fixed EA21 series. The New Zealand CPI is quarterly and retains its separate 180-day maximum. The UK labour rate covers a rolling three-month period. Swiss and New Zealand unemployment rates are quarterly.
 
-Known ONS release calendar dates are retained as dates, not invented publication hours. Live detail readers use the same normalized cache as the CORE. Provider counters preserve totals across runs where a provider is not queried. RBNZ requests remain disabled until provider automation permission is confirmed. Other unresolved source definitions remain blocked.
+The [UK GDP source check](ONS_GDP_FALLBACK_2026_09.md) compares publication families. Conflicting results for a single release block that observation. Growth calculations compare the same reference period one year apart. A provider-supplied annual rate enters the model directly. Missing and invalid observations remain unavailable. A published numeric zero can be valid.
 
-Live CPI observations now retain frequency, annual-rate unit and reference period consistently. In particular, Stats NZ CPI is quarterly; its existing 180-day maximum in the source reader is also preserved by the normalized cache, rather than accidentally applying the 90-day monthly limit.
+## Excluded bond feed
 
-## New verified public adapters
+The [GBOND product documentation](https://eodhd.com/financial-apis/macroeconomic-data-api) lists Fundamentals Data Feed and All-in-One. Both are [paid plans](https://eodhd.com/pricing). A free account quota does not establish access to a specific series or public redistribution rights. The dashboard leaves the EODHD key unset and the scheduled job does not receive it. The job excludes the historical provider ledger and both caches from staging. Historical local readers and tests retain the previous attempt limits. EODHD observations do not qualify for live monetary policy. Historical calculations also exclude cached GBOND observations from two-year and five-year yields and from two-year trend calculations. The separate archive reader remains available for offline inspection. The Canadian rights hold applies before a historical lookup or direct Valet request. Historical changes use the observation date, compare the same source and retain missing differences as unavailable. A verified zero remains numeric.
 
-- Eurostat EUR unemployment: `une_rt_m:M.SA.TOTAL.PC_ACT.T.EA21`, monthly, seasonally adjusted labour-force percent. Live probe July 2026: 6.4%.
-- Eurostat EUR GDP: `namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.EA21`, quarterly real YoY, seasonal/calendar adjusted. Live probe Q2 2026: 1.2%. Uses period-end dates, not fabricated release dates.
-- Japan Ministry of Finance: `jgbcme.csv`, exact 2Y column and percent unit, coupon-bond constant-maturity yield. Explicitly named, no zero-coupon substitution. Live probe September 4: 1.83%.
-- Existing FRED sources are additionally validated against exact original series metadata. Real GDP YoY series are not transformed twice; GDPC1 is transformed using the same quarter one year earlier. GDP freshness uses actual quarter end, preserving the original label for the YoY lookup.
+## Public context and comparison
+
+The pair view reads both currencies from one completed batch and rechecks eligibility. Only like periods and measurement bases qualify for a difference. Labour force definitions vary by country, so the view displays those levels separately. Figures marked provisional remain provisional when compared. No comparison changes CORE, score weights or the 100% pair gate.
+
+The calendar separates release evidence in the current batch, Eurostat calendar days and the central banks’ dated announcements. The policy entries in `release_calendar.py` expire individually. Verify the decision date and time zone with the linked institutions before adding further entries. A date alone never establishes a data release time.
+
+The [BEA schedule](https://www.bea.gov/news/schedule/full) and [ESRI announcement](https://www.esri.cao.go.jp/en/sna/data/sokuhou/files/2026/qe263_2/pdf/gaiyou2632_e.pdf) establish upcoming GDP publications independently of collector availability. The calendar shows the next such notice per country only when the batch lacks a GDP calendar entry. Notices never refresh a measurement, extend a deadline or release a score.
+
+The optional [ECB daily XML reference rates](https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml) cover seven currencies per euro. The regular collector checks the bulletin after provider reservation. An unset or empty `FX_ECB_DAILY` repository variable enables this step by default. Set it to `disabled` to pause it. Only `enabled` is accepted as an explicit opt-in. The collector skips the HTTP request if the cached reference day is current. Only the central job reads the bulletin. The dashboard can read the validated local file or a copy from its pinned public revision. The reference rates are descriptive context. They are unsuitable for trade entries, exits and historical fills. [ECB usage policy](https://www.ecb.europa.eu/stats/ecb_statistics/governance_and_quality_framework/html/usage_policy.en.html).
 
 ## Central collection and public state
 
-`run_data_collection.py --live-only` collects normalized CORE observations. The workflow runs at minute 17 and 47; the existing 22:00 UTC daily work remains separate. Requests are deduplicated within each run. Dashboard HTTP reads are blocked by the transport; the live currency/pair views use `live_core_data.json`. Old raw/history/context panels can be incomplete and are labelled as such. Backtesting algorithms and historic snapshots have not been rewritten.
+`run_data_collection.py --live-only` collects normalized CORE observations. Scheduled preflight checks run at minutes 07, 17, 27, 37, 47 and 57. The preflight limits regular collection to roughly 30-minute intervals. A future start or completion timestamp cannot override a valid recent timestamp in the other file. The durable reservation check runs first for regular attempts. The separate daily job runs at 22:00 UTC. Requests are deduplicated within each run. The transport blocks direct provider access from the dashboard. The live views read `live_core_data.json`. Old raw/history/context panels can be incomplete and are labelled as such. Backtesting algorithms and historic snapshots have not been rewritten.
+
+If policy proofs disagree, the old rate remains blocked through timeouts and partial responses until two matching official proofs pass verification. Conflicting rates for one observation date cannot confirm a hold. Legacy caches with an unresolved candidate remain blocked even if the status reverted to last verified.
 
 The public cache includes only an explicit projection of market observations and provenance. Raw provider responses, headers, tokens and request URLs are not persisted. Observations are validated again on read. The site checks freshness even when the scheduler stops. Scheduled jobs can be delayed; this is not a one-hour service guarantee.
 
-Provider telemetry counts requests in the last run and UTC day. Actual account limits, reset times and remaining balances are UNKNOWN unless independently established; local counts must never be advertised as provider-confirmed balances. The operator view is password protected. No outbound alert service is configured.
+Provider telemetry counts requests in the last run and UTC day. Actual account limits, reset times and remaining balances are UNKNOWN unless independently established. Local counts measure usage observed here. The operator view is password protected. No outbound alert service is configured.
 
-HTTP 429/503 Retry-After deadlines are normalized to UTC and carried in collector status across restarts. Later runs send no request before a confirmed deadline. This is a request cooldown, not proof of quota reset or remaining budget. Only normalized deadlines are persisted, never raw headers. An abrupt process termination before the existing status write can still lose a newly received deadline.
+HTTP 429/503 Retry-After deadlines are normalized to UTC and carried in collector status across restarts. Later runs send no request before a confirmed deadline. The cooldown gives no information about the remaining budget or a quota reset. Only normalized deadlines are persisted, never raw headers. An abrupt process termination before the existing status write can still lose a newly received deadline.
 
-## Intentional live blocks
+## Active restrictions
 
-- PMI: exact survey consistency and public redistribution rights are not established. All live PMI factors are withheld; consequently no pair currently meets 100%.
-- CHF inflation now uses Eurostat `prc_hicp_minr:M.RCH_A.TOTAL.CH`, preserving HICP rather than switching to national CPI. The September 7 source check returned July 2026 0.7% YoY; the empty August slot is excluded. Dataset update time is not treated as an observation publication time.
-- Unsupported CHF/NZD FRED unemployment identifiers remain disabled. The user approved official quarterly seasonally adjusted unemployment for both currencies: Stats NZ HLFS total and BFS ILO total, clearly labelled as quarterly. They use 120-day fresh/180-day maximum age from quarter end, with release deadlines taking precedence. NZ's known next release date is enforced conservatively from midnight NZ time because the exact future publication hour is unknown; CHF requires hourly checks while its calendar is unknown. Both adapters discover releases/resources dynamically and reject mismatched metadata. Source links and attribution are shown in the public table.
-- GBP/CHF/AUD/NZD genuine compatible 2Y access remains unresolved. RBNZ automated access requires provider permission; the existing failure is not bypassed.
-- A zero value, proxy, old release or additional free account never fills one of these gaps.
+- The PMI hold covers all eight original survey pairs. Automated access and public redistribution must be established for both components. The hold blocks every pair signal.
+- GBP, CHF, AUD and NZD lack a qualified daily two-year government yield route. The RBNZ automation restriction remains in force.
+- The [Canadian benchmark methodology](https://www.bankofcanada.ca/rates/interest-rates/lookup-bond-yields/notes-on-canadian-bond-yields/) identifies a joint source. The [publication hold](source_contracts.py) applies to both the collector and the display until reuse rights for this series are established.
+- The VIX, COT, options and reference-rate panels provide context only. A failed CFTC weekly-file check prevents the use of unconfirmed positions. Foreign-market identifiers such as [CBOE VIX 1170E1](https://www.cftc.gov/MarketReports/CommitmentsofTraders/HistoricalSpecialAnnouncements/index.htm) can occur in an all-markets file. The weekly reader only accepts the seven specified currency codes with their corresponding market names. The [CFTC Legacy field definitions](https://www.cftc.gov/MarketReports/CommitmentsofTraders/HistoricalViewable/cotvariableslegacy.html) identify fields 1–4 and 9–10 for the headerless weekly reader. If an FX market name is present in named weekly or annual input, its code must match. The panel checks both supplied names and both versions of each gross position column for conflicts. The last 156 unique observations are ranked only after checking duplicate dates.
+
+## Snapshot updates
+
+A failed public refresh retains the original generation and all its deadlines. During the cooldown, an atomic local status file carries only the attempt time and a fixed outcome code across workers. It cannot change the polling schedule. A missing or corrupt payload is never displayed. A separate, strictly newer verified generation can supersede it only if the previous commit pointer and manifest still agree on the time and identity. Damaged metadata, unsafe paths and rollbacks remain blocked.
+
+The public reader distinguishes TLS, timeout and connection failures using fixed warning labels. No transport details enter the public messages. All failures retain the normal poll interval and the prior expiry times.
+
+The public snapshot reader consumes partial blocks up to 16 KiB on compatible HTTP transports. It checks the decoded size, response deadline and overall time limit through end of stream. An incomplete unencoded body with a declared length is rejected. Retries, polling intervals and certificate verification stay unchanged.
+
+The snapshot reader uses the fixed numeric GitHub project ID. It derives the raw file path from the canonical main-branch response in memory. Only the expected repository name, a single valid owner segment, fixed HTTPS hosts and a full commit ID are allowed. Before the first successful reference lookup after restart, optional COT and ECB files can use the same project's contents endpoint at the pinned revision. The BLS client identifies the application and version without sending an account or repository link.
+
+The selected live view checks each macro series against its source, identifier, link, measure and reference period before using a stored score. It verifies the unchanged CORE formula and clipping for inflation, unemployment and real GDP. A failed consistency check withholds that factor. Network access, a new observation and a successful pair comparison are never prerequisites for this read-only check.
+
+The live monetary view also matches the daily two-year instrument, source and link for each country. The eligible inputs are the Treasury BC_2YEAR field (XML or TextView), the Bundesbank BBSSY.D.REN.EUR.A610.000000WT0202.A benchmark and Japan MOF's 2Y field. A mismatched period or maturity blocks the individual factor. The view independently checks the stored clipped 50/50 policy and yield score and leaves the original record unchanged. These checks establish internal consistency only. They cannot detect a coordinated alteration of all fields.
+
+The pinned CORE view verifies two distinct official HTTPS records for the same currency, instrument and rate. The collector and reader share instrument definitions, allowed hosts and evidence age limits. The decision and effective dates must have been reached at completion, using Tokyo time for JPY. The earliest applicable deadline governs. A missing, conflicting or overdue proof blocks the monetary factor independently of other factors. The raw indicator view also flags retained and preliminary readings.
+
+A failed policy recheck can leave a previously verified rate inside its original one-hour window. The overview, source table and yield tab flag this separately from a successful bond fetch. The direct pair comparison omits the affected factor until a clean recheck. The policy clock, source deadlines and score are unchanged. Unverified changes cannot supply a policy rate.
+
+The display pins one validated revision per render. An in-progress public snapshot read can complete in the background. A full rerun adopts any newer completed batch. Failed updates preserve the existing verification deadlines. The polling interval and server-provided retry deadlines apply across restarts. Optional COT and ECB files use the selected revision. A missing file leaves the corresponding context unavailable unless the dedicated reader can validate a bundled file.
 
 ## Credential security
 
-Embedded defaults have been removed from the old `app_zero_overlap.py`. Historical credential exposures still require provider-side revocation/rotation. Known affected provider hosts are blocked for collection until replacement has been performed and the operator explicitly configures `FX_ROTATED_PROVIDER_HOSTS`. This marker is not proof of rotation; set it only after provider confirmation. No secrets have been rotated or newly issued by this release.
+The browser needs no provider credential. Store secrets separately for the data collector and any operator interface. The collection workflow references FRED, e-Stat and FCS only. The optional local template is [.env.example](.env.example). Keep `.env` next to `app.py` and outside version control. Use literal values. The loader skips symbolic links, variable expansions and unknown settings. Existing environment values take precedence. The collector skips the operator password in this local file.
 
-GitHub Actions and Streamlit secrets are separate configurations. Existing local credentials were used only in isolated authorized probes; they were not copied into repository files. `DASHBOARD_OPERATOR_PASSWORD` remains optional and unset unless independently configured.
+Any previously exposed key requires provider-side revocation or rotation. The [provider guard](provider_transport.py) blocks affected hosts until the operator explicitly confirms replacement using `FX_ROTATED_PROVIDER_HOSTS`. Changing a setting cannot rotate a credential. Never include a key, operator password, private filesystem path or a raw error response in a published artifact.
 
 ## Verification evidence
 
 ### Live display consistency audit
 
-The labour hub and current 2Y detail views now consume the same validated live cache as CORE. They retain official source, reference period and rolling/quarterly measurement labels. Missing comparison history is unavailable, not a zero change or sideways trend. The 40-factor source table shows the actual 2Y yield and policy rate separately, even when the generic value field is null. Its current eligible count and retained-value warning are re-evaluated at read time.
+The labour and two-year yield views use the same validated snapshot as CORE. They preserve the source, reference period and adjustment labels. The 40-factor view shows the yield and policy rate separately. Missing historical comparisons stay unavailable.
 
-No central publicly qualified VIX observation is available. Live context therefore shows unknown/unavailable rather than the legacy constant 15 or a VIXY ETF price. New snapshot confidence is null rather than an uncalibrated percentage derived from score magnitude. Historical research readers and existing snapshots are unchanged.
-
-An additional source review did not establish new public redistribution permissions for PMI or CBOE VIX. FRED's API access does not itself sublicense third-party data; see https://fred.stlouisfed.org/docs/api/terms_of_use.html . No temporary-email account or additional free quota account was created. The existing e-Stat GitHub credential still needs user-side correction.
-
-See `CORE_SOURCE_AUDIT.md` for all 40 factor source routes and remaining qualifications. Eurostat attribution is displayed in the source table; CORE scores are our calculations, not Eurostat publications.
+Live VIX remains unavailable without a qualified original observation. The dashboard excludes hardcoded levels and ETF prices. New snapshots omit unsupported confidence percentages. The [FRED terms](https://fred.stlouisfed.org/docs/api/terms_of_use.html) distinguish API access from reuse rights for data owned by others. Eurostat attribution appears in the source table. CORE scores are dashboard calculations.
 
 - https://ec.europa.eu/eurostat/help/copyright-notice
 - https://ec.europa.eu/eurostat/cache/metadata/en/une_rt_m_esms.htm
@@ -68,43 +86,43 @@ See `CORE_SOURCE_AUDIT.md` for all 40 factor source routes and remaining qualifi
 
 ---
 
-## Prior V2.7 implementation notes (historical)
+## Historical notes from September 2026
 
-# Data access and reliability
+Version `CORE_V2_7_2026_09` required all five factors in both currencies for a pair signal. It retained the 50% research threshold for individual currencies. The factor weights were 35%, 20%, 20%, 20% and 5%. These thresholds and weights continue in V2.8.
 
-Current model: `CORE_V2_7_2026_09`. User-approved change on 7 September 2026: pair signals and new pair snapshots require all five CORE factors (100% coverage) on both sides. Currency research retains the 50% availability gate. Factor formulas and weights (35/20/20/20/5) are unchanged. Existing V2.6 and older snapshots remain untouched. Access keys do not certify data accuracy. Missing, future-dated and stale observations must remain unavailable. Coverage is not a probability of success.
+### Adapter checks on 7 September 2026
 
-## Verified changes, 7 September 2026
+- The euro-area calculation used the German two-year benchmark `BBSSY.D.REN.EUR.A610.000000WT0202.A`. The reader checks series identity, units, dates and status flags.
+- The Bank of Canada Valet identifier was `BD.CDN.2YR.DQ.YLD`. The Canadian publication hold now applies.
+- The quarterly Stats NZ CPI reader checked the title, reference quarter, annual series and publication time.
+- The FCS reader checked daily quotes against the requested pair, time interval, price bounds and observation date.
+- The previous design included an EODHD cache fallback. The current model excludes that route. See [Excluded bond feed](#excluded-bond-feed).
 
-- EUR 2Y: Bundesbank `BBSSY.D.REN.EUR.A610.000000WT0202.A`, daily yield of current two-year Federal Treasury notes. Explicitly a German benchmark, not an euro-area aggregate. Keyless official endpoint; validates series, percent unit, dates, flags and conflicting observations.
-- CAD 2Y: Bank of Canada Valet `BD.CDN.2YR.DQ.YLD`, daily two-year benchmark. Keyless. The older V39051 identifier did not resolve through Valet; the replacement was discovered in the official series catalogue.
-- NZD CPI: Stats NZ quarterly release, all-groups annual percentage change. Keyless. The parser verifies the release title, quarter, annual series and actual publication timestamp. It never verifies static local numbers by pinging an unrelated API. It only returns the retrieved release, not fabricated historical vintages or index levels.
-- FCS: existing key works with `symbol=EURUSD`, `period=1D`. Reads v4 dictionary candles and checks actual ticker/profile metadata, daily interval and valid OHLC. Retains provider timestamps; does not move candle dates to force snapshot eligibility.
-- e-Stat requests now use HTTPS.
-- Disabled news requests remain disabled. An absent Benzinga result no longer appears as fresh demo data.
+## Scheduled releases and eligibility
 
-The existing EODHD cache remains a fallback for yields. GBOND and Economic Events require endpoint entitlement according to EODHD documentation; a free daily call allowance does not establish entitlement. A September 7 test of the existing key returned HTTP 403 for GBOND. No extra keys or accounts were created to circumvent an exhausted quota.
+The [Stats NZ calendar](https://www.stats.govt.nz/release-calendar/) links to an [iCalendar schedule](https://www.stats.govt.nz/release-calendar/calendar-export). The quarterly GDP, CPI and labour market events listed on 12 December 2026 start at 10:45 in Auckland. The monthly April 2027 CPI event is outside the quarterly contract.
 
-## Existing credential checks
-
-The legacy local project contains configured credentials. Values were never added to this repository or printed in test results. FRED, Stats NZ and e-Stat requests succeeded; the corrected FCS request succeeded. These checks certify only the tested endpoint at the time of the test. Other provider credentials have not all been validated. Avoid registering additional news services: they are outside live CORE.
-
-GitHub Actions secrets and Streamlit secrets are separate. The September 6 collector reported EODHD_API_KEY missing in Actions even though a key exists locally. The connected GitHub tool cannot manage Actions secrets. Do not assume that this patch copies local credentials to either host.
+Statistics Canada [announced the Q4 2026 GDP release](https://www150.statcan.gc.ca/n1/daily-quotidien/261130/dq261130a-eng.htm) for 1 March 2027. The displayed time follows [The Daily’s regular schedule](https://www150.statcan.gc.ca/n1/dai-quo/cal2-eng.htm) at 08:30 Eastern. The calendar converts announced times to Berlin time. It keeps the existing midnight eligibility deadlines in the source time zones. Neither the schedule nor a past release time confirms a new observation.
 
 ## Protected operator functions
 
-COT writes, global cache clearing, forced policy refresh and manual policy overrides require an operator password. Normal visitors can read and analyse data without one. Automated collection continues independently.
+Editing manual COT entries, clearing the data cache and enabling emergency overrides require operator authorization. The refresh button redisplays the shared snapshot. The central collector owns official policy updates. Manual rate fields start empty. Only explicitly entered rates affect the operator’s chart, where the affected currencies are identified. The official sidebar table, its CSV and live CORE keep the centrally verified data. Manual COT entries require an explicit choice of currency, direction, position, percentile, report date and source. Zero is a valid numeric entry.
 
-To enable operator access, configure `DASHBOARD_OPERATOR_PASSWORD` as a long random secret (minimum 16 characters) in Streamlit Settings → Secrets. Never commit its value. The sidebar password is compared with the server secret for each protected action. Leave it unset to keep all public editing locked. Local manual COT files are not a durable multi-instance database.
+Use public HTTPS citations without credentials, contact details, private hosts, query strings or fragments for manual COT reports and the private economic surprise journal. The app checks encoded links and common credential patterns when saving or reading these records. It makes no request to a citation. A rejected COT reference cannot populate the table. An invalid journal entry blocks the whole journal, including downloads, and leaves the stored file unchanged. These checks cannot identify arbitrary names or unmarked secrets. Keep personal information and keys out of all form fields.
 
-## Remaining work
+To enable operator access, configure `DASHBOARD_OPERATOR_PASSWORD` as a long random secret (minimum 16 characters) in Streamlit Settings → Secrets. Never commit its value. Use the sidebar login form over HTTPS. The form clears after submission. A server-side session proof is checked against the configured secret for each protected action. Signing out, restarting the server or rotating the loaded secret revokes access. Sign out before leaving a shared device. Leave it unset to keep all public editing locked. Local manual COT files are not a durable multi-instance database.
 
-- Verify and connect the remaining genuine 2Y sources for GBP, JPY, CHF, AUD and NZD without substituting other maturities or silently switching to a different yield definition.
-- Repair missing labour/GDP series with documented official equivalents.
-- Resolve automated RBNZ verification and provider release changes.
-- Validate PMI source consistency and applicable redistribution terms.
-- Reduce redundant source calculations during startup.
-- Retain invalid historical snapshots as invalid; prospective outcomes need genuine eligible price observations. No historical success rate is inferred from the 306 invalid legacy entries.
+The PMI hold covers historical queries, including the last two days. The dashboard never reconstructs an earlier release from a current country list, generic series aliases or cached event labels. No original survey pair is qualified yet. Historical records on disk are unchanged. Business confidence remains separate.
+
+## Historical outcomes
+
+A displayed factor needs an observation date no later than its recorded batch. Where present, publication, embargo and verification timestamps must fit that batch. Expiry is checked at the recorded eligibility check. New currency snapshots preserve the last successful collector check for each available factor separately from publication times and the latest attempt. This clock can mark the start of the collection run. It is not necessarily the instant the source responded. Older records do not always include individual verification times. The archive flags hourly checks without a recorded factor time. Calendar dates without a time zone are not treated as UTC publication timestamps.
+
+The [legacy inflation check times](research_data/legacy_inflation_checks.json) come from the original completed collections for 59 GBP and 61 CAD snapshots. Each key is the SHA-256 of the entire corresponding currency record serialized with Python JSON, sorted keys, ASCII escaping and compact separators. The value is the collector record's successful UTC check time. The comparison matched the exact batch, model, series, source, reference date, value, score and eligibility interval. A pinned file digest and exact record match are required. The supplement only labels already accepted rows. It cannot change a score, admit an entry or refresh a live value.
+
+The pair reader checks that enough weekdays passed between successive exits. This is a lower bound, since missing bars and holidays can lengthen the interval. The writer counts observed weekday bars and stops extending a record if an existing dated exit has shifted or its close changed in the new series. Existing exits remain intact.
+
+Invalid historical entries remain excluded. New outcomes require eligible observations with dated entry prices. Missing history cannot support claims about trading performance.
 
 ## Source documentation
 
@@ -115,3 +133,17 @@ To enable operator access, configure `DASHBOARD_OPERATOR_PASSWORD` as a long ran
 - https://fcsapi.com/document/forex-api
 - https://eodhd.com/financial-apis/macroeconomic-data-api
 - https://eodhd.com/financial-apis/economic-events-data-api
+
+### Publication checks
+
+The live, niche and Japanese Ministry of Finance workflows check the same
+data files that they stage. The MoF publisher checks both the reservation
+and completion. A rejected completion keeps the published attempt open
+and blocks an automatic retry. The Japanese CSV uses CP932. The
+offline check rejects malformed JSON, duplicate keys, symlink outputs, common
+credential fields, contact details, private paths and recognizable tokens.
+Optional missing products stay absent. The public BIS series key D.NZ and two
+fixed missing-key diagnostics are expected. The checker reads no credentials
+and logs a fixed error on refusal. An unexpected pre-staged change stops the
+commit. Collector status files also have dedicated field projections. Pattern
+checks cannot recognize every personal name or unlabeled opaque string.

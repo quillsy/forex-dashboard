@@ -20,7 +20,7 @@ NOW = datetime(2026, 9, 6, 12, tzinfo=timezone.utc)
 
 def load_policy():
     tree = ast.parse(Path(__file__).with_name('app.py').read_text())
-    names = {'operator_is_authorized', 'find_current_rate_episode_start', 'fetch_official_policy_rate_live', 'policy_rate_is_usable',
+    names = {'operator_is_authorized', 'submit_operator_login', 'find_current_rate_episode_start', 'fetch_official_policy_rate_live', 'policy_rate_is_usable',
              'load_policy_rates_cache', 'save_policy_rates_cache', 'get_verified_policy_rate',
              'get_all_verified_policy_rates', 'refresh_all_verified_policy_rates', 'get_country_rate'}
     constants = {'POLICY_RATE_DEFINITIONS', 'POLICY_VERIFICATION_MAX_AGE_DAYS', 'POLICY_OFFICIAL_HOSTS', 'POLICY_RATES_CACHE_FILE'}
@@ -83,6 +83,28 @@ class PolicyRegressions(unittest.TestCase):
         self.p['get_verified_policy_rate'] = lambda currency: obj
         self.assertEqual(self.p['get_country_rate']('USA', None, live_display=True)[:2], (1.0, 25))
 
+    def test_official_table_is_independent_of_manual_chart_including_zero(self):
+        official = self.valid()
+        official['verified_at'] = NOW.isoformat()
+        self.p['save_policy_rates_cache']({'USD': official})
+        prior = Path(self.p['POLICY_RATES_CACHE_FILE']).read_bytes()
+        expected = self.p['get_all_verified_policy_rates']()
+        self.p['operator_is_authorized'] = lambda: True
+        state = self.p['st'].session_state
+        state.update(emergency_manual_rates_override=True, manual_rate_JPY=0.0)
+        for manual in (None, 0.0, 3.15, None):
+            state['manual_rate_USD'] = manual
+            self.assertEqual(self.p['get_all_verified_policy_rates'](), expected)
+            self.assertIsNone(expected['JPY']['rate'])
+            self.assertEqual(expected['USD']['rate'], 3.5)
+            val, _, source = self.p['get_country_rate']('USA', None, live_display=True)
+            self.assertEqual(val, 3.5 if manual is None else manual)
+            self.assertEqual(source == 'MANUAL OVERRIDE', manual is not None)
+        self.assertEqual(self.p['get_country_rate']('JPN', None, live_display=True)[0], 0.0)
+        state['emergency_manual_rates_override'] = False
+        self.assertIsNone(self.p['get_country_rate']('JPN', None, live_display=True)[0])
+        self.assertEqual(Path(self.p['POLICY_RATES_CACHE_FILE']).read_bytes(), prior)
+
     def test_live_display_early_deadline_failure_conflict_and_bad_times(self):
         obj = self.valid(); obj['verified_at'] = (NOW-timedelta(minutes=10)).isoformat()
         obj['verification_status'] = '🟡 LAST VERIFIED'
@@ -115,6 +137,16 @@ class PolicyRegressions(unittest.TestCase):
         self.assertIsNone(value['rate'])
         self.assertIsNone(value['verified_at'])
         self.assertEqual(self.p['load_policy_rates_cache'](),legacy)
+
+    def test_policy_proof_times_require_timezone_and_retain_instant(self):
+        obj = self.valid()
+        proof = obj['verification_evidence'][0]
+        for invalid in ('2026-09-06', '2026-09-06T10:00:00', 'now', None, 123):
+            proof['retrieved_at'] = invalid
+            self.assertFalse(self.p['_policy_proofs_valid'](obj))
+        for valid in ('2026-09-06T10:00:00Z', '2026-09-06T12:00:00+02:00'):
+            proof['retrieved_at'] = valid
+            self.assertTrue(self.p['_policy_proofs_valid'](obj))
 
     def test_two_actual_distinct_official_proofs_are_required(self):
         valid=self.valid()
@@ -213,6 +245,50 @@ class PolicyRegressions(unittest.TestCase):
             self.assertEqual(result['verification_status'],'🔴 UNVERIFIED CHANGE')
             self.assertFalse(self.p['policy_rate_is_usable'](result))
 
+    def test_change_stays_blocked_until_two_official_proofs_even_after_timeout(self):
+        old = self.valid()
+        old['verified_at'] = (NOW - timedelta(minutes=35)).isoformat()
+        changed = self.valid(rate=3.75)['verification_evidence']
+        partial = old['verification_evidence'][:1]
+        conflict = self.refresh(old, {'evidence': partial + changed[1:]})
+        timed_out = self.refresh(conflict)
+        incomplete = self.refresh(timed_out, {'evidence': partial})
+        for row in (conflict, timed_out, incomplete):
+            self.assertEqual(row['candidate_rate'], 3.75)
+            self.assertEqual(row['verified_at'], old['verified_at'])
+            self.assertEqual(row['verification_status'], '🔴 UNVERIFIED CHANGE')
+            self.assertFalse(self.p['policy_rate_is_usable'](row))
+            self.assertIsNone(self.p['_policy_live_display'](row)['rate'])
+        for proofs in (old['verification_evidence'], changed):
+            restored = self.refresh(incomplete, {'evidence': proofs})
+            self.assertTrue(self.p['policy_rate_is_usable'](restored))
+            self.assertEqual(restored['rate'], proofs[0]['rate'])
+            self.assertNotIn('candidate_rate', restored)
+
+    def test_old_fallback_with_unresolved_candidate_is_not_usable(self):
+        for rate in (0, 3.5, 3.75):
+            prior = dict(self.valid(), candidate_rate=rate, verification_status='🟡 LAST VERIFIED')
+            self.assertFalse(self.p['policy_rate_is_usable'](prior))
+            self.p['save_policy_rates_cache']({'USD': prior})
+            self.assertEqual(self.p['_policy_from_cache']('USD')['verification_status'], '🔴 UNVERIFIED CHANGE')
+            self.assertFalse(self.p['policy_rate_is_usable'](self.refresh(prior)))
+
+    def test_conflicting_daily_observations_cannot_inherit_a_hold_date(self):
+        previous = self.valid()
+        rows = [{'date':'2026-09-01', 'value':3.25}, {'date':'2026-09-01', 'value':3.5}]
+        self.p['_policy_request'] = Mock()
+        fetch = self.p['fetch_official_policy_rate_live']
+        for data in (rows, list(reversed(rows))):
+            self.p['_policy_request'].return_value.json.return_value = {'observations': data}
+            result = fetch('USD', 'fixture')
+            self.assertEqual(result, {'evidence': [], 'error': 'POLICY_HISTORY_CONFLICT'})
+            stopped = self.refresh(previous, result)
+            self.assertFalse(self.p['policy_rate_is_usable'](self.refresh(stopped)))
+        source = previous['verification_evidence'][0]['source_url']
+        proof = self.p['_policy_history_evidence']('USD', source, [
+            ('2026-08-31', 3.25), ('2026-09-01', 3.5), ('2026-09-01', 3.5)])
+        self.assertEqual(proof['rate_effective_date'], '2026-09-01')
+
     def test_hold_preserves_episode_and_two_proofs_activate_change(self):
         old=self.valid(); held=deepcopy(old['verification_evidence'])
         held[0]['rate_effective_date']=None
@@ -243,6 +319,8 @@ class PolicyRegressions(unittest.TestCase):
         self.assertFalse(self.p['policy_rate_is_usable'](manual))
         self.p['load_api_key'] = lambda name: 'fixture-password-12345'
         self.p['st'].session_state['operator_password'] = 'fixture-password-12345'
+        self.p['submit_operator_login']()
+        self.p['st'].session_state.update(emergency_manual_rates_override=True,manual_rate_JPY=1.0)
         obj=self.p['get_verified_policy_rate']('JPY')
         self.assertTrue(self.p['policy_rate_is_usable'](obj))
         self.assertIsNone(obj['verified_at'])

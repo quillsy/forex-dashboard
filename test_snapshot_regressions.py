@@ -151,6 +151,9 @@ class SnapshotRegressions(unittest.TestCase):
         self.ns['compute_currency_details'] = lambda *args: {
             **dict.fromkeys(weights, 20.0), 'PMI': None, '_missing': ['PMI'],
             '_completeness': 80, '_live_checked': True, '_freshness': {}}
+        stamp = "2026-09-04T20:00:00+00:00"
+        self.ns["live_data"].load = lambda: {"completed_at": stamp, "currencies": {
+            "USD": {factor: {"checked_at": stamp} for factor in weights if factor != "PMI"}}}
         fn = self.ns["save_currency_snapshot"]
         self.assertTrue(fn("USD", 20, 20, 0, "Normal", details, weights, "2026-09-04"))
         original = self.read()
@@ -263,6 +266,20 @@ class SnapshotRegressions(unittest.TestCase):
         self.assertIsNone(result["partial"]["outcomes"]["5"]["exit_price"])
         self.assertEqual(result["partial"]["outcome_status"], "OPEN")
         self.assertEqual(summary["status"], "SUCCESS")
+
+    def test_shifted_or_revised_bar_cannot_extend_existing_outcome_series(self):
+        original = snapshot()
+        original["outcomes"]["1"].update(exit_date="2026-08-04", exit_price=101,
+                                          return_pct=1, directional_return_pct=1, status="CORRECT")
+        for frame in (prices().drop(index=1), prices().iloc[:1], prices().assign(close=100.25)):
+            result, summary = self.run_outcomes({"pair": original}, frame)
+            self.assertEqual(result["pair"], original)
+            self.assertEqual(summary["updated"], 0)
+            self.assertEqual(summary["issues"][0]["reason"], "PRICE_HISTORY_CONFLICT")
+        result, summary = self.run_outcomes({"pair": original}, prices())
+        self.assertEqual(summary["updated"], 1)
+        self.assertEqual(result["pair"]["outcomes"]["1"],original["outcomes"]["1"])
+        self.assertEqual(result["pair"]["outcomes"]["5"]["exit_date"],"2026-08-10")
 
     def test_mock_history_cannot_produce_outcomes(self):
         original = {"pair": snapshot()}

@@ -14,6 +14,7 @@ import requests
 from collect_niche_context import _atomic_csv, _digest, _pack_snapshot, _unpack_snapshot
 from collect_research import atomic_json, read_archive_status
 from mof_context import _time, fetch, validate_artifact
+from publication_guard import validate_outputs
 
 DATA_NAME = 'mof_context.json'
 RAW_NAME = 'mof_week.csv'
@@ -57,8 +58,14 @@ class GitPublisher:
     def _publish(self, names, message):
         if self.parent is None or self._git('rev-parse', 'HEAD') != self.parent:
             raise PersistenceError('MoF local parent changed')
+        try:
+            validate_outputs([self.directory / name for name in names])
+        except ValueError:
+            raise PersistenceError('MoF publication check failed') from None
         paths = [f'research_data/{name}' for name in names
                  if (self.directory / name).exists()]
+        if not paths or self._git('diff', '--cached', '--name-only', '-z'):
+            raise PersistenceError('Unexpected MoF publication state')
         self._git('add', '--', *paths)
         staged = {path for path in self._git('diff', '--cached', '--name-only', '-z').split('\0')
                   if path}

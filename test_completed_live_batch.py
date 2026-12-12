@@ -153,6 +153,27 @@ class CompletedLiveBatchTests(unittest.TestCase):
         self.assertEqual(snapshot['data_quality'], 35)
         self.assertEqual(ns['live_data'].mock_calls, [])
 
+    def test_successful_check_is_distinct_from_failed_attempt_and_batch_end(self):
+        ns = writer()
+        data = batch(NOW.isoformat())
+        prior = (NOW - timedelta(minutes=35)).isoformat()
+        cpi = data["currencies"]["CHF"]["Inflation"]
+        cpi.update(checked_at=prior, last_error="SOURCE_UNAVAILABLE", last_attempt_at=NOW.isoformat())
+        cpi["observation"].update(checked_at=None, needs_hourly_check=True)
+        self.assertTrue(write_batch(ns, data))
+        snapshot = next(iter(ns["save_live_signals"].call_args.args[0].values()))
+        self.assertEqual(snapshot["factor_checked_at"]["Inflation"], prior)
+        self.assertNotIn("PMI", snapshot["factor_checked_at"])
+        self.assertIsNone(snapshot["observations"]["Inflation"]["checked_at"])
+        self.assertNotIn("last_attempt_at", snapshot["factor_checked_at"])
+
+    def test_collector_check_after_completion_cannot_be_saved(self):
+        ns = writer()
+        data = batch((NOW - timedelta(seconds=1)).isoformat())
+        with self.assertRaisesRegex(ValueError, "CURRENCY_INVALID_FACTOR_CHECK"):
+            write_batch(ns, data)
+        ns["save_live_signals"].assert_not_called()
+
     def test_writer_derives_current_partial_batch_and_preserves_real_zero(self):
         data = batch(NOW.isoformat())
         data['currencies']['CHF']['Inflation']['score'] = 0.0
@@ -179,7 +200,9 @@ class CompletedLiveBatchTests(unittest.TestCase):
                 for key in ('yield_5y', 'policy_rate_previous', 'policy_rate_verified_at'):
                     self.assertIsNone(snapshot['raw_values'][key])
 
-    def test_complete_current_batch_can_have_a_genuine_zero_core(self):
+    # Simulate licensed surveys only for this complete-batch arithmetic test.
+    @patch("live_data.publication_hold", return_value=None)
+    def test_complete_current_batch_can_have_a_genuine_zero_core(self, _licensed):
         data = batch(NOW.isoformat())
         data['currencies']['CHF']['PMI'] = live_data.build_record('PMI', 0.0,
             {'value': 50.0, 'date': '2026-08-31', 'source': 'Official fixture'}, 'FRESH', NOW.isoformat())

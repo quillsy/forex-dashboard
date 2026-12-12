@@ -144,7 +144,7 @@ def render_surprise_research(st, directory, operator_authorized=False, private_o
                   "Konsens erfasst": r["captured_at"], "Veröffentlicht": r["published_at"],
                   "Istwert erfasst": r["recorded_at"], "Konsensquelle": r["consensus_url"],
                   "Istwertquelle": r["first_release"]["actual_url"]} for r in reversed(rows)]
-        render_table(st, pd.DataFrame(table), title="Dokumentierte Überraschungen", key="surprise_records",
+        render_table(st, pd.DataFrame(table), title="Dokumentierte Überraschungen", key="surprise_records", defer_download=True,
                      page_size=6,
                      display_columns=(0, 2, 5, 6, 7, 8),
                      primary_columns=("Kennzahl", "Periode", "Abweichung", "Standardisiert"))
@@ -177,7 +177,7 @@ def render_surprise_research(st, directory, operator_authorized=False, private_o
                    "Fehlende vollständige Releasekalender und Konsensfeeds verhindern eine marktweite Vollständigkeitsbehauptung.")
     st.warning("Das Journal liegt nur auf diesem App-Server. Streamlit-Neustarts oder Neuinstallationen können lokale "
                "Daten verlieren. Den privaten JSON-Nachweis regelmäßig herunterladen; er wird nicht nach GitHub geschrieben.")
-    st.download_button("Privaten Journal-Nachweis herunterladen", json.dumps(document, indent=2, ensure_ascii=False),
+    st.download_button("Privaten Journal-Nachweis herunterladen", lambda: json.dumps(document, indent=2, ensure_ascii=False),
                        file_name="economic-surprise-private-journal.json", mime="application/json", key="surprise_export")
     _capture_consensus(st, path)
     _capture_actual(st, path, document)

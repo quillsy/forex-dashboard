@@ -1,8 +1,39 @@
-# Live CORE source audit — 2026-09-07
+# CORE source audit
 
-This is a source-routing and metadata audit, not a certification that all observations are available, current, or correct. Line references describe the pre-integration `app.py` and may move. The 40-factor matrix below records existing routes; availability must be evaluated by the collector for each run. All five factors must be eligible in each currency before a pair is released.
+## Routing in CORE V2.8 as of 12 December 2026
 
-## Existing 40-factor matrix
+The [collector output](live_core_data.json) contains the observations, dates and eligibility checks. This table lists the source contracts. Availability can change within a day. Each currency needs all five factors in the same completed batch for a pair signal. The separate 50% currency research threshold cannot release a pair.
+
+| Currency | Monetary policy 35% | Inflation 20% | Labour 20% | PMI 20% | Real GDP 5% |
+|---|---|---|---|---|---|
+| USD | Federal Reserve lower bound + Treasury par 2Y constant maturity `BC_2YEAR` | FRED / BLS `CPIAUCNS` | FRED `UNRATE` | ISM manufacturing + services, held | BEA `BEA:T10106-Q:A191RX:YoY` |
+| EUR | ECB deposit rate + German 2Y benchmark `BBSSY.D.REN.EUR.A610.000000WT0202.A` | Eurostat `prc_hicp_minr:M.RCH_A.TOTAL.EA21` | Eurostat `une_rt_m:M.SA.TOTAL.PC_ACT.T.EA21` | S&P Global euro area (S&P/HCOB contract), held | Eurostat `namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.EA21` |
+| GBP | Bank of England + UK 2Y gilt, held | ONS `D7G7` | ONS `MGSX/LMS` | S&P UK, held | ONS `IHYR/PN2` or `IHYR/QNA` |
+| JPY | Bank of Japan + Ministry of Finance 2Y constant maturity | e-Stat `0004052037` | Statistics Bureau `Historical1-a-1:unemployment_rate:BothSexes:SA:M` | S&P Japan, held | Cabinet Office `ESRI:GDP:Expenditure:Real:SA:2020:YoY` |
+| CHF | Swiss National Bank + Swiss 2Y Confederation bond, held | BFS `BFS:HICP:CH:_T:M:RCH_A` | BFS `BFS:ts-x-03.03.01.03b:P:SA:Q` | procure.ch/UBS industry + services, held | Eurostat `namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.CH` |
+| CAD | Bank of Canada + `BD.CDN.2YR.DQ.YLD`, held | Statistics Canada `v41690973` | Statistics Canada `v2062815` | S&P Canada, held | Statistics Canada `v62305752` |
+| AUD | Reserve Bank of Australia + Australian 2Y government bond, held | ABS `CPI/3.10001.10.50.M` | ABS `LF:M13.3.1599.20.AUS.M` | S&P Global Australia (S&P/Judo contract), held | ABS `ANA_AGG:M1.GPM.20.AUS.Q` |
+| NZD | Reserve Bank of New Zealand + B2/NZFMA 2Y, held | Stats NZ `CPIQ.SE9A` | Stats NZ `HLFS:unemployment_rate:Total:SA:Q` | BNZ/BusinessNZ PMI + PSI, held | Stats NZ `SNEQ.SG02RSC00B15` |
+
+### Reading the series
+
+- Monetary policy requires both a verified policy rate and the specified nominal government yield. The EUR benchmark is German. The Japan series uses the MoF 2Y column. Canadian reuse rights for the joint benchmark remain unresolved. The NZD route also requires authorized automated access. A curve fit, swap or adjacent tenor cannot supply an unavailable benchmark.
+- Inflation is the year-over-year headline change. EUR and CHF use HICP. Other currencies use their national CPI. NZD is quarterly. Release flags distinguish official estimates from final observations.
+- Labour uses seasonally adjusted unemployment rates. UK data cover rolling three-month periods. Swiss and New Zealand data cover quarters. Other rows are monthly. Comparisons must account for population and measurement differences.
+- The [publication holds](source_contracts.py) exclude all eight PMI factors. Both monthly surveys must match the specified publisher, period and adjustment basis. S&P routes require the manufacturing headline and the services business activity index. A composite or a single component cannot complete the pair.
+- The November 2026 Australian [manufacturing](https://www.pmi.spglobal.com/Public/Home/PressRelease/2c8abd9fd32349fcabadeb4107ccbfc4) and [services](https://www.pmi.spglobal.com/Public/Home/PressRelease/f879f5548b0245ba9734daeea2996309) releases and the euro area [manufacturing](https://www.pmi.spglobal.com/Public/Home/PressRelease/b5607d94a38440ef93eac2f5ccac6923) and [composite](https://www.pmi.spglobal.com/Public/Home/PressRelease/491cbaa7d0284285b3de98ca289c577a) reports use S&P Global titles. The euro area composite report identifies the services business activity series separately. Any future integration must verify series continuity and usage rights.
+- Real GDP measures the change from the same quarter a year earlier. The US and Canadian series use seasonally adjusted annual-rate levels. Revisions must be consistent across both quarters. NZD uses expenditure GDP. A quarterly growth rate and an annualized quarterly change have different meanings.
+- [Read-time checks](live_data.py) enforce expiry and known release dates. The [pair comparison](pair_comparison.py) only computes differences on compatible inputs. Descriptive comparisons do not bypass the signal gate.
+
+For operating details see [Data sources and publication checks](DATA_SOURCES.md).
+
+---
+
+## Historical audit of 7 September 2026
+
+The following archive records the earlier design and investigations. Its old line references, alternatives and unverified routes are retained for historical comparison. The table above describes the current implementation.
+
+### Original 40-factor matrix
 
 `TE` means the Trading Economics public country tables. `Events` means the existing EODHD events cache. All policy-rate inputs require the existing official verification; a two-year yield is a separate required component of Geldpolitik.
 
@@ -19,7 +50,7 @@ This is a source-routing and metadata audit, not a certification that all observ
 
 Source routing: `app.py` 3062–3103 (2Y), 4009–4077 (maps), 4160–4498 (CPI), 4557–4610 (macro), 1705–1810 (live PMI), 4944–5023 (CORE).
 
-## Concrete blockers and validation requirements
+### Concrete blockers and validation requirements
 
 - **Publication freshness:** reference period, successful fetch time and publication time are different. Most old CORE records lack checked-at, published-at, next-release and validated source metadata. A successful HTTP response containing old observations does not establish the latest official publication.
 - **GDP units:** only GDPC1 is transformed by the old reader (4577). Do not feed EUR/GBP levels directly into percentage scoring. Do not transform the five verified `*GDPRQPSMEI` YoY series again. Verify any replacement's real-price basis, seasonal adjustment and quarter alignment.
@@ -30,7 +61,7 @@ Source routing: `app.py` 3062–3103 (2Y), 4009–4077 (maps), 4160–4498 (CPI)
 - **No proxy claim:** MANEMP/BSPRTE mappings are used in context/trend paths (5052/7248), not the current base CORE PMI calculation. Their UI labels still need to distinguish employment/business survey trends from PMI.
 - **No universal access promise:** successful existing keys do not guarantee endpoint entitlement, publication rights or perpetual availability. Missing valid equivalents must leave factors and affected pairs blocked.
 
-## Official evidence and usage checks
+### Official evidence and usage checks
 
 - [Canada GDP](https://fred.stlouisfed.org/series/CANGDPRQPSMEI), [Japan GDP](https://fred.stlouisfed.org/series/JPNGDPRQPSMEI), [Switzerland GDP](https://fred.stlouisfed.org/series/CHEGDPRQPSMEI), [Australia GDP](https://fred.stlouisfed.org/series/AUSGDPRQPSMEI), [New Zealand GDP](https://fred.stlouisfed.org/series/NZLGDPRQPSMEI): quarterly real same-period-prior-year growth, seasonally adjusted. OECD citation is required; publication calendars were not available on inspected pages.
 - [Australia labour](https://fred.stlouisfed.org/series/LRUNTTTTAUM156S): monthly seasonally adjusted percent, population age 15+. OECD source citation required.

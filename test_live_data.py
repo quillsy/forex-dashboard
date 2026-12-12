@@ -885,9 +885,11 @@ class LiveDataTests(unittest.TestCase):
         records['Inflation'] = live.build_record('Inflation', 20,
             {'value': 1.8, 'date': '2026-08-31'}, 'FRESH', NOW.isoformat())
         data={'completed_at':NOW.isoformat(),'currencies':{'EUR':records}}
-        self.assertEqual(live.details('EUR',NOW,data)['_completeness'],100)
-        records['PMI']['validation']='UNVERIFIED'
         self.assertEqual(live.details('EUR',NOW,data)['_completeness'],80)
+        with patch.object(live, 'publication_hold', return_value=None):  # Simulate licensed surveys.
+            self.assertEqual(live.details('EUR',NOW,data)['_completeness'],100)
+            records['PMI']['validation']='UNVERIFIED'
+            self.assertEqual(live.details('EUR',NOW,data)['_completeness'],80)
 
     def test_public_projection_drops_credentials_raw_and_query_urls(self):
         out=live.public_observation({'value':2,'api_key':'private','raw_response':{'token':'private'},'source':'https://example.com/?token=private','date':'2026-08-01'})
@@ -1377,7 +1379,7 @@ class FreshnessDeadlineDisplayTests(unittest.TestCase):
         record['observation']['next_due_precision'] = 'date_only_start_of_NZ_day'
         row = self.render(record, currency='NZD')
         self.assertEqual(row['Nächster Quellentermin'], record['next_due_at'] +
-                         ' (vorsorglich ab Tagesbeginn Neuseeland; Veröffentlichungsuhrzeit unbekannt)')
+                         ' (Prüffrist ab Tagesbeginn in Neuseeland, keine Uhrzeit im Datensatz)')
         self.assertEqual(row['Aktualitätsprüfung fällig'],
                          'Ab ' + record['next_due_at'] + ' (Quellenfrist)')
 
@@ -2798,7 +2800,9 @@ class ONSFollowingReleaseGateTests(unittest.TestCase):
         self.assertEqual(restored['observation']['release_date_known'], '2026-09-16')
         self.assertFalse(live.eligible(restored, self.cpi_due, 'Inflation', 'GBP')[0])
 
-    def test_read_floor_propagates_to_complete_currency_and_pair_gate(self):
+    # Simulate licensed surveys only for this complete-batch arithmetic test.
+    @patch("live_data.publication_hold", return_value=None)
+    def test_read_floor_propagates_to_complete_currency_and_pair_gate(self, _licensed):
         from test_core_regressions import load_core
         from official_ons import LABOUR_URL
         before = self.cpi_due-timedelta(seconds=1)

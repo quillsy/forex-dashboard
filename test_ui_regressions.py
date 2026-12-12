@@ -136,26 +136,59 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(set(missing_trends), {'N/A'})
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('Zugangsdaten sicher hinterlegen', [e.label for e in app.sidebar.get('expander')])
                     self.assertFalse(any('API / Datenquelle' in frame.columns for frame in rendered_records(app)))
-                    app.sidebar.text_input[0].set_value('incorrect-operator-password-2026').run()
+                    app.sidebar.text_input[0].set_value('incorrect-operator-password-2026')
+                    app.button(key='operator_login_submit').click().run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('Zugangsdaten sicher hinterlegen', [e.label for e in app.sidebar.get('expander')])
                     self.assertFalse(any('API / Datenquelle' in frame.columns for frame in rendered_records(app)))
-                    app.sidebar.text_input[0].set_value('fixture-operator-password-2026').run()
+                    app.sidebar.text_input[0].set_value('fixture-operator-password-2026')
+                    app.button(key='operator_login_submit').click().run()
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertIn('Zugangsdaten sicher hinterlegen', [e.label for e in app.sidebar.get('expander')])
                     self.assertEqual(sum('API / Datenquelle' in frame.columns for frame in rendered_records(app)), 1)
                     configuration = '\n'.join(element.value for element in app.sidebar.markdown)
-                    self.assertIn('FRED_API_KEY: Konfiguriert; Verbindung ungeprüft', configuration)
+                    self.assertIn('FRED_API_KEY: Konfiguriert, Verbindung ungeprüft', configuration)
                     self.assertNotIn('fixture-provider-key-not-a-credential', configuration)
+                    for inactive in ('NEWSAPI_KEY', 'NEWSDATA_API_KEY', 'APIFREAKS_API_KEY'):
+                        self.assertNotIn(inactive, configuration)
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
-                    app.sidebar.text_input[0].set_value('').run()
+                    self.assertFalse(any(t.key == 'operator_password' for t in app.sidebar.text_input))
+                    self.assertNotIn('operator_password', app.session_state)
+                    self.assertTrue(app.button(key='save_m_cot_btn_new').disabled)
+                    for key in ('cot_m_curr_new', 'cot_m_pos_new'):
+                        self.assertIsNone(app.selectbox(key=key).value)
+                    for key in ('cot_m_net_new', 'cot_m_perc_new'):
+                        self.assertIsNone(app.number_input(key=key).value)
+                    self.assertIsNone(app.date_input(key='cot_m_date_new').value)
+                    from datetime import datetime, timezone
+                    app.selectbox(key='cot_m_curr_new').set_value('USD')
+                    app.selectbox(key='cot_m_pos_new').set_value('Neutral')
+                    app.date_input(key='cot_m_date_new').set_value(datetime.now(timezone.utc).date())
+                    app.text_input(key='cot_m_source_new').set_value('https://example.org/cot')
+                    app.number_input(key='cot_m_net_new').set_value(0).run()
+                    self.assertTrue(app.button(key='save_m_cot_btn_new').disabled)
+                    app.number_input(key='cot_m_perc_new').set_value(0.0).run()
+                    self.assertFalse(app.exception)
+                    self.assertFalse(app.button(key='save_m_cot_btn_new').disabled)
+                    app.checkbox(key='emergency_manual_rates_override').check().run()
+                    self.assertFalse(app.exception)
+                    self.assertEqual(len(app.sidebar.number_input), 8)
+                    self.assertTrue(all(field.value is None for field in app.sidebar.number_input))
+                    app.number_input(key='manual_rate_USD').set_value(0.0).run()
+                    self.assertFalse(app.exception)
+                    manual_chart = json.loads(app.get('plotly_chart')[1].proto.spec)['data'][0]
+                    self.assertEqual(manual_chart['customdata'].count('MANUAL OVERRIDE'), 1)
+                    self.assertEqual(manual_chart['customdata'][0], 'MANUAL OVERRIDE')
+                    self.assertEqual(manual_chart['text'][0], '0.00%')
+                    app.button(key='operator_logout').click().run()
+                    self.assertEqual(app.sidebar.text_input[0].value, '')
                     self.assertEqual(len(app.exception), 0, [e.message for e in app.exception])
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
-                    self.assertNotIn('Streamlit Secrets Anleitung', [e.label for e in app.sidebar.get('expander')])
+                    self.assertNotIn('Zugangsdaten sicher hinterlegen', [e.label for e in app.sidebar.get('expander')])
                     self.assertFalse(any('API / Datenquelle' in frame.columns for frame in rendered_records(app)))
                     Path('.policy_rates_cache.json').write_text('{}')
                     app.sidebar.selectbox[1].set_value('USD').run()
@@ -274,6 +307,33 @@ class DashboardAppearanceTests(unittest.TestCase):
         self.assertIn('aria-label="Dunkle Darstellung (neuer Tab)"', markup)
         self.assertNotIn('fx_base=USD', markup)
 
+    def test_status_colors_remain_legible_on_main_and_sidebar_surfaces(self):
+        import re
+        from unittest.mock import Mock
+        from dashboard_ui import render_header
+
+        def channels(value):
+            return [int(value[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+
+        def luminance(rgb):
+            linear = [v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4 for v in rgb]
+            return sum(c * weight for c, weight in zip(linear, (.2126, .7152, .0722)))
+
+        ui = Mock()
+        for theme, surfaces in [('light', ('fafafa', 'edeef0')), ('dark', ('0b0c0d', '181a1d'))]:
+            ui.context.theme.type = theme
+            render_header(ui)
+            palette = dict(re.findall(r'--fx-(\w+):#([0-9a-f]{6});', ui.markdown.call_args.args[0]))
+            for role in ('muted', 'good', 'amber', 'red'):
+                ink = channels(palette[role])
+                for surface in surfaces:
+                    for opacity in (0, .08, .10):
+                        with self.subTest(theme=theme, role=role, surface=surface, opacity=opacity):
+                            background = [v * (1 - opacity) + c * opacity
+                                          for v, c in zip(channels(surface), ink)]
+                            a, b = sorted((luminance(ink), luminance(background)))
+                            self.assertGreaterEqual((b + .05) / (a + .05), 4.5)
+
     def test_bias_card_remains_a_single_html_block_with_missing_or_valid_signal(self):
         from unittest.mock import Mock
         tree = ast.parse(Path(__file__).with_name('app.py').read_text())
@@ -350,6 +410,32 @@ class DashboardAppearanceTests(unittest.TestCase):
 
 
 class ApprovedTableTests(unittest.TestCase):
+    def test_csv_quotes_formula_text_including_headers_after_cleaning(self):
+        import csv
+        import pandas as pd
+        from io import StringIO
+        from dashboard_ui import table_csv
+        markers = ["=1+2", " +1+2", "-1+2", "@label", "\t=1", "\ufeff=1", "＝1+1",
+                   "🟢 =1", "＋1+2", "\u200b=1", "－1+2", "＠name"]
+        literals = ["-1", "+0.0", "-1,23 %", "+2.3%", "-0.80 σ", "A\nB", "a,b"]
+        frame = pd.DataFrame({"=head": pd.Categorical(markers + literals)})
+        before = frame.copy(deep=True)
+        result = list(csv.reader(StringIO(table_csv(frame).decode("utf-8-sig"))))
+        self.assertEqual(result[0],["'=head"])
+        self.assertTrue(all(r[0].startswith("'") for r in result[1:1+len(markers)]))
+        self.assertEqual([r[0] for r in result[-len(literals):]],literals)
+        pd.testing.assert_frame_equal(frame,before)
+
+    def test_operator_csv_is_only_prepared_on_click(self):
+        from unittest.mock import MagicMock, patch
+        from dashboard_ui import render_table
+        ui = MagicMock()
+        with patch("dashboard_ui.table_csv", return_value=b"synthetic") as export:
+            render_table(ui, [{"Wert": 0}], key="private", defer_download=True)
+            export.assert_not_called()
+            self.assertEqual(ui.download_button.call_args.kwargs["data"](), b"synthetic")
+            export.assert_called_once()
+
     def test_table_escapes_cells_headers_and_preserves_complete_input(self):
         import pandas as pd
         from unittest.mock import MagicMock

@@ -56,7 +56,7 @@ PINNED_DUES = {
         "2026-11": "2026-12-10T13:30:00+00:00",
     },
 }
-USER_AGENT = "fx-dashboard-source-verification/1.0 (+https://github.com/quillsy/forex-dashboard)"
+USER_AGENT = "fx-dashboard-source-verification/1.0"
 # This exact link is published by BLS on the Employment Situation release page.
 # Verified 2026-10-02: byte-identical to the dated DOL bulletin. No other report
 # or hostname is enabled by inference. The latest-PDF URL still needs the full

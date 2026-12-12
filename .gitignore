@@ -21,6 +21,8 @@ ENV/
 !.env.example
 *.pem
 *.key
+.manual_cot.private.json
+.manual_cot.*.tmp
 .economic_surprise_ledger.json
 .economic_surprise_ledger.json.lock
 .surprise-*
@@ -30,10 +32,20 @@ ENV/
 scratch/
 test_*.py
 !test_mof_context.py
+!test_public_privacy.py
+!test_live_release_integrity.py
+!test_signal_history.py
+!test_history_analysis.py
+!test_dashboard_integrity.py
+!test_ecb_reference.py
+!test_ecb_daily.py
+!test_release_calendar.py
 
 # Collector process locks and atomic-write scratch files
 .data_collection.lock
 .eodhd_status.json.lock
+.eodhd_bonds_cache.json
+.eodhd_events_cache.json
 .eodhd-*
 .collection-*
 .policy_rates_cache.json.lock

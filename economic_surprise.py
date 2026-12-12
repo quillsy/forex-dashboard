@@ -1,7 +1,6 @@
 """Private, prospective economic-release journal. No providers or CORE imports."""
 import fcntl
 import hashlib
-import ipaddress
 import json
 import math
 import os
@@ -10,7 +9,8 @@ import statistics
 import tempfile
 from datetime import date, datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
+
+from publication_guard import safe_manual_field, safe_manual_reference
 
 SCHEMA = "economic-surprise-research-v1"
 CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD")
@@ -55,31 +55,15 @@ def _number(value):
 
 
 def _text(value):
-    if (not isinstance(value, str) or value != value.strip() or not re.search(r"\w", value)
+    if (not isinstance(value, str) or len(value) > 80 or not safe_manual_field(value)
+            or value != value.strip() or not re.search(r"\w", value)
             or not re.fullmatch(r"[\w .:/()%-]{1,80}", value)):
         raise ValueError("SURPRISE_DEFINITION_INVALID")
     return value
 
 
 def _url(value):
-    if not isinstance(value, str) or len(value) > 500 or re.search(r"\s|[<>\\]", value):
-        raise ValueError("SURPRISE_SOURCE_INVALID")
-    try:
-        parts = urlsplit(value)
-        valid = (parts.scheme == "https" and parts.hostname and "." in parts.hostname
-                 and not parts.username and not parts.password and parts.port in (None, 443)
-                 and not parts.query and not parts.fragment)
-        try:
-            ipaddress.ip_address(parts.hostname or "")
-        except ValueError:
-            pass
-        else:
-            valid = False
-        if (parts.hostname or "").endswith((".local", ".internal", ".localhost")):
-            valid = False
-    except ValueError:
-        valid = False
-    if not valid or re.search(r"(?:api[_-]?key|token|secret|password|ghp_|github_pat_)", value, re.I):
+    if not safe_manual_reference(value):
         raise ValueError("SURPRISE_SOURCE_INVALID")
     return value
 

@@ -1,0 +1,312 @@
+"""Public history projection. All artificial examples stay in the test process."""
+import ast
+import copy
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from signal_history import FACTORS, MODEL, load_public_history, public_history
+
+NOW = datetime(2026, 12, 12, tzinfo=timezone.utc)
+DAY = "2026-11-02"
+TIMES = {"collector_completed_at": DAY + "T18:00:00+00:00",
+         "eligibility_checked_at": DAY + "T18:00:01+00:00"}
+CURR = f"CURR_USD_{DAY}_{MODEL}"
+PAIR = f"PAIR_EURUSD_{DAY}_{MODEL}"
+PRIVATE = "INTERNAL_FREE_TEXT"
+
+
+def factors(score, missing=()):
+    return {"factor_scores": {k: None if k in missing else score for k in FACTORS},
+            "total_core_score": score, "original_weights": dict(FACTORS),
+            "missing_factors": list(missing),
+            "data_quality": sum(v for k, v in FACTORS.items() if k not in missing)}
+
+
+def currency(missing=("PMI",)):
+    result = factors(0, missing)
+    enough = result["data_quality"] >= 50
+    result.update(TIMES, date=DAY, type="CURRENCY", currency="USD", model_version=MODEL,
+                  core_status="VALID" if enough else "INSUFFICIENT DATA",
+                  core_score=0 if enough else None, raw_values={"private": PRIVATE},
+                  observations={k: {"_display_status": "Gesperrt: " + PRIVATE if k in missing else "Geprüft",
+                                    "date": "2026-10-01", "url": PRIVATE} for k in FACTORS})
+    return result
+
+
+def pair(direction=1, completed=True):
+    label = {1: "MID BUY", 0: "NEUTRAL", -1: "MID SELL"}[direction]
+    outcomes = {}
+    for horizon, day in ((1, 3), (3, 5), (5, 9), (10, 16), (15, 23), (20, 30)):
+        outcomes[str(horizon)] = {
+            "exit_price": 101 if completed else None,
+            "exit_date": f"2026-11-{day:02d}" if completed else None,
+            "return_pct": 1 if completed else None,
+            "directional_return_pct": direction if completed and direction else None,
+            "status": {1: "CORRECT", 0: "NO_TRADE", -1: "WRONG"}[direction] if completed else None}
+    return {"metadata": {**TIMES, "base_currency": "EUR", "quote_currency": "USD",
+                         "date": DAY, "entry_price_date": DAY, "model_version": MODEL,
+                         "pair": "EUR/USD", "snapshot_id": PAIR},
+            "entry_price": 100, "pair_signal": {"signal": label, "divergence": 25 * direction,
+                "base_core": 25 * direction, "quote_core": 0, "data_quality": 100, "confidence": PRIVATE},
+            "base_currency_details": factors(25 * direction), "quote_currency_details": factors(0),
+            "outcomes": outcomes, "outcome_status": "COMPLETED" if completed else "OPEN"}
+
+
+class PublicHistoryTests(unittest.TestCase):
+    def test_partial_and_zero_are_distinct_and_projection_does_not_modify_source(self):
+        for missing in (("PMI",), ("Geldpolitik", "PMI")):
+            snapshot = currency(missing)
+            original = copy.deepcopy(snapshot)
+            rows, _, _ = public_history({CURR: snapshot}, NOW)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0][1]["core_score"], 0 if len(missing) == 1 else None)
+            self.assertIsNone(rows[0][1]["factor_scores"]["PMI"])
+            self.assertNotIn(PRIVATE, json.dumps(rows))
+            self.assertEqual(original, snapshot)
+
+    def test_collector_checks_cover_exactly_available_factors_and_keep_legacy_gaps_visible(self):
+        record = currency()
+        obs = record["observations"]["Inflation"]
+        obs.update(needs_hourly_check=True, next_due_at="2026-12-01T10:00:00Z")
+        def read():
+            return public_history({CURR: record}, NOW)[0]
+        self.assertEqual(read()[0][1]["hourly_without_timestamp"], ["Inflation"])
+        checks = {f: TIMES["collector_completed_at"] for f in FACTORS if f != "PMI"}
+        for invalid in (None, {}, {**checks, "PMI": PRIVATE}, {**checks, "GDP": PRIVATE}):
+            record["factor_checked_at"] = invalid
+            self.assertEqual(read(), [])
+        record["factor_checked_at"] = checks
+        projected = read()[0][1]
+        self.assertEqual(projected["hourly_without_timestamp"], [])
+        self.assertNotIn("factor_checked_at", projected)
+        for field in ("Inflation", "GDP"):
+            for bad in (DAY+"T18:00:00.001Z", DAY+"T17:00:01Z", DAY+"T18:00:00"):
+                checks[field] = bad
+                self.assertEqual(read(), [])
+            checks[field] = DAY+"T17:00:01.001Z"
+            self.assertEqual(len(read()), 1)
+        obs["needs_hourly_check"] = False
+        checks["Inflation"] = "2026-10-28T15:00:00Z"
+        self.assertEqual(len(read()), 1)
+
+    def test_legacy_inflation_proof_requires_an_exact_record_and_valid_interval(self):
+        import hashlib
+        from signal_history import _annotate_checks
+        key = CURR.replace("USD", "GBP")
+        record = currency(("Geldpolitik", "PMI"))
+        record["currency"] = "GBP"
+        record["observations"]["Inflation"].update(needs_hourly_check=True, value=2.1)
+        fingerprint = hashlib.sha256(json.dumps(record, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        def checked(stamp):
+            records = {key: record}
+            rows = public_history(records, NOW)[0]
+            _annotate_checks(rows, records, {fingerprint: stamp})
+            return rows[0][1]
+        stamp = TIMES["collector_completed_at"]
+        matched = checked(stamp)
+        self.assertEqual(matched["archived_inflation_check"], stamp)
+        self.assertFalse(matched["hourly_without_timestamp"])
+        for bad in (DAY+"T18:00:00.001Z", DAY+"T17:00:01Z", PRIVATE):
+            self.assertEqual(checked(bad)["hourly_without_timestamp"], ["Inflation"])
+        record["observations"]["Inflation"]["value"] = 2.2
+        self.assertNotIn("archived_inflation_check", checked(stamp))
+        self.assertNotIn(PRIVATE, json.dumps(checked(stamp)))
+
+    def test_pinned_time_file_has_no_effect_when_corrupted_or_replaced(self):
+        from signal_history import _legacy_checks, _CHECKS_FILE
+        with tempfile.TemporaryDirectory() as folder:
+            candidate = Path(folder) / "checks.json"
+            self.assertEqual(_legacy_checks(candidate), {})
+            candidate.write_bytes(_CHECKS_FILE.read_bytes())
+            self.assertEqual(len(_legacy_checks(candidate)), 120)
+            candidate.write_bytes(candidate.read_bytes().replace(b"2026-", b"2027-", 1))
+            self.assertEqual(_legacy_checks(candidate), {})
+            link = candidate.with_suffix(".link")
+            link.symlink_to(_CHECKS_FILE)
+            self.assertEqual(_legacy_checks(link), {})
+
+    def test_available_factor_cannot_predate_its_observation_or_publication(self):
+        for field, value in (("date", None), ("date", "2026-11-03"), ("date", "2026-09-31"),
+                             ("date", "20261102"), ("published_at", DAY+"T18:00:00.001Z"),
+                             ("checked_at", DAY+"T19:00:00+00:00"),
+                             ("bls_first_observed_at", DAY+"T18:00:02Z"),
+                             ("bls_embargo_ends_at", DAY+"T19:00:02+01:00"),
+                             ("published_at", DAY+"T15:00:00"), ("next_due_at", TIMES["eligibility_checked_at"])):
+            with self.subTest(field=field, value=value):
+                record = currency()
+                record["observations"]["GDP"][field] = value
+                result = public_history({CURR:record}, NOW)
+                self.assertEqual(result[0], [])
+                self.assertEqual(result[2]["currency"], 1)
+
+    def test_available_observation_uses_original_check_instant_and_time_zone(self):
+        record = currency()
+        observation = record["observations"]["GDP"]
+        observation.update(checked_at=DAY+"T18:00:00Z", published_at=DAY+"T13:00:00-05:00",
+                           next_due_at=DAY+"T18:00:01.000001Z")
+        self.assertEqual(len(public_history({CURR:record}, NOW)[0]), 1)
+        observation["checked_at"] = DAY+"T17:59:59Z"
+        self.assertFalse(public_history({CURR:record}, NOW)[0])
+        observation["published_at"] = None
+        observation["needs_hourly_check"] = True
+        for field in ("policy_verified_at", "checked_at"):
+            observation[field] = DAY+"T17:00:01.000001Z"
+            self.assertEqual(len(public_history({CURR:record}, NOW)[0]), 1)
+            observation[field] = DAY+"T17:00:01Z"
+            self.assertFalse(public_history({CURR:record}, NOW)[0])
+            observation[field] = None
+
+    def test_missing_factor_keeps_no_private_date_or_expired_metadata(self):
+        record = currency()
+        record["observations"]["PMI"].update(date=PRIVATE, next_due_at=PRIVATE)
+        rows = public_history({CURR:record}, NOW)[0]
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn(PRIVATE, json.dumps(rows))
+
+    @patch("signal_history.publication_hold", return_value=None)
+    def test_business_days_are_a_lower_bound_between_observed_exits(self, _synthetic_clearance):
+        # Nine weekdays after entry cannot represent a 10-bar outcome.
+        # Moving the 5-bar observation later also moves the earliest 10-bar day.
+        for horizon, day in (("10","2026-11-13"), ("5","2026-11-10"), ("15","2026-11-20")):
+            record = pair()
+            record["outcomes"][horizon]["exit_date"] = day
+            with self.subTest(horizon=horizon):
+                self.assertFalse(public_history({PAIR:record}, NOW)[1])
+        # A missing bar can extend the observed interval.
+        record = pair()
+        record["outcomes"]["20"]["exit_date"] = "2026-12-01"
+        self.assertEqual(len(public_history({PAIR:record}, NOW)[1]), 1)
+
+    def test_bad_values_and_missing_evidence_are_isolated(self):
+        for k, v in (("core_score", 23), ("core_score", False), ("core_score", float("nan")),
+                     ("core_score", 10 ** 400), ("core_status", PRIVATE),
+                     ("data_quality", 100), ("model_version", PRIVATE), ("missing_factors", [PRIVATE]),
+                     ("eligibility_checked_at", "2026-12-13T04:30:00+00:00"),
+                     ("collector_completed_at", DAY+"T18:02:00+00:00"),
+                     ("collector_completed_at", DAY+"T18:00:00"), ("observations", [])):
+            with self.subTest(field=k):
+                rows, _, ex = public_history({CURR: {**currency(), k: v}, PRIVATE: {}}, NOW)
+                self.assertFalse(rows)
+                self.assertEqual((ex["unknown"], ex["currency"]), (1, 1))
+
+    def test_malformed_and_legacy_pairs_excluded_with_reason_and_no_text_echo(self):
+        invalid = {**pair(), "outcome_status": "INVALID", "outcome_error": "INVALID_ENTRY_PRICE"}
+        records = {CURR: currency(), PAIR: invalid, "old": invalid, "PAIR_" + PRIVATE: None}
+        result = public_history(records, NOW)
+        self.assertEqual(len(result[0]), 1)
+        self.assertEqual(result[1], [])
+        self.assertEqual((result[2]["pair"], result[2]["invalid_entry"]), (3, 2))
+        self.assertNotIn(PRIVATE, json.dumps(result))
+
+    def test_rights_hold_blocks_even_complete_snapshot(self):
+        currencies, pairs, _ = public_history({CURR: currency(missing=()), PAIR: pair()}, NOW)
+        self.assertFalse(currencies or pairs)
+        with patch.dict("source_contracts.PUBLIC_RIGHTS_HOLDS", {("USD", "Inflation"): "hold"}):
+            currencies, pairs, _ = public_history({CURR: currency()}, NOW)
+        self.assertFalse(currencies or pairs)
+
+    @patch("signal_history.publication_hold", return_value=None)
+    def test_direction_neutral_and_open_are_not_interchangeable(self, _synthetic_clearance):
+        for direction, text in ((1, "+1.000%"), (-1, "-1.000%"), (0, "Kein Trade")):
+            for completed in (False, True):
+                snapshot = pair(direction, completed)
+                _, rows, _ = public_history({PAIR: snapshot}, NOW)
+                self.assertEqual(rows[0]["Rendite 5T"], text if completed or not direction else "Offen")
+                self.assertNotIn(PRIVATE, json.dumps(rows))
+                self.assertNotIn("entry_price", json.dumps(rows))
+
+    @patch("signal_history.publication_hold", return_value=None)
+    def test_pair_consistency_and_outcome_chronology(self, _synthetic_clearance):
+        for path, replacement in ((("entry_price",), 0), (("outcome_status",), "OPEN"),
+                                (("metadata", "collector_completed_at"), None),
+                                (("metadata", "eligibility_checked_at"), "2026-10-02T18:00:00+00:00"),
+                                (("metadata", "pair"), PRIVATE), (("pair_signal", "signal"), "STRONG BUY"),
+                                (("quote_currency_details", "data_quality"), 80),
+                                (("base_currency_details", "factor_scores", "GDP"), None),
+                                (("outcomes", "5", "directional_return_pct"), -1),
+                                (("outcomes", "10", "exit_date"), DAY),
+                                (("outcomes", "20", "exit_date"), "2026-12-31")):
+            with self.subTest(path=path):
+                snapshot = pair()
+                target = snapshot
+                for field in path[:-1]:
+                    target = target[field]
+                target[path[-1]] = replacement
+                self.assertEqual(public_history({PAIR: snapshot}, NOW)[1], [])
+
+    def test_writer_records_shared_check_and_never_uses_unverified_context(self):
+        from unittest.mock import Mock
+        from test_snapshot_regressions import harness
+        ns = harness()
+        stored = {}
+        ns.update(CURRENT_MODEL_VERSION=MODEL, load_live_signals=lambda: {},
+                  save_live_signals=stored.update, get_vix_value=Mock(),
+                  get_milk_price=Mock(), get_oil_price=Mock())
+        ns["live_data"].load = lambda: {"completed_at": TIMES["collector_completed_at"]}
+        ns["live_data"].now_utc = lambda: datetime.fromisoformat(TIMES["eligibility_checked_at"])
+        self.assertTrue(ns["save_live_signal_snapshot"]("EUR/USD", "EUR", "USD", 20, -5, 25,
+                                                       "MID BUY", 1.15, DAY, DAY))
+        for field in TIMES:
+            self.assertEqual(stored[PAIR]["metadata"][field], TIMES[field])
+        self.assertEqual(stored[PAIR]["pair_signal"]["regime"], "Context nicht geprüft")
+        self.assertTrue(all(v is None for v in stored[PAIR]["market_context"].values()))
+        for name in ("get_oil_price", "get_milk_price", "get_vix_value"):
+            ns[name].assert_not_called()
+        with patch("signal_history.publication_hold", return_value=None):
+            self.assertEqual(public_history(stored, NOW)[1][0]["Status"], "OPEN")
+
+    def test_corruption_and_replacement_never_reuse_cached_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "history.json"
+            original = json.dumps({CURR: currency()})
+            path.write_text(original)
+            self.assertTrue(load_public_history(path)[0])
+            updated = root / "new.json"
+            updated.write_text(original.replace("VALID", "WRONG"))
+            updated.replace(path)
+            self.assertFalse(load_public_history(path)[0])
+            for bad in ('{"x": {}, "x": {}}', '[]', '{broken'):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    load_public_history(path)
+                self.assertEqual(path.read_text(), bad)
+            link = root / "link"
+            link.symlink_to(path)
+            with self.assertRaises(ValueError):
+                load_public_history(link)
+
+    def test_actual_download_in_tab_uses_filtered_records_and_fails_closed(self):
+        from unittest.mock import MagicMock
+        from test_core_regressions import load_core
+        source = Path(__file__).with_name("app.py")
+        tree = ast.parse(source.read_text())
+        block = next(n for n in ast.walk(tree) if isinstance(n, ast.With)
+                     and getattr(n.items[0].context_expr, "id", None) == "tab12")
+        formatter = next(n for n in tree.body if getattr(n, "name", "") == "currency_snapshot_history_row")
+        script = compile(ast.Module(body=[formatter, block], type_ignores=[]), "<tab12>", "exec")
+        for broken in (True, False):
+            ui = MagicMock()
+            ui.tabs.return_value = [MagicMock() for _ in range(3)]
+            ui.columns.return_value = [MagicMock() for _ in range(3)]
+            render_table = MagicMock()
+            with patch("signal_history.publication_hold", return_value=None):
+                fixture = public_history({CURR: currency(), PAIR: pair(), PRIVATE: {}}, NOW)
+            ns = {**load_core(), "st": ui, "tab12": MagicMock(), "json": json, "Path": Path,
+                  "__file__": str(source), "render_table": render_table}
+            with patch("signal_history.load_public_history", return_value=fixture,
+                       side_effect=ValueError(PRIVATE) if broken else None):
+                exec(script, ns)
+            self.assertNotIn(PRIVATE, str(ui.mock_calls) + str(render_table.mock_calls))
+            if broken:
+                ui.download_button.assert_not_called()
+                render_table.assert_not_called()
+                ui.warning.assert_called_once()
+            else:
+                payload = json.loads(ui.download_button.call_args.kwargs["data"])
+                self.assertEqual(payload["currencies"], render_table.call_args_list[0].args[1])
+                self.assertEqual(payload["pairs"], render_table.call_args_list[1].args[1])

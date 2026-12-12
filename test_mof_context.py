@@ -991,6 +991,40 @@ collect(directory, now=NOW, session=KillSession(), publisher=KillPublisher(direc
         self.assertEqual(blocked['collection_action'], 'not_due')
         self.assertEqual(client.calls, [])
 
+    def test_unsafe_reservation_never_staged_and_never_starts_fetch(self):
+        runner = self.runner()
+        directory = runner / 'research_data'
+
+        class UnsafePublisher(GitPublisher):
+            def reserve(self, state):
+                (directory / STATUS_NAME).write_text(json.dumps({**state, 'api_key': 'synthetic'}))
+                super().reserve(state)
+
+        session = Session()
+        result = collect(directory, now=NOW, session=session, publisher=UnsafePublisher(directory))
+        self.assertEqual(result['error_code'], 'MOF_PERSISTENCE_FAILED')
+        self.assertEqual(session.calls, [])
+        self.assertEqual(self.git(runner, 'diff', '--cached', '--name-only'), '')
+        self.assertEqual(self.git(self.remote, 'rev-parse', 'main'), self.base)
+
+    def test_unsafe_completion_keeps_published_reservation_locked(self):
+        runner = self.runner()
+        directory = runner / 'research_data'
+
+        class UnsafePublisher(GitPublisher):
+            def finish(self, state):
+                with (directory / RAW_NAME).open('ab') as out:
+                    out.write('備考,synthetic%40example.invalid'.encode('cp932'))
+                super().finish(state)
+
+        session = Session()
+        result = collect(directory, now=NOW, session=session, publisher=UnsafePublisher(directory))
+        self.assertEqual(result['error_code'], 'MOF_PERSISTENCE_FAILED')
+        self.assertEqual(len(session.calls), 1)
+        self.assertEqual(self.git(runner, 'diff', '--cached', '--name-only'), '')
+        self.assertEqual(self.remote_status()['status'], 'attempt_started')
+        self.assert_fresh_runner_blocked()
+
     def test_unexpected_staged_files_prevent_reservation_and_get(self):
         runner = self.runner()
         directory = runner / 'research_data'

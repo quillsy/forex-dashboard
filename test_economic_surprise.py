@@ -117,6 +117,31 @@ class SurpriseTests(unittest.TestCase):
                 es.append_event(self.path, "consensus", dict(consensus(NOW + timedelta(days=1)), consensus_url=url), authorized=True, now=NOW)
         self.assertFalse(self.path.exists())
 
+    def test_hidden_contacts_and_credentials_do_not_enter_private_journal(self):
+        release = NOW + timedelta(days=1)
+        for field, value in (("poll", "Demo%2540example.invalid"), ("series_definition", "Bearer demo"),
+                             ("poll", "sk-" + "a" * 34),
+                             ("consensus_url", "https://example.org/report/qa%2540example.invalid"),
+                             ("consensus_url", "https://example.org/access%255Ftoken/sample"),
+                             ("consensus_url", "https://example.org/report%3Fkey%3Ddemo"),
+                             ("consensus_url", "https://example.org/report%2523private"),
+                             ("consensus_url", "https://server.local./report")):
+            with self.subTest(field=field), self.assertRaises(ValueError) as caught:
+                es.append_event(self.path, "consensus", {**consensus(release), field: value},
+                                authorized=True, now=NOW)
+            self.assertNotIn(value, str(caught.exception))
+            self.assertFalse(self.path.exists())
+
+    def test_invalid_actual_source_leaves_accepted_consensus_unchanged(self):
+        c = dict(consensus(NOW), consensus_url="https://example.org/reports/Release%20Notes-2026.pdf")
+        es.append_event(self.path, "consensus", c, authorized=True, now=NOW - timedelta(days=1))
+        first = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "^SURPRISE_SOURCE_INVALID$"):
+            es.append_event(self.path, "first_release", dict(id=es._identity(c), actual=0,
+                            published_at=NOW.isoformat(), actual_url="https://example.org/r/qa%40example.invalid"),
+                            authorized=True, now=NOW)
+        self.assertEqual(self.path.read_bytes(), first)
+
     def test_simultaneous_duplicate_submission_cannot_lose_or_replace_an_event(self):
         from concurrent.futures import ThreadPoolExecutor
         c = consensus(NOW + timedelta(days=1))

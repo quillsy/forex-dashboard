@@ -102,6 +102,8 @@ class ProposalTests(unittest.TestCase):
         rows=[x for call in st.table_inputs.call_args_list for x in call.args[0] if isinstance(x,dict)]
         target=next(x for x in rows if x.get('Währung')=='NZD' and x.get('Faktor')=='GDP')
         self.assertIn('Neuseeland',target['Nächster Quellentermin'])
-        self.assertIn('unbekannt',target['Nächster Quellentermin'])
+        self.assertIn('Prüffrist ab Tagesbeginn in Neuseeland',target['Nächster Quellentermin'])
+        self.assertIn('keine Uhrzeit im Datensatz',target['Nächster Quellentermin'])
+        self.assertNotIn('10:45',target['Nächster Quellentermin'])
 
 if __name__=='__main__': unittest.main()

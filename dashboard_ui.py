@@ -24,8 +24,9 @@ def _export_table_data(data):
     """Keep values/types, removing pictograms in a separate display copy only."""
     import pandas as pd
     if isinstance(data, pd.DataFrame):
-        changes = [(r, c, plain_text(value)) for r in range(len(data)) for c in range(len(data.columns))
-                   if isinstance(value := data.iat[r, c], str) and plain_text(value) != value]
+        changes = [(r, c, clean) for r, row in enumerate(data.itertuples(index=False, name=None))
+                   for c, value in enumerate(row)
+                   if isinstance(value, str) and (clean := plain_text(value)) != value]
         if not changes:
             return data
         result = data.copy(deep=True)
@@ -112,16 +113,40 @@ def table_view(frame, query='', sort_index=-1, descending=False):
     return frame.iloc[positions]
 
 
+def _csv_text(value):
+    """Quote formula-like labels for spreadsheet import. Keep literal signed rates."""
+    import re
+    if not isinstance(value, str):
+        return value
+    text = re.sub(r'^[\s\x00-\x1f\ufeff\u200b-\u200f\u2060]+', '', value)
+    if text.startswith(('=', '@', '+', '-', '＝', '＠', '＋', '－')):
+        if not re.fullmatch(r'[+-][0-9]+(?:[.,][0-9]+)?(?: ?(?:%|pp|Pp\.|σ|pts))?', text):
+            return "'" + value
+    return value
+
+
 def table_csv(data):
     """Complete export; view filters, paging and clipping never remove records."""
     import pandas as pd
     clean = _export_table_data(data)
     frame = clean if isinstance(clean, pd.DataFrame) else pd.DataFrame(clean)
-    return frame.to_csv(index=False).encode('utf-8-sig')
+    # Apply the text guard after decoration removal, including column names.
+    changes = [(i, j, safe) for i, row in enumerate(frame.itertuples(index=False, name=None))
+               for j, value in enumerate(row)
+               if isinstance(value, str) and (safe := _csv_text(value)) != value]
+    if changes:
+        frame = frame.copy(deep=True)
+        for i, j, safe in changes:
+            if isinstance(frame.iloc[:, j].dtype, pd.CategoricalDtype):
+                frame.isetitem(j, frame.iloc[:, j].astype(object))
+            frame.iat[i, j] = safe
+    headers = [_csv_text(plain_text(name)) for name in frame.columns]
+    return frame.to_csv(index=False, header=headers).encode('utf-8-sig')
 
 
-def render_csv(ui, data, *, key):
-    ui.download_button('Alle Daten als CSV', data=table_csv(data), file_name=key + '.csv',
+def render_csv(ui, data, *, key, defer_download=False):
+    payload = (lambda: table_csv(data)) if defer_download else table_csv(data)
+    ui.download_button('Alle Daten als CSV', data=payload, file_name=key + '.csv',
                        mime='text/csv', key=key + '_csv', on_click='ignore')
 
 
@@ -146,7 +171,7 @@ def _record_markup(shown, columns, displayed, aliases, title):
             + (''.join(records) or '<p>Keine Einträge vorhanden.</p>') + '</section>')
 
 
-def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, layout="records", primary_columns=None, **options):
+def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_columns=None, layout="records", primary_columns=None, defer_download=False, **options):
     """Responsive read-only records, with complete original details and exports."""
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
@@ -170,7 +195,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
                              format_func=lambda i: 'Originale Reihenfolge' if i == -1 else aliases.get(str(columns[i]), str(columns[i])) + f' · Spalte {i + 1}',
                              key=key + '_sort')
         descending = ui.checkbox('Absteigend · ' + title, value=False, key=key + '_descending')
-        render_csv(ui, data, key=key)
+        render_csv(ui, data, key=key, defer_download=defer_download)
     query = query if isinstance(query, str) else ''
     order = order if type(order) is int else -1
     view = table_view(frame, query, order, descending is True)
@@ -191,8 +216,10 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
     if len(shown):
         with ui.expander(title + ' · Vollständige Zeilendetails', expanded=False):
             ui.caption('Die Liste bleibt unverändert. Hier sind auch längere Texte vollständig lesbar.')
+            labels = [f'Zeile {start + i + 1} · ' + ' · '.join(_table_text(value) for value in row[:2])
+                      for i, row in enumerate(shown.itertuples(index=False, name=None))]
             selected = ui.selectbox('Zeile · ' + title, range(len(shown)),
-                                    format_func=lambda i: f'Zeile {start + i + 1} · ' + ' · '.join(_table_text(value) for value in shown.iloc[i, :2]),
+                                    format_func=labels.__getitem__,
                                     key=key + '_details_' + str(page))
             if type(selected) is not int or not 0 <= selected < len(shown):
                 selected = 0
@@ -213,6 +240,9 @@ def render_chart(ui, figure, **options):
     config = dict(options.pop('config', {}) or {})
     config.update(displayModeBar=False, scrollZoom=False, doubleClick=False,
                   editable=False, displaylogo=False, showTips=False, responsive=True)
+    if "use_container_width" in options:
+        stretch = options.pop("use_container_width")
+        options.setdefault("width", "stretch" if stretch else "content")
     return ui.plotly_chart(display, config=config, **options)
 
 
@@ -227,17 +257,15 @@ def theme_url(url, mode):
 
 
 def render_header(ui, base="USD", quote="EUR"):
-    url = ui.context.url
-    parts = urlsplit(url if isinstance(url, str) else "/")
-    params = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True)
-              if key not in ("fx_base", "fx_quote")]
-    params.extend([("fx_base", base), ("fx_quote", quote)])
-    url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(params), parts.fragment))
+    # A query-only link keeps the current route without echoing any URL input.
+    base = base if base in CURRENCY_NAMES else "USD"
+    quote = quote if quote in CURRENCY_NAMES else "EUR"
+    url = "?" + urlencode([("fx_base", base), ("fx_quote", quote)])
     moon = '<svg viewBox="0 0 24 24"><path d="M20.2 14.2A8.5 8.5 0 0 1 9.8 3.8 8.5 8.5 0 1 0 20.2 14.2Z"/></svg>'
     sun = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>'
-    palette = ("--fx-good:#397863;--fx-amber:#8b6a2f;--fx-red:#ab4f4a;--fx-table-bg:#ffffff;--fx-table-line:#e0e2e5;"
+    palette = ("--fx-muted:#60646a;--fx-good:#306e59;--fx-amber:#7c5c24;--fx-red:#9e423d;--fx-table-bg:#ffffff;--fx-table-line:#e0e2e5;"
                if ui.context.theme.type == "light" else
-               "--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;--fx-table-bg:#101214;--fx-table-line:#272a2e;")
+               "--fx-muted:#a2a6ac;--fx-good:#81b8a4;--fx-amber:#d2b37d;--fx-red:#d18c89;--fx-table-bg:#101214;--fx-table-line:#272a2e;")
     ui.markdown('<style>:root{' + palette + '}</style><div class="fx-topbar"><div class="fx-brand">FX <span>/</span> Fundamentals</div>'
                 '<div class="fx-theme" aria-label="Darstellung">'
                 f'<a href="{escape(theme_url(url, "dark"), quote=True)}" target="_blank" rel="noopener noreferrer" aria-label="Dunkle Darstellung (neuer Tab)" title="Dunkle Darstellung (neuer Tab)">{moon}</a>'
@@ -251,7 +279,7 @@ def render_overview(ui, overview, rows, base, quote):
     columns = [('Geldpolitik', '2J-Rendite (%)'), ('Inflation', 'Inflation (% zum Vorjahr)'),
                ('Arbeitsmarkt', 'Arbeitslosenquote (%)'), ('PMI', 'PMI (Index)'),
                ('GDP', 'Reales GDP (% zum Vorjahr)')]
-    body = []
+    body = {}
     coverage = {}
     labels = {'Geldpolitik': '2J-Rendite (%)', 'Inflation': 'Inflation YoY (%)',
               'Arbeitsmarkt': 'Arbeitslosenquote (%)', 'PMI': 'PMI (Index)', 'GDP': 'BIP YoY (%)'}
@@ -270,6 +298,13 @@ def render_overview(ui, overview, rows, base, quote):
                 state = 'fx-provisional' if provisional else 'fx-verified'
                 status = 'Amtlich vorläufig' if provisional else 'Geprüft'
                 marker = '<span class="fx-provisional"> vorl.</span>' if provisional else ''
+                if row.get('Letzter Abruf') == 'Fehlgeschlagen; letzter geprüfter Wert':
+                    note = ("Leitzinsprüfung fehlgeschlagen" if factor == "Geldpolitik"
+                            and str(row.get("Grund", "")).startswith("Leitzinsprüfung fehlgeschlagen.")
+                            else "Abruf fehlgeschlagen")
+                    marker += f'<span class="fx-provisional"> · {note}</span>'
+                    status = 'Letzter geprüfter Wert'
+                    state = 'fx-provisional'
                 content = (escape(number) + marker + '<small class="' + state + '">'
                            + escape(period) + '<span class="fx-sr-only"> · ' + status + '</span></small>')
             facts.append('<div><dt>' + escape(labels[factor]) + '</dt><dd>' + content + '</dd></div>')
@@ -278,16 +313,21 @@ def render_overview(ui, overview, rows, base, quote):
                    + ' · ' + escape(item['Faktoren']) + ' Faktoren</small></h4>')
         primary = ('<div class="fx-record-primary"><span>CORE-Abdeckung</span><strong>'
                    + escape(item['Gewichtete CORE-Abdeckung']) + '</strong></div>')
-        body.append('<article class="fx-record' + selected + '"><header>' + heading + primary
+        body[currency] = ('<article class="fx-record' + selected + '"><header>' + heading + primary
                     + '</header><dl class="fx-record-facts">' + ''.join(facts) + '</dl></article>')
     reasons = []
-    for currency in (base, quote):
+    pair = list(dict.fromkeys((base, quote)))
+    for currency in pair:
         missing = [row['Faktor'] for row in rows if row['Währung'] == currency and row['Status'] != 'Verfügbar']
         reasons.append(f'<p><strong>{escape(currency)}</strong> {escape(", ".join(missing) or "Vollständig geprüft")}</p>')
     complete = base != quote and coverage.get(base) == coverage.get(quote) == '100%'
-    pair_label = 'Daten vollständig' if complete else 'Signal gesperrt'
+    pair_label = ('Zwei Währungen wählen' if base == quote else
+                  'Daten vollständig' if complete else 'Signal gesperrt')
+    remaining = [markup for code, markup in body.items() if code not in pair]
     records = ('<section class="fx-record-list fx-overview" aria-label="Fundamentaldaten">'
-               + ''.join(body) + '</section>')
+               + ''.join(body.get(code, '') for code in pair)
+               + (f'<details class="fx-remaining"><summary>Weitere Währungen ({len(remaining)})</summary>'
+                  + ''.join(remaining) + '</details>' if remaining else '') + '</section>')
     ui.markdown('<div class="fx-summary"><div><label>Geprüfte Faktoren</label>'
                 f'<strong class="fx-good">{available}<small> / 40</small></strong></div>'
                 f'<div><label>Gesperrte Faktoren</label><strong class="fx-amber">{40 - available}</strong></div>'
@@ -298,9 +338,9 @@ def render_overview(ui, overview, rows, base, quote):
                 '<aside class="fx-pair"><div class="fx-eyebrow">Paaranalyse</div>'
                 f'<div class="fx-pair-title">{escape(base)} <span>/</span> {escape(quote)}</div>'
                 f'<div class="fx-pair-state {"fx-complete" if complete else ""}">{pair_label}</div>'
-                f'<p>{escape(base)} · {escape(coverage.get(base, "—"))} Abdeckung</p>'
-                f'<p>{escape(quote)} · {escape(coverage.get(quote, "—"))} Abdeckung</p>'
-                '<hr><div class="fx-eyebrow">Faktorenstatus</div>' + ''.join(reasons)
+                + ''.join(f'<p>{escape(code)} · {escape(coverage.get(code, "—"))} Abdeckung</p>'
+                          for code in pair)
+                + '<hr><div class="fx-eyebrow">Fehlende Faktoren</div>' + ''.join(reasons)
                 + '<p class="fx-note">Währungen in der Seitenleiste wählen. Signal und Divergenz stehen in der Paaranalyse.</p></aside></div>',
                 unsafe_allow_html=True)
 
@@ -741,6 +781,14 @@ h1 {
 .fx-record-facts dd { font-size:.78rem; line-height:1.65; margin:0; overflow-wrap:anywhere; }
 .fx-record .fx-table-status { white-space:normal; }
 @media(max-width:640px) { .fx-record { padding:18px 0; } .fx-record-facts { gap:12px; } }
+.fx-macro-pair header, .fx-releases header {
+    display:grid; grid-template-columns:minmax(0,1.15fr) minmax(0,1fr); gap:12px;
+}
+.fx-releases .fx-record-primary strong { font-size:1rem; }
+.fx-macro-pair .fx-record-facts { grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
+.fx-macro-pair .fx-record-primary strong { font-size:.88rem; }
+.fx-macro-pair dd small { display:block; font-size:.72rem; color:var(--fx-muted); }
+.fx-macro-pair .fx-record-facts dd { font-size:1.04rem; font-variant-numeric:tabular-nums; }
 .fx-overview .fx-record-facts { grid-template-columns:repeat(auto-fit,minmax(min(100%,110px),1fr)); gap:16px; }
 .fx-overview dd { font-size:1rem; font-variant-numeric:tabular-nums; }
 .fx-overview dd small { display:block; font-size:.65rem; line-height:1.6; color:var(--fx-muted); }
@@ -755,8 +803,18 @@ h1 {
 .fx-row-details { min-width:0; width:100%; display:grid; grid-template-columns:180px minmax(0,1fr); gap:0 24px; font-size:.78rem; }
 .fx-row-details dt,.fx-row-details dd { margin:0; padding:12px 0; border-bottom:1px solid var(--fx-line); line-height:1.7; overflow-wrap:anywhere; white-space:pre-wrap; }
 .fx-row-details dt { color:var(--fx-muted); font-weight:400; }
-.fx-workspace { grid-template-columns:minmax(0,1fr); }
-.fx-pair { border-left:0; border-top:1px solid var(--fx-line); padding:20px 0 0; }
+.fx-workspace > section { min-width:0; }
+.fx-remaining summary { cursor:pointer; padding:15px 0; font-size:.85rem; font-weight:500; }
+.fx-remaining summary:hover { text-decoration:underline; }
+.fx-overview .fx-record h4 { flex:0 1 auto; padding:0!important; }
+.fx-overview .fx-record header { gap:8px 12px; }
+.fx-overview .fx-record-facts dt { font-size:.72rem; }
+.fx-overview .fx-record-facts dd small { font-size:.72rem; }
+.fx-record h4 > div { margin-right:0!important; }
+@media(max-width:640px) {
+    .fx-workspace { gap:12px; }
+    .fx-overview .fx-record-facts { gap:10px 14px; }
+}
 .fx-pair-title { margin:12px 0; }
 [data-testid="stSidebar"] .fx-row-details { grid-template-columns:minmax(0,1fr); }
 @media(max-width:640px) {

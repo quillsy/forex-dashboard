@@ -49,7 +49,7 @@ class SnapshotIntegrationTests(unittest.TestCase):
                  patch('shared_snapshot.current_shared_directory', return_value=old) as pointer, \
                  patch('shared_snapshot.refresh_shared_snapshot', return_value={'outcome': 'UPDATED'}) as refresh:
                 self.assertEqual(ns['prepare_live_snapshot'](), {'outcome': 'UPDATED'})
-                refresh.assert_called_once_with()
+                refresh.assert_called_once_with(root=live_data.runtime_directory())
                 pointer.return_value = new
                 exec(compile(ast.Module(body=[policy_assignment], type_ignores=[]), '<policy-path>', 'exec'), ns)
                 self.assertEqual(json.loads(Path(ns['POLICY_RATES_CACHE_FILE']).read_text())['batch'], 'old')
@@ -84,16 +84,33 @@ class SnapshotIntegrationTests(unittest.TestCase):
                 self.assertEqual(ns['prepare_live_snapshot'](), {'outcome': 'DISABLED'})
                 refresh.assert_not_called(); pin.assert_not_called()
 
+    def test_pinned_input_reused_until_rerun_with_new_clock_and_detached_results(self):
+        obs = dict(source='Fixture', value=1.0, date=NOW.date().isoformat(), needs_hourly_check=True)
+        record = live_data.build_record('Inflation', 1, obs, 'FRESH', NOW.isoformat())
+        dataset = dict(currencies={'CAD': {'Inflation': record}}, completed_at=NOW.isoformat())
+        with patch.dict(os.environ, {'FX_COLLECTOR': '0'}), \
+                patch.object(live_data, 'selected_live_directory', return_value=Path('test-generation')), \
+                patch.object(live_data, 'load', return_value=dataset) as load:
+            live_data.pin_render_directory()
+            first = live_data.details('CAD', now=NOW)
+            self.assertEqual(first['Inflation'], 1)
+            first['_observations']['Inflation']['value'] = 999
+            expired = live_data.details('CAD', now=NOW + timedelta(hours=1))
+            self.assertIsNone(expired['Inflation'])
+            self.assertEqual(expired['_observations']['Inflation']['value'], 1)
+            load.assert_called_once()
+            live_data.pin_render_directory()
+            live_data.details('CAD', now=NOW)
+            self.assertEqual(load.call_count, 2)
+
     def test_pinned_legacy_batch_obeys_real_policy_clock_without_file_changes(self):
-        from test_shared_snapshot import fixture, NOW as CHECKED
+        from test_shared_snapshot import fixture, policy_fixture, eur_bond_fixture, NOW as CHECKED
         docs = fixture(CHECKED)
         verified = CHECKED - timedelta(minutes=50)
-        observation = {'policy_rate': 2.0, 'yield_2y': 2.2, 'date': CHECKED.date().isoformat(),
-                       'source': 'Official test fixture', 'frequency': 'daily', 'unit': 'percent per annum'}
-        row = live_data.build_record('Geldpolitik', 20, observation, 'FRESH', CHECKED.isoformat())
+        row = live_data.build_record('Geldpolitik', -30., eur_bond_fixture(CHECKED), 'FRESH', CHECKED.isoformat())
         docs['live_core_data.json']['currencies']['EUR']['Geldpolitik'] = row
         docs['live_core_data.json'].update(status='PARTIAL', eligible_factors=1)
-        docs['.policy_rates_cache.json']['EUR'].update(rate=2.0, verified_at=verified.isoformat(), verification_status='🟢 VERIFIED')
+        docs['.policy_rates_cache.json']['EUR'].update(policy_fixture(verified))
         status = docs['data_collection_status.json']
         status['last_run_status'] = 'PARTIAL'
         status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)

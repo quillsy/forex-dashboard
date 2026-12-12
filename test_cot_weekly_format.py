@@ -142,6 +142,28 @@ class WeeklyFormatTests(unittest.TestCase):
         records = cot._csv_records(body, NOW, weekly=True)
         self.assertEqual([r["code"] for r in records], ["097741"])
 
+    def test_cboe_alphanumeric_identifier_does_not_invalidate_fx_week(self):
+        other = weekly_row()
+        other[0], other[3] = "VIX FUTURES - CBOE FUTURES EXCHANGE", "1170E1"
+        client = full_client()
+        client.responses[cot.WEEKLY_URL] = headerless([other] + [weekly_row(c) for c in MARKETS])
+        self.assertEqual(cot.collect_context(client, NOW, self.path)["status"], "UPDATED")
+        snapshot = cot.decode_context(self.path.read_bytes(), NOW)
+        self.assertEqual(set(snapshot["weekly_codes"]), cot.LIVE_CODES)
+        self.assertFalse(any(row["code"] == "1170E1" for row in snapshot["records"]))
+        self.assert_actual_ui(snapshot, NOW)
+
+    def test_alphanumeric_identifier_cannot_override_tracked_currency(self):
+        row = weekly_row()
+        row[3] = "1170E1"
+        with self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+            self.parse([weekly_row("JPY"), row])
+        row[0] = "OTHER MARKET"
+        for code in ("1170e1", "1170E", "1170E10", "1170É1", "117 E1", "ABCDEF"):
+            row[3] = code
+            with self.subTest(code=code), self.assertRaises(ValueError):
+                self.parse([row, weekly_row("JPY")])
+
     def test_rejects_truncated_and_variable_width_rows(self):
         cases = ([weekly_row()[:9]],
                  [weekly_row(), weekly_row("GBP")[:-1]],
@@ -199,6 +221,127 @@ class WeeklyFormatTests(unittest.TestCase):
             row[0] = "USD INDEX - ICE FUTURES U.S."
             with self.subTest(currency=currency), self.assertRaises(ValueError):
                 self.parse([row])
+
+    def test_named_rows_cannot_shift_fields_into_an_implicit_index(self):
+        row = [MARKETS["GBP"][1], MARKETS["GBP"][0], "261201", "2026-12-01", 3, 0]
+        for cells in (["extra"] + row, row[:-1], row + ["extra"]):
+            body = csv_body([cells], ANNUAL_HEADER)
+            with self.subTest(width=len(cells)), self.assertRaisesRegex(ValueError, "COT_ROW_WIDTH"):
+                cot._csv_records(body, NOW, weekly=True)
+            with self.assertRaisesRegex(ValueError, "COT_ROW_WIDTH"):
+                cot._annual(archive(body), NOW, 2026)
+
+    def test_named_market_must_match_each_currency_in_weekly_and_history(self):
+        for code, _ in MARKETS.values():
+            cells = ["OTHER MARKET", code, "261201", "2026-12-01", 3, 0]
+            body = csv_body([cells], ANNUAL_HEADER)
+            with self.subTest(code=code), self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                cot._csv_records(body, NOW, weekly=True)
+            with self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                cot._annual(archive(body), NOW, 2026)
+
+    def test_named_weekly_and_annual_cannot_silently_drop_a_tracked_market(self):
+        for code, name in MARKETS.values():
+            other = "GBP" if code == MARKETS["EUR"][0] else "EUR"
+            good = [MARKETS[other][1], MARKETS[other][0], "261201", "2026-12-01", 3, 0]
+            for bad in ("1170E1", "", "invalid"):
+                body = csv_body([good, [name, bad, "261201", "2026-12-01", 0, 0]], ANNUAL_HEADER)
+                with self.subTest(code=code, bad=bad), self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                    cot._csv_records(body, NOW, weekly=True)
+                with self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                    cot._annual(archive(body), NOW, 2026)
+
+    def test_panel_rejects_both_name_conflicts_for_all_tracked_markets(self):
+        from test_live_cot_validation import frame
+        parse = functions_namespace()["parse_live_cot_frames"]
+        columns = ("Market and Exchange Names", "Market_and_Exchange_Names")
+        for code, name in MARKETS.values():
+            data = frame(code=code, end="2026-12-01")
+            for column in columns:
+                data[column] = name
+            self.assertEqual(parse(code, [data], NOW)["status"], "VALID")
+            for column in columns:
+                with self.subTest(code=code, column=column):
+                    bad = data.copy()
+                    bad.loc[bad.index[0], column] = "OTHER MARKET"
+                    self.assertEqual(parse(code, [bad], NOW)["status"], "INVALID")
+
+    def test_panel_checks_all_present_gross_position_columns(self):
+        from test_live_cot_validation import frame, LONG, SHORT
+        parse = functions_namespace()["parse_live_cot_frames"]
+        for code, _ in MARKETS.values():
+            for field, alias in ((LONG, "NonComm_Positions_Long_All"), (SHORT, "NonComm_Positions_Short_All")):
+                data = frame(code=code, end="2026-12-01")
+                data[alias] = data[field].astype(str)
+                self.assertEqual(parse(code, [data], NOW)["status"], "VALID")
+                for bad in ("", "NaN", str(data[field].iloc[0] + 1)):
+                    with self.subTest(code=code, alias=alias, bad=bad):
+                        data.loc[data.index[0], alias] = bad
+                        self.assertEqual(parse(code, [data], NOW)["status"], "INVALID")
+
+    def test_panel_preserves_ranks_and_rejects_older_conflicts_before_windowing(self):
+        from test_live_cot_validation import frame, LONG
+        parse = functions_namespace()["parse_live_cot_frames"]
+        for code, _ in MARKETS.values():
+            nets = [(i % 23) - 13 for i in range(160)]
+            data = frame(nets, code=code, end="2026-12-01")
+            copy = data.iloc[::-1].copy()
+            result = parse(code, [copy, data], NOW)
+            self.assertEqual(result["sample_size"], 156)
+            self.assertAlmostEqual(result["percentile"], sum(v <= nets[-1] for v in nets[-156:]) * 100 / 156)
+            copy.loc[0, LONG] += 1
+            self.assertEqual(parse(code, [copy, data], NOW)["status"], "INVALID")
+            copy.loc[0, LONG] = float("nan")
+            self.assertEqual(parse(code, [copy, data], NOW)["status"], "INVALID")
+
+    def test_only_checked_calendar_dates_can_reach_an_output(self):
+        from publication_guard import validate_outputs
+        from test_cot_freshness import page, annual_table
+        import json
+        client = full_client()
+        html = page(annual_table(), annual_table(2027)) + '<script>private-marker</script>'
+        client.responses[cot.CALENDAR_URL] = html.encode()
+        self.assertEqual(cot.collect_context(client, NOW, self.path)["status"], "UPDATED")
+        data = json.loads(self.path.read_bytes())
+        self.assertNotIn("private-marker", self.path.read_text())
+        self.assertEqual(cot.parse_cftc_release_calendar(html),
+                         cot.parse_cftc_release_calendar(data["calendar_html"]))
+        target = self.path.with_name("cot_context.json")
+        target.write_text(json.dumps(data))
+        original = cot.decode_context
+        with patch("cot_context.decode_context", side_effect=lambda obj: original(obj, NOW)):
+            validate_outputs([target])
+            data["calendar_html"] = html
+            target.write_text(json.dumps(data))
+            with self.assertRaisesRegex(ValueError, "PUBLICATION_CHECK_FAILED"):
+                validate_outputs([target])
+        # A failed refresh of a legacy snapshot retains verified dates alone.
+        client.responses[cot.WEEKLY_URL] = RuntimeError("offline")
+        result = cot.collect_context(client, NOW + timedelta(hours=1), target)
+        self.assertEqual(result["reason"], "COT_WEEKLY_UNAVAILABLE")
+        self.assertNotIn("private-marker", target.read_text())
+        self.assertEqual(json.loads(target.read_text())["fetched_at"], data["fetched_at"])
+
+    def test_parser_diagnostic_uses_closed_categories_and_keeps_cooldown(self):
+        from contextlib import redirect_stdout
+        for exc, category in ((ValueError("COT_WEEKLY_COLUMNS"), "LAYOUT"),
+                              (ValueError("COT_INVALID_CONTRACT"), "IDENTITY"),
+                              (ValueError("COT_DATE_CONFLICT"), "DATE"),
+                              (ValueError("COT_INVALID_POSITION"), "POSITIONS"),
+                              (ValueError("COT_NO_LIVE_CODES"), "COVERAGE"),
+                              (ValueError("COT_INVALID_CSV private-marker"), "UNKNOWN"),
+                              (RuntimeError("private-marker"), "UNKNOWN")):
+            with self.subTest(category=category):
+                client = full_client()
+                self.path.unlink(missing_ok=True)
+                output = io.StringIO()
+                with redirect_stdout(output), patch.object(cot, "_csv_records", side_effect=exc):
+                    result = cot.collect_context(client, NOW, self.path)
+                self.assertEqual(output.getvalue().strip(), "COT weekly validation: " + category)
+                self.assertEqual(result["reason"], "COT_WEEKLY_INVALID")
+                self.assertNotIn("private-marker", self.path.read_text())
+                self.assertEqual(cot.collect_context(client, NOW, self.path)["status"], "COOLDOWN")
+                self.assertEqual(client.calls, [cot.CALENDAR_URL, cot.WEEKLY_URL])
 
     def test_named_weekly_and_annual_remain_supported_without_positional_opt_in(self):
         named = [[market, code, "261201", "2026-12-01", 0, 0]

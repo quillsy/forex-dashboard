@@ -32,8 +32,11 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
     Invalid schemas and conflicting duplicate observations fail closed.
     """
     target = min(_date(target_date), _date(now or datetime.now(timezone.utc)))
-    rows = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff"))))
-    if len(rows) < 2:
+    try:
+        rows = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff")), strict=True))
+    except csv.Error as error:
+        raise ValueError("MOF_SCHEMA_INVALID") from error
+    if len(rows) < 2 or not rows[0]:
         raise ValueError("MOF_SCHEMA_INVALID")
     metadata = [cell.strip() for cell in rows[0]]
     if not metadata[0].startswith("Interest Rate (") or "(Unit : %)" not in metadata:
@@ -44,8 +47,13 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
     index = header.index("2Y")
     observations = {}
     for row in rows[2:]:
-        if not row or not re.fullmatch(r"\d{4}/\d{1,2}/\d{1,2}", row[0].strip()):
-            # The published file has blank lines and a cache-help footer.
+        if not row or not any(cell.strip() for cell in row):
+            continue
+        if not re.fullmatch(r"[0-9]{4}/[0-9]{1,2}/[0-9]{1,2}", row[0].strip()):
+            # Only text-only footers may be skipped. A damaged observation
+            # must not silently make an older yield look newly verified.
+            if any(cell.strip() for cell in row[1:]) or re.match(r"[0-9]", row[0].strip()):
+                raise ValueError("MOF_OBSERVATION_INVALID")
             continue
         year, month, day = map(int, row[0].strip().split("/"))
         observed = date(year, month, day)
@@ -57,6 +65,8 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         if raw in {"", "-", "--"}:
             value = None
         else:
+            if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw):
+                raise ValueError("MOF_OBSERVATION_INVALID")
             value = float(raw)
             if not math.isfinite(value) or not -5 <= value <= 30:
                 raise ValueError("MOF_OBSERVATION_INVALID")
@@ -96,6 +106,48 @@ TREASURY_TEXTVIEW_URL = 'https://home.treasury.gov/resource-center/data-chart-ce
 TREASURY_SOURCE = 'US Treasury nominal 2Y constant maturity'
 
 
+def _treasury_value(text):
+    # float() alone silently accepts corrupted numbers such as "4.7_4".
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', (text or '').strip()):
+        raise ValueError('TREASURY_OBSERVATION_INVALID')
+    value = float(text)
+    if not math.isfinite(value) or not 0 <= value <= 30:
+        raise ValueError('TREASURY_OBSERVATION_INVALID')
+    return value
+
+
+def _treasury_sortable_header(table, requested_month):
+    """Check the monthly caption, visible labels and sort keys together."""
+    months = ('January February March April May June July August September '
+              'October November December').split()
+    month = int(requested_month[4:])
+    captions = table.find_all('caption', recursive=False)
+    if not 1 <= month <= 12 or len(captions) != 1:
+        raise ValueError('TREASURY_MONTH_INVALID')
+    expected = f'Daily Treasury Par Yield Curve Rates - {months[month-1]} {requested_month[:4]}'
+    if captions[0].get_text(' ', strip=True) != expected:
+        raise ValueError('TREASURY_NOMINAL_TABLE_REQUIRED')
+    heads = table.select('thead > tr')
+    if len(heads) != 1 or table.find('tr') is not heads[0]:
+        raise ValueError('TREASURY_TABLE_ROW_INVALID')
+    labels = []
+    for cell in heads[0].find_all(['th', 'td'], recursive=False):
+        buttons = cell.find_all('button', recursive=False)
+        if cell.name != 'th' or len(buttons) != 1:
+            raise ValueError('TREASURY_TABLE_ROW_INVALID')
+        key = buttons[0].get('data-dfu-sort-key')
+        for indicator in buttons[0].select('span.dfu-textview__table-sort-indicator[aria-hidden="true"]'):
+            if indicator.get_text(strip=True) not in ('↑', '↓', '↕'):
+                raise ValueError('TREASURY_TABLE_ROW_INVALID')
+            indicator.decompose()
+        # Treasury spells out this one short tenor only in the sort key.
+        label = '1.5 Mo' if key == '1.5 Month' else key
+        if not label or cell.get_text(' ', strip=True) != label or label in labels:
+            raise ValueError('TREASURY_TABLE_ROW_INVALID')
+        labels.append(label)
+    return labels
+
+
 def parse_treasury_textview_2y(html_text, target_date, month, now=None):
     """Read only the official nominal par-CMT table and its exact 2 Yr column.
 
@@ -110,6 +162,10 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
     soup = BeautifulSoup(html_text, 'html.parser')
     matches = []
     for table in soup.find_all('table'):
+        if table.has_attr('data-dfu-textview-table'):
+            labels = _treasury_sortable_header(table, requested_month)
+            matches.append((table.find_all('tr'), [(0, labels)]))
+            continue
         heading = table.find_previous(re.compile(r'^h[1-6]$'))
         if heading is None or heading.get_text(' ', strip=True) != 'Daily Treasury Par Yield Curve Rates':
             continue
@@ -126,7 +182,7 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
         raise ValueError('TREASURY_NOMINAL_TABLE_REQUIRED')
     rows, headers = matches[0]
     header_at, labels = headers[0]
-    if labels[0] != 'Date' or labels.count('2 Yr') != 1:
+    if not labels or labels[0] != 'Date' or labels.count('2 Yr') != 1:
         raise ValueError('TREASURY_2YEAR_REQUIRED')
     index = labels.index('2 Yr')
     observations = {}
@@ -145,13 +201,7 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
         if observed.strftime('%Y%m') != requested_month:
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
         raw_value = cells[index].get_text(' ', strip=True)
-        try:
-            value = float(raw_value)
-        except ValueError:
-            raise ValueError('TREASURY_OBSERVATION_INVALID') from None
-        if not math.isfinite(value) or not 0 <= value <= 30:
-            raise ValueError('TREASURY_OBSERVATION_INVALID')
-        observations[observed] = value
+        observations[observed] = _treasury_value(raw_value)
     eligible = {day: value for day, value in observations.items() if day <= target}
     if not eligible:
         return None
@@ -219,13 +269,7 @@ def parse_treasury_2y(xml_text, target_date, now=None):
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
         if node.get('{'+ns['m']+'}null') in ('true', '1') or node.get('{'+ns['m']+'}type') != 'Edm.Double':
             raise ValueError('TREASURY_OBSERVATION_UNAVAILABLE')
-        try:
-            value = float(node.text)
-        except (ValueError, TypeError):
-            raise ValueError('TREASURY_OBSERVATION_INVALID') from None
-        if not math.isfinite(value) or not 0 <= value <= 30:
-            raise ValueError('TREASURY_OBSERVATION_INVALID')
-        observations[observed] = value
+        observations[observed] = _treasury_value(node.text)
     eligible = {day: value for day,value in observations.items() if day <= target}
     if not eligible:
         return None

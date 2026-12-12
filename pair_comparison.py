@@ -1,0 +1,226 @@
+"""Descriptive comparisons, always independent of scores, weights and pair gates."""
+from calendar import monthrange
+from datetime import date
+from decimal import Decimal
+from html import escape
+from typing import NamedTuple
+
+import live_data as live
+from release_calendar import SERIES, BERLIN
+from official_yields import TREASURY_TEXTVIEW_URL, TREASURY_XML_URL, TREASURY_SOURCE
+from shared_snapshot import FRONTIER_SERIES
+
+# Explicit measurement identity. Previously unknown instruments stay unavailable.
+CONTRACTS = {key: value[:2] for key, value in SERIES.items()}
+CONTRACTS.update(FRONTIER_SERIES)
+CONTRACTS.update({
+    ("CHF", "Inflation"): ("BFS", "BFS:HICP:CH:_T:M:RCH_A"),
+    ("CHF", "GDP"): ("Eurostat", "namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.CH"),
+    ("JPY", "GDP"): ("Cabinet Office ESRI", "ESRI:GDP:Expenditure:Real:SA:2020:YoY"),
+    ("USD", "Geldpolitik"): (TREASURY_SOURCE, "BC_2YEAR (FRED equivalent DGS2)"),
+    ("EUR", "Geldpolitik"): ("Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)", None),
+    ("JPY", "Geldpolitik"): ("Japan MOF 2Y constant maturity", None),
+})
+LABELS = {
+    "Inflation": "Inflation zum Vorjahr",
+    "Arbeitsmarkt": "Arbeitslosenquote",
+    "GDP": "Reales BIP zum Vorjahresquartal",
+    "Geldpolitik": "Staatsanleihen · 2 Jahre",
+}
+
+
+class Reading(NamedTuple):
+    value: Decimal
+    period: str
+    measure: str
+    provisional: bool
+
+
+def _period(code, factor, obs):
+    day = date.fromisoformat(obs["date"])
+    frequency = obs["frequency"]
+    last = monthrange(day.year, day.month)[1]
+    if factor == "Geldpolitik":
+        if frequency == "daily" and obs.get("reference_period") in (None, day.isoformat()):
+            return day.isoformat()
+        return None
+    if factor == "Arbeitsmarkt" and code == "GBP":
+        year, month = divmod(day.year * 12 + day.month - 3, 12)
+        start = date(year, month + 1, 1)
+        if (frequency == "rolling_three_month_monthly_release" and day.day == last
+                and obs.get("reference_period") == f"{start}/{day}"):
+            return f"{start:%Y-%m} – {day:%Y-%m}"
+        return None
+    quarterly = factor == "GDP" or code == "NZD" or (code == "CHF" and factor == "Arbeitsmarkt")
+    if quarterly:
+        if frequency not in ("Q", "quarterly") or day.month % 3 or day.day != last:
+            return None
+        period = f"{day.year}-Q{day.month // 3}"
+    else:
+        if frequency not in ("M", "monthly") or day.day not in (1, last):
+            return None
+        period = day.strftime("%Y-%m")
+    published_period = obs.get("reference_period")
+    if code == "USD" and factor == "Arbeitsmarkt" and published_period is None:
+        published_period = obs.get("bls_release_period")
+    return period if published_period == period else None
+
+
+def _measure(code, factor, obs):
+    adjustment = obs.get("seasonal_adjustment")
+    unit = obs.get("unit")
+    if factor == "Geldpolitik" and unit == "percent per annum":
+        return {"EUR": "Bundesanleihe", "JPY": "JGB", "USD": "Treasury"}[code]
+    if factor == "Inflation" and unit in ("annual percent change", "percent_yoy") and adjustment in ("NSA", "unadjusted"):
+        return "HVPI" if code in ("EUR", "CHF") else "VPI"
+    if factor == "GDP" and code == "USD":
+        # BEA annualizes the real levels. The published transformation here
+        # compares Q to Q-4 and must never be replaced by annualized QoQ.
+        if (unit == "percent YoY" and adjustment == "SAAR"
+                and obs.get("transformation") ==
+                "Same-vintage real SAAR level / same quarter previous year - 1"):
+            return "saisonbereinigt · Basis SAAR"
+        return None
+    if factor == "GDP" and unit in ("real GDP YoY percent", "percent YoY", "CLV_PCH_SM", "percent year-on-year"):
+        if adjustment in ("SA", "SCA"):
+            return "saisonbereinigt" if adjustment == "SA" else "saison- und kalenderbereinigt"
+    if factor == "Arbeitsmarkt" and adjustment == "SA" and unit in (
+            "PC_ACT", "percent labour force age 16+", "percent of labour force", "percent of labour force age 15+"):
+        return "saisonbereinigt"
+    return None
+
+
+def _matches_link(code, factor, obs):
+    # The normalized public link must belong to this particular time series.
+    url = live.public_observation(obs).get("source_url")
+    if not url:
+        return False
+    if factor == "Geldpolitik":
+        if code == "USD":
+            return url == {TREASURY_SOURCE: TREASURY_XML_URL + "?data=daily_treasury_yield_curve",
+                           TREASURY_SOURCE + " (TextView)": TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve"}.get(obs.get("source"))
+        return url.startswith({"EUR": "https://api.statistiken.bundesbank.de/rest/data/BBSSY/",
+                               "JPY": "https://www.mof.go.jp/"}[code])
+    if code == "CAD":
+        return url.endswith("?pid=" + live.STATCAN_PRODUCTS[factor][1])
+    if code == "AUD":
+        return url.endswith("/" + obs["series_id"].replace(":", "/"))
+    if code == "USD":
+        return (url.endswith("/Section1All_xls.xlsx") if factor == "GDP"
+                else url == "https://fred.stlouisfed.org/series/" + obs["series_id"])
+    if code == "EUR" or (code == "CHF" and factor == "GDP"):
+        return url.endswith("/" + obs["series_id"].split(":")[0])
+    if code == "GBP":
+        series = {"Inflation": "d7g7/mm23", "Arbeitsmarkt": "mgsx/lms"}.get(factor, obs["series_id"].lower())
+        return ("/timeseries/" + series) in url
+    if code == "JPY":
+        return {"GDP": "esri.cao.go.jp/", "Arbeitsmarkt": "statInfId=000031831358",
+                "Inflation": "statdisp_id=0004052037"}[factor] in url
+    if code == "NZD":
+        return ("/information-releases/" + {"GDP": "gross-domestic-product-", "Arbeitsmarkt":
+                "labour-market-statistics-", "Inflation": "consumers-price-index-"}[factor]) in url
+    return code == "CHF" and url.startswith("https://dam-api.bfs.admin.ch/" if factor == "Inflation"
+                                            else "https://opendata.swiss/")
+
+
+def observation_reading(code, factor, obs, completed):
+    """Check a single instrument independently of the comparison and its stricter pair gates."""
+    try:
+        source, series = CONTRACTS[code, factor]
+        if code == "USD" and factor == "Geldpolitik" and obs.get("source") == TREASURY_SOURCE + " (TextView)":
+            source = TREASURY_SOURCE + " (TextView)"
+        allowed = series if isinstance(series, tuple) else (series,)
+        if (obs.get("source") != source or obs.get("series_id") not in allowed
+                or not _matches_link(code, factor, obs)
+                or any(not live.timestamp(obs[key]) <= completed for key in ("checked_at", "published_at")
+                       if obs.get(key) is not None)):
+            return None
+        measure, period = _measure(code, factor, obs), _period(code, factor, obs)
+        value = obs["yield_2y" if factor == "Geldpolitik" else "value"]
+        if not measure or not period or type(value) not in (int, float) or live.number(value) is None:
+            return None
+        return Reading(Decimal(str(value)), period, measure, live._provisional(obs))
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def _reading(code, factor, batch, completed, now):
+    try:
+        record = batch["currencies"][code][factor]
+        if ((code, factor) not in CONTRACTS or live.publication_hold(code, factor)
+                or record.get("last_error") or not live.eligible(record, now, factor, code)[0]
+                or live.current_freshness(record, now, factor) not in ("FRESH", "AGING")
+                or not live.timestamp(record["checked_at"]) <= completed):
+            return None
+        return observation_reading(code, factor, record["observation"], completed)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def comparison(batch, base, quote, now):
+    """Return no trade recommendation, historical substitute or blended snapshot."""
+    try:
+        completed = live.timestamp(batch["completed_at"])
+        if (base == quote or base not in live.CURRENCIES or quote not in live.CURRENCIES
+                or batch["model_version"] != live.MODEL or batch["status"] not in ("PARTIAL", "SUCCESS")
+                or not live.timestamp(batch["last_attempt_at"]) <= completed <= now
+                or type(batch["eligible_factors"]) is not int or not 1 <= batch["eligible_factors"] <= 40
+                or (batch["status"] == "SUCCESS") != (batch["eligible_factors"] == 40)
+                or set(batch["currencies"]) != set(live.CURRENCIES)):
+            return None, []
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        return None, []
+    rows = []
+    for factor, label in LABELS.items():
+        left, right = (_reading(c, factor, batch, completed, now) for c in (base, quote))
+        delta = None
+        if not left or not right:
+            reason = "Daten fehlen"
+        elif left.period != right.period:
+            reason = "Andere Zeiträume"
+        elif factor == "Arbeitsmarkt":
+            reason = "Nationale Definitionen"
+        elif factor == "Geldpolitik" and "EUR" in (base, quote):
+            reason = "Andere Renditebasis"
+        elif factor != "Geldpolitik" and left.measure != right.measure:
+            reason = "Andere Messbasis"
+        else:
+            delta = left.value - right.value
+            reason = ""
+        rows.append((label, left, right, delta, reason))
+    return completed, rows
+
+
+def _decimal(value, signed=False):
+    text = format(value, "+.3f" if signed else ".3f").replace(".", ",")
+    return text[:-1] if text.endswith("0") else text
+
+
+def render_pair_comparison(ui, base, quote):
+    completed, rows = comparison(live.load(), base, quote, live.now_utc())
+    if not rows or not any(left or right for _, left, right, _, _ in rows):
+        return
+    ui.subheader("Makrodaten im Vergleich")
+    ui.caption(f"Datenlauf {completed.astimezone(BERLIN):%d.%m.%Y um %H:%M} Uhr · Berlin. "
+               f"Differenz in Prozentpunkten für {base} minus {quote}, vor Rundung berechnet. "
+               "Nur gleich abgegrenzte Werte werden verrechnet. Kein Handelssignal.")
+    def cell(code, reading):
+        if not reading:
+            content = '—<small>Kein geprüfter Wert für den Vergleich</small>'
+        else:
+            marker = ' · vorläufig' if reading.provisional else ''
+            content = (f'{_decimal(reading.value)} %<small>{escape(reading.period)}{marker}</small>'
+                       f'<small>{escape(reading.measure)}</small>')
+        return f'<div><dt>{code}</dt><dd>{content}</dd></div>'
+    cards = []
+    for label, left, right, delta, reason in rows:
+        result = escape(reason)
+        if delta is not None:
+            result = _decimal(delta, True) + ' Pp.'
+            if left.provisional or right.provisional:
+                result += ' · vorläufig'
+        cards.append(f'<article class="fx-record"><header><h4>{label}</h4>'
+                     f'<div class="fx-record-primary"><span>Differenz</span><strong>{result}</strong></div></header>'
+                     f'<dl class="fx-record-facts">{cell(base, left)}{cell(quote, right)}</dl></article>')
+    ui.markdown('<section class="fx-record-list fx-macro-pair" aria-label="Makrodaten im Vergleich">'
+                + ''.join(cards) + '</section>', unsafe_allow_html=True)

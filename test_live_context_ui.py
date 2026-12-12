@@ -24,8 +24,21 @@ class LiveContextTests(unittest.TestCase):
         ns['get_tiingo_prices'].assert_not_called()
     def test_historical_vix_reader_is_retained(self):
         ns=load_functions();ns['use_live_core_cache']=lambda *a:False
-        ns['FRED_KEY']='unused';ns['get_fred_data_historical']=Mock(return_value=(21.5,None,True))
-        self.assertEqual(ns['get_vix_value']('2024-01-01'),21.5)
+        ns['FRED_KEY']='unused';ns['get_fred_data_historical']=Mock(return_value=(21.5,"2024-01-03",True))
+        self.assertEqual(ns['get_vix_value']('2024-01-03'),21.5)
+
+    def test_no_historical_vix_substitutes_or_future_values(self):
+        ns=load_functions()
+        ns.update(use_live_core_cache=lambda *a:False,FRED_KEY="unused",get_fred_data=Mock(),
+                  get_tiingo_prices=Mock(),get_apifreaks_prices=Mock())
+        for data in ((21.0,"2024-01-02",True),(21.0,"2024-01-04",True),(21.0,None,True),
+                     (21.0,"2024-01-03",False),(float("inf"),"2024-01-03",True),(None,None,False)):
+            ns["get_fred_data_historical"]=Mock(return_value=data)
+            self.assertIsNone(ns["get_vix_value"]("2024-01-03"))
+            self.assertIn("Unbekannt",ns["detect_market_regime"]("USD","2024-01-03"))
+        for name in ("get_tiingo_prices","get_apifreaks_prices","get_fred_data"):
+            ns[name].assert_not_called()
+
     def test_both_actual_ui_regime_branches_handle_missing_vix(self):
         for name in ('global_regime','current_regime'):
             branches=[n for n in ast.walk(TREE) if isinstance(n,ast.If) and n.body and isinstance(n.body[0],ast.Assign)
@@ -132,7 +145,8 @@ class LiveContextTests(unittest.TestCase):
     def test_manual_policy_plot_has_local_warning_title_and_source(self):
         ns, figure, bar, ui = self.policy_chart(manual=True)
         self.assertTrue(ns['manual_policy_display'])
-        self.assertIn('manuell', ui.warning.call_args.args[0])
+        self.assertIn('Manuelle Leitzinsen im Diagramm für USD.', ui.warning.call_args.args[0])
+        self.assertNotIn('JPY', ui.warning.call_args.args[0])
         self.assertIn('manuelle Werte', figure.update_layout.call_args.kwargs['title'])
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['MANUAL OVERRIDE', 'UNAVAILABLE'])
         self.assertNotIn('Quelle', bar.call_args.kwargs['hovertemplate'])

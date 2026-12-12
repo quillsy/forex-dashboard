@@ -132,6 +132,27 @@ PUBLIC_RIGHTS_HOLDS = {
         "2J-Rendite: öffentliche Weiterverwendung der CanDeal/BoC-Reihe nicht geklärt",
 }
 
+
+def publication_hold(currency, factor):
+    """Source restrictions applied before collector I/O and at snapshot import."""
+    if factor == "PMI":
+        if currency in ("CHF", "NZD"):
+            return "PMI: Nutzungsfreigabe für beide Original-Erhebungen noch nicht nachgewiesen"
+        return "PMI: Anbieterfreigabe für automatisierten Abruf und öffentliche Nutzung fehlt"
+    return PUBLIC_RIGHTS_HOLDS.get((currency, factor))
+
+
+def held_pmi_payload(currency, record):
+    """Blocked placeholders may carry a reason and frequency, never a PMI value."""
+    if not publication_hold(currency, "PMI") or not isinstance(record, dict):
+        return False
+    observation = record.get("observation", {})
+    return (record.get("validation") == "VALID" or record.get("score") is not None
+            or not isinstance(observation, dict)
+            or observation.get("frequency") not in (None, "monthly")
+            or any(value is not None and key != "frequency" for key, value in observation.items()))
+
+
 KNOWN_RELEASES[("CHF", "Inflation")] = {
     "period_start": "2026-08-01", "label": "2026-08 (HICP/HVPI)",
     "published_at": "2026-09-03T06:30:00+00:00",
@@ -183,3 +204,39 @@ def scheduled_releases(currency, factor):
     """Return every confirmed transition without discarding earlier floors."""
     first = SCHEDULED_RELEASES.get((currency, factor))
     return (first, *first.get("following_releases", ())) if first else ()
+
+
+# The calendar's visible Europe/Luxembourg day headings and HTML data-date
+# agree. The hidden accessibility text can be one day earlier. These dates
+# concern the general releases, not guaranteed EA21 API arrival timestamps.
+# Unlike scheduled_releases, they ONLY prevent stale months after the date.
+# The 17 December HICP publication concerns November again, not a new month.
+_EUROSTAT_DECEMBER = "https://ec.europa.eu/eurostat/news/release-calendar?start=1795993200000&type=listWeek"
+_EUROSTAT_JANUARY = "https://ec.europa.eu/eurostat/news/release-calendar?start=1799017200000&type=listWeek"
+
+
+def _month_floor(previous, minimum, local_day, calendar_url):
+    from datetime import datetime, timezone
+    from zoneinfo import ZoneInfo
+
+    start = datetime.fromisoformat(local_day).replace(tzinfo=ZoneInfo("Europe/Luxembourg"))
+    return {"previous_period": previous, "minimum_period_start": minimum + "-01",
+            "release_date_known": local_day, "due_at": start.astimezone(timezone.utc).isoformat(),
+            "next_due_precision": "date_only_start_of_EU_day", "source": calendar_url}
+
+
+EUROSTAT_PERIOD_FLOORS = {
+    ("EUR", "Inflation"): (
+        _month_floor("2026-10", "2026-11", "2026-12-01", _EUROSTAT_DECEMBER),
+        _month_floor("2026-11", "2026-12", "2027-01-06", _EUROSTAT_JANUARY),
+    ),
+    ("EUR", "Arbeitsmarkt"): (
+        _month_floor("2026-09", "2026-10", "2026-12-02", _EUROSTAT_DECEMBER),
+        _month_floor("2026-10", "2026-11", "2027-01-07", _EUROSTAT_JANUARY),
+    ),
+}
+
+
+def eurostat_period_floors(currency, factor):
+    """Conservative month transitions, ordered from earliest to latest."""
+    return EUROSTAT_PERIOD_FLOORS.get((currency, factor), ())

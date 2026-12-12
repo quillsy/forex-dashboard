@@ -1,11 +1,12 @@
 import os
+import re
 import io
 import time
 import itertools
 import streamlit as st
 import pandas as pd
 import numpy as np
-from provider_transport import transport as requests
+from provider_transport import load_dashboard_environment, transport as requests
 import live_data
 from pathlib import Path
 from research_panel import render_research_panel, render_archive_summary
@@ -16,11 +17,8 @@ from ec_industry_research import render_ec_industry
 from datetime import datetime, timedelta
 import plotly.express as px
 import plotly.graph_objects as go
-from dotenv import load_dotenv
 
-# ----------------- Load Environment Variables -----------------
-if os.environ.get("FX_FALLBACK_MODE") != "1":
-    load_dotenv()
+load_dashboard_environment(Path(__file__).resolve().parent)
 
 CURRENT_MODEL_VERSION = "CORE_V2_8_2026_09"
 
@@ -48,9 +46,9 @@ import json
 def prepare_live_snapshot():
     if os.environ.get("FX_COLLECTOR") == "1" or getattr(st, "_mock_mode", False):
         return {"outcome": "DISABLED"}
-    from shared_snapshot import refresh_shared_snapshot
+    from shared_snapshot import display_poll
     live_data.clear_render_directory()
-    result = refresh_shared_snapshot()
+    result = display_poll.poll()
     live_data.pin_render_directory()
     return result
 
@@ -90,52 +88,9 @@ def find_current_rate_episode_start(observations, current_rate, default_effectiv
     # A truncated constant history cannot establish when this episode began.
     return default_effective_date
 
-POLICY_RATE_DEFINITIONS = {
-    "USD": {
-        "instrument": "Federal Funds Target Range (Lower Bound)",
-        "central_bank": "Federal Reserve"
-    },
-    "EUR": {
-        "instrument": "ECB Deposit Facility Rate",
-        "central_bank": "European Central Bank"
-    },
-    "GBP": {
-        "instrument": "Bank of England Official Bank Rate",
-        "central_bank": "Bank of England"
-    },
-    "CAD": {
-        "instrument": "Target for the Overnight Rate",
-        "central_bank": "Bank of Canada"
-    },
-    "CHF": {
-        "instrument": "SNB Policy Rate",
-        "central_bank": "Swiss National Bank"
-    },
-    "AUD": {
-        "instrument": "Cash Rate Target",
-        "central_bank": "Reserve Bank of Australia"
-    },
-    "NZD": {
-        "instrument": "Official Cash Rate (OCR)",
-        "central_bank": "Reserve Bank of New Zealand"
-    },
-    "JPY": {
-        "instrument": "Short-Term Policy Interest Rate",
-        "central_bank": "Bank of Japan"
-    }
-}
-
-POLICY_VERIFICATION_MAX_AGE_DAYS = 7
-POLICY_OFFICIAL_HOSTS = {
-    "USD": {"api.stlouisfed.org", "fred.stlouisfed.org", "www.federalreserve.gov"},
-    "EUR": {"data-api.ecb.europa.eu", "www.ecb.europa.eu"},
-    "GBP": {"www.bankofengland.co.uk"},
-    "JPY": {"www.boj.or.jp"},
-    "CHF": {"data.snb.ch", "www.snb.ch"},
-    "CAD": {"www.bankofcanada.ca"},
-    "AUD": {"www.rba.gov.au"},
-    "NZD": {"www.rbnz.govt.nz"},
-}
+POLICY_RATE_DEFINITIONS = live_data.POLICY_RATE_DEFINITIONS
+POLICY_VERIFICATION_MAX_AGE_DAYS = live_data.POLICY_VERIFICATION_MAX_AGE_DAYS
+POLICY_OFFICIAL_HOSTS = live_data.POLICY_OFFICIAL_HOSTS
 
 
 def _policy_now():
@@ -151,6 +106,8 @@ def _policy_date(value):
     if re.fullmatch(r"\d{4}(?:-\d{2})?", value):
         return None  # A month/year cannot establish an exact effective date.
     try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            return datetime.fromisoformat(value).date().isoformat()
         if re.fullmatch(r"\d{2}\.\d{2}\.\d{4}", value):
             return datetime.strptime(value, "%d.%m.%Y").strftime("%Y-%m-%d")
         parsed = pd.to_datetime(value.replace("Sept.", "Sep").replace("Jun.", "Jun"), utc=True)
@@ -248,6 +205,11 @@ def _policy_history_evidence(currency, url, observations):
     records.sort()
     if not records:
         raise ValueError("EMPTY_POLICY_HISTORY")
+    # A hold can inherit its effective date from the cache. Do not let that
+    # fallback turn a contradictory history into a new confirmation.
+    for (date, low), (other, high) in zip(records, records[1:]):
+        if date == other and high - low > 1e-8:
+            raise ValueError("POLICY_HISTORY_CONFLICT")
     rate = records[-1][1]
     effective = find_current_rate_episode_start(records, rate)
     previous = next((v for d, v in reversed(records) if abs(v - rate) > 1e-8), None)
@@ -633,13 +595,25 @@ def fetch_official_policy_rate_live(currency, fred_key=None):
         return {"evidence": evidence}
     except Exception as exc:
         # Never propagate URLs/request objects or secrets into logs/cache/UI.
+        if type(exc) is ValueError and exc.args == ("POLICY_HISTORY_CONFLICT",):
+            return {"evidence": evidence, "error": "POLICY_HISTORY_CONFLICT"}
         return {"evidence": evidence, "error": type(exc).__name__}
+
+
+def _policy_timestamp(value):
+    """Policy proofs use offset-aware ISO times. Never assume a local time zone."""
+    if not isinstance(value, str) or "T" not in value:
+        raise ValueError("POLICY_TIMESTAMP_INVALID")
+    stamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    if stamp.utcoffset() is None:
+        raise ValueError("POLICY_TIMESTAMP_INVALID")
+    return stamp
 
 
 def _policy_proofs_valid(obj, check_age=True):
     try:
         currency, rate = obj["currency"], _policy_rate(obj["rate"])
-        verified = pd.to_datetime(obj.get("verified_at"), utc=True)
+        verified = _policy_timestamp(obj.get("verified_at"))
         if verified is None or pd.isna(verified):
             return False
         verified_age = (_policy_now() - verified).total_seconds()
@@ -655,10 +629,10 @@ def _policy_proofs_valid(obj, check_age=True):
                     or not _policy_url_allowed(currency, proof.get("source_url", "")) or abs(_policy_rate(proof["rate"]) - rate) > 1e-8):
                 return False
             if "valid_until" in proof:
-                deadline = pd.to_datetime(proof["valid_until"], utc=True)
+                deadline = _policy_timestamp(proof["valid_until"])
                 if pd.isna(deadline) or _policy_now() >= deadline:
                     return False
-            checked = pd.to_datetime(proof["retrieved_at"], utc=True)
+            checked = _policy_timestamp(proof["retrieved_at"])
             if pd.isna(checked):
                 return False
             age = (_policy_now() - checked).total_seconds()
@@ -686,7 +660,9 @@ def policy_rate_is_usable(obj):
         except (TypeError, ValueError):
             return False
         return operator_is_authorized() and bool(st.session_state.get("emergency_manual_rates_override", False))
-    return status in {"🟢 VERIFIED", "🟢 VERIFIED_UNCHANGED", "🟡 LAST VERIFIED"} and _policy_proofs_valid(obj)
+    return (obj.get("candidate_rate") is None
+            and status in {"🟢 VERIFIED", "🟢 VERIFIED_UNCHANGED", "🟡 LAST VERIFIED"}
+            and _policy_proofs_valid(obj))
 
 
 def load_policy_rates_cache():
@@ -737,6 +713,11 @@ def get_verified_policy_rate(currency):
                        primary_source="MANUAL OVERRIDE", secondary_source="USER EMERGENCY INPUT",
                        verification_status="🔴 MANUAL OVERRIDE")
             return obj
+    return _policy_from_cache(currency)
+
+
+def _policy_from_cache(currency):
+    """The official table and its CSV never read manual rate fields."""
     cached = load_policy_rates_cache().get(currency)
     obj = _policy_empty(currency)
     if isinstance(cached, dict):
@@ -750,6 +731,8 @@ def get_verified_policy_rate(currency):
             obj[field] = _policy_rate(obj.get(field))
         except (TypeError, ValueError):
             obj[field] = None
+    if obj.get("candidate_rate") is not None:
+        obj["verification_status"] = "🔴 UNVERIFIED CHANGE"
     if not policy_rate_is_usable(obj) and obj.get("verification_status") != "🔴 UNVERIFIED CHANGE":
         obj["verification_status"] = "🔴 OFFICIAL SOURCE UNAVAILABLE"
     return obj
@@ -791,7 +774,7 @@ def _policy_live_display(obj):
 
 
 def get_all_verified_policy_rates():
-    return {currency: get_verified_policy_rate(currency) for currency in POLICY_RATE_DEFINITIONS}
+    return {currency: _policy_from_cache(currency) for currency in POLICY_RATE_DEFINITIONS}
 
 
 def refresh_all_verified_policy_rates(fred_key=None):
@@ -854,9 +837,14 @@ def refresh_all_verified_policy_rates(fred_key=None):
             conflicting = len(proofs) == 2 and proofs[0].get("rate") != proofs[1].get("rate")
             old["last_attempt_at"] = now
             old["last_attempt_error"] = (result or {}).get("error", "INCOMPLETE_OFFICIAL_VERIFICATION")
-            if changed or conflicting:
+            # Once a change is disputed, only a fully verified candidate
+            # above can clear it. A timeout or one agreeing source cannot.
+            if (changed or conflicting or old["last_attempt_error"] == "POLICY_HISTORY_CONFLICT"
+                    or old.get("verification_status") == "🔴 UNVERIFIED CHANGE"
+                    or old.get("candidate_rate") is not None):
                 old["verification_status"] = "🔴 UNVERIFIED CHANGE"
-                old["candidate_rate"] = proofs[0].get("rate") if proofs else None
+                if changed:
+                    old["candidate_rate"] = next(p.get("rate") for p in proofs if p.get("rate") != old.get("rate"))
             else:
                 old["verification_status"] = "🟡 LAST VERIFIED" if _policy_proofs_valid(old) else "🔴 OFFICIAL SOURCE UNAVAILABLE"
             # Preserve verified_at, original evidence and last accepted rate on failure.
@@ -907,14 +895,26 @@ def fcs_credential_status():
     if credential_key_blocked("FCS_API_KEY"):
         return "Gesperrt: Schlüsselrotation noch nicht bestätigt"
     return ("Schlüssel vorhanden (Verbindung ungeprüft)" if FCS_KEY
-            else "Inaktiv 🔴 (API-Key fehlt)")
+            else "Nicht konfiguriert")
 
 def operator_is_authorized():
-    import hmac
-    expected = load_api_key("DASHBOARD_OPERATOR_PASSWORD")
-    supplied = st.session_state.get("operator_password", "")
-    return bool(expected and len(expected) >= 16 and isinstance(supplied, str)
-                and hmac.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8")))
+    from operator_access import authorized
+    return authorized(st.session_state, load_api_key("DASHBOARD_OPERATOR_PASSWORD"))
+
+
+def submit_operator_login():
+    from operator_access import submit
+    submit(st.session_state, load_api_key("DASHBOARD_OPERATOR_PASSWORD"))
+
+
+def logout_operator():
+    from operator_access import logout
+    logout(st.session_state)
+
+
+def clear_operator_cache():
+    if operator_is_authorized():
+        st.cache_data.clear()
 
 
 def get_estat_app_id():
@@ -924,29 +924,11 @@ def get_estat_app_id():
     """
     return load_api_key("ESTAT_APP_ID")
 
-def get_stats_nz_api_key():
-    """
-    Central resolver for Statistics New Zealand API Key (STATS_NZ_API_KEY).
-    Priority: 1. STATS_NZ_API_KEY, 2. STATSNZ_API_KEY, 3. OCP_APIM_SUBSCRIPTION_KEY
-    """
-    return load_api_key("STATS_NZ_API_KEY", alt_names=["STATSNZ_API_KEY", "OCP_APIM_SUBSCRIPTION_KEY", "OCP_APIM_KEY"])
-
 FRED_KEY = load_api_key("FRED_API_KEY")
-AV_KEY = load_api_key("ALPHA_VANTAGE_API_KEY", alt_names=["AV_API_KEY"])
-NEWSDATA_KEY = load_api_key("NEWSDATA_API_KEY")
-NEWSAPI_KEY = load_api_key("NEWSAPI_KEY")
-BENZINGA_KEY = load_api_key("BENZINGA_API_KEY")
-FINNHUB_KEY = load_api_key("FINNHUB_API_KEY")
-ITICK_KEY = load_api_key("ITICK_API_KEY")
 FCS_KEY = load_api_key("FCS_API_KEY")
-STOCKDATA_KEY = load_api_key("STOCKDATA_API_KEY", alt_names=["STOCKDATA_KEY", "STOCKDATA_TOKEN", "STOCK_DATA_API_KEY", "STOCKDATA_API_TOKEN", "STOCK_DATA_KEY"])
-TIINGO_KEY = load_api_key("TIINGO_API_KEY")
-BLS_KEY = load_api_key("BLS_API_KEY")
-APIFREAKS_KEY = load_api_key("APIFREAKS_API_KEY")
-EODHD_KEY = load_api_key("EODHD_API_KEY")
 ESTAT_APP_ID = get_estat_app_id()
-STATS_NZ_KEY = get_stats_nz_api_key()
-OCP_APIM_KEY = STATS_NZ_KEY
+# Keep the historical bond ledger separate from the disabled provider.
+EODHD_KEY = None
 
 
 # ----------------- Constants & Configuration -----------------
@@ -960,177 +942,6 @@ CURRENCIES = {
     "NZD": {"name": "New Zealand Dollar", "flag": "🇳🇿", "country": "New Zealand", "wb_code": "NZL"},
     "JPY": {"name": "Japanese Yen", "flag": "🇯🇵", "country": "Japan", "wb_code": "JPN"}
 }
-
-# ----------------- 0. MOCK DATA GENERATORS (Graceful Fallback) -----------------
-def generate_mock_fred(series_id):
-    np.random.seed(42)
-    dates = pd.date_range(start="2015-01-01", end=datetime.now(), freq="ME")
-    if series_id == "FEDFUNDS":
-        values = np.clip(np.linspace(0.25, 5.25, len(dates)) + np.random.normal(0, 0.15, len(dates)), 0.05, 7.0)
-    elif series_id == "CPIAUCSL":
-        values = np.linspace(235.0, 312.0, len(dates)) + np.random.normal(0, 0.4, len(dates))
-    elif series_id == "GDPC1":
-        dates = pd.date_range(start="2015-01-01", end=datetime.now(), freq="QE")
-        values = np.linspace(17500.0, 22500.0, len(dates)) + np.random.normal(0, 80.0, len(dates))
-    elif series_id == "UNRATE":
-        values = np.clip(np.linspace(5.5, 3.8, len(dates)) + np.random.normal(0, 0.15, len(dates)), 3.0, 15.0)
-    elif series_id == "NAPM":
-        values = np.clip(50.0 + np.random.normal(0, 3.0, len(dates)), 35.0, 65.0)
-    elif series_id == "BOEBASE":
-        values = np.clip(np.linspace(0.5, 5.25, len(dates)) + np.random.normal(0, 0.2, len(dates)), 0.1, 6.0)
-    elif series_id == "JPNIR":
-        values = np.clip(np.linspace(-0.1, 0.25, len(dates)) + np.random.normal(0, 0.05, len(dates)), -0.15, 0.5)
-    elif series_id == "CANIR":
-        values = np.clip(np.linspace(0.75, 5.0, len(dates)) + np.random.normal(0, 0.2, len(dates)), 0.25, 6.0)
-    elif series_id == "AUDIR":
-        values = np.clip(np.linspace(1.5, 4.35, len(dates)) + np.random.normal(0, 0.2, len(dates)), 0.1, 5.5)
-    elif series_id == "NZLIR":
-        values = np.clip(np.linspace(1.5, 5.5, len(dates)) + np.random.normal(0, 0.2, len(dates)), 0.25, 6.5)
-    else:
-        values = np.zeros(len(dates))
-    return pd.DataFrame({"date": dates, "value": values})
-
-def generate_mock_av(from_symbol, to_symbol):
-    np.random.seed(33)
-    dates = pd.date_range(end=datetime.now(), periods=250, freq="D")
-    pair = f"{from_symbol}/{to_symbol}"
-    base_prices = {"EUR/USD": 1.0850, "GBP/USD": 1.2720, "USD/JPY": 158.50, "USD/CHF": 0.8910, "AUD/USD": 0.6650, "USD/CAD": 1.3680, "NZD/USD": 0.6120}
-    base = base_prices.get(pair, 1.0)
-    prices = [base]
-    for _ in range(249):
-        prices.append(prices[-1] * (1 + np.random.normal(0, 0.0035)))
-    return pd.DataFrame({
-        "date": dates,
-        "open": prices,
-        "high": [p * 1.0025 for p in prices],
-        "low": [p * 0.9975 for p in prices],
-        "close": prices
-    })
-
-def generate_mock_news():
-    return [
-        {"title": "FED signalisiert Zinswende: Dollar gewinnt an Stärke gegenüber dem Euro", "source": "MockNews", "publishedAt": datetime.now().strftime("%Y-%m-%d %H:%M"), "url": "#", "description": "Die US-Notenbank deutet eine längere Phase hoher Leitzinsen an.", "urlToImage": None, "api_source": "MOCK-News"},
-        {"title": "EZB hält Leitzins unverändert: EUR/USD gerät unter Druck", "source": "MockNews", "publishedAt": datetime.now().strftime("%Y-%m-%d %H:%M"), "url": "#", "description": "Die EZB bestätigt den Leitzins. Analysten erwarten schwächere Euro-Notierungen.", "urlToImage": None, "api_source": "MOCK-News"},
-        {"title": "Bank of Japan erhöht Leitzins minimal: JPY reagiert volatil", "source": "MockNews", "publishedAt": datetime.now().strftime("%Y-%m-%d %H:%M"), "url": "#", "description": "Die japanische Notenbank hebt den Zinssatz leicht an, um dem schwachen Yen entgegenzuwirken.", "urlToImage": None, "api_source": "MOCK-News"}
-    ]
-
-def generate_mock_benzinga():
-    events = [
-        {"time": (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d %H:%M"), "country": "USA", "event": "FOMC Meeting Minutes", "consensus": "5.25%", "actual": None, "prior": "5.25%", "importance": "High"},
-        {"time": (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d %H:%M"), "country": "DEU", "event": "German GDP Growth QoQ", "consensus": "0.1%", "actual": None, "prior": "-0.2%", "importance": "Medium"},
-        {"time": (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d %H:%M"), "country": "GBR", "event": "BoE Interest Rate Decision", "consensus": "5.00%", "actual": None, "prior": "5.25%", "importance": "High"},
-        {"time": (datetime.now() + timedelta(days=5)).strftime("%Y-%m-%d %H:%M"), "country": "USA", "event": "Non-Farm Payrolls (NFP)", "consensus": "180K", "actual": None, "prior": "210K", "importance": "High"},
-        {"time": (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d %H:%M"), "country": "EUR", "event": "Eurozone CPI Inflation YoY", "consensus": "2.4%", "actual": None, "prior": "2.6%", "importance": "High"},
-        {"time": (datetime.now() + timedelta(days=12)).strftime("%Y-%m-%d %H:%M"), "country": "JPN", "event": "BoJ Press Conference", "consensus": "-", "actual": None, "prior": "-", "importance": "Medium"}
-    ]
-    return pd.DataFrame(events)
-
-def generate_mock_finnhub(pair):
-    # Deterministic based on pair name
-    import random
-    random.seed(hash(pair) % 20000)
-    base_prices = {"EUR/USD": 1.0850, "GBP/USD": 1.2720, "USD/JPY": 158.50, "USD/CHF": 0.8910, "AUD/USD": 0.6650, "USD/CAD": 1.3680, "NZD/USD": 0.6120, "EUR/GBP": 0.8520}
-    base = base_prices.get(pair, 1.0)
-    
-    buy = random.randint(10, 20)
-    hold = random.randint(5, 12)
-    sell = random.randint(1, 5)
-    strong_buy = random.randint(2, 8)
-    strong_sell = random.randint(0, 2)
-    
-    target_mean = base * random.uniform(0.98, 1.02)
-    target_high = target_mean * random.uniform(1.02, 1.05)
-    target_low = target_mean * random.uniform(0.95, 0.98)
-    
-    # History list of dicts
-    history = [
-        {"date": (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d"), "firm": "Goldman Sachs", "rating": "Buy", "target": round(target_mean * 1.01, 4)},
-        {"date": (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d"), "firm": "JPMorgan Chase", "rating": "Hold", "target": round(target_mean * 0.99, 4)},
-        {"date": (datetime.now() - timedelta(days=12)).strftime("%Y-%m-%d"), "firm": "Morgan Stanley", "rating": "Buy", "target": round(target_mean * 1.02, 4)},
-        {"date": (datetime.now() - timedelta(days=20)).strftime("%Y-%m-%d"), "firm": "Barclays", "rating": "Sell", "target": round(target_mean * 0.96, 4)}
-    ]
-    
-    return {
-        "buy": buy + strong_buy,
-        "hold": hold,
-        "sell": sell + strong_sell,
-        "strongBuy": strong_buy,
-        "buy_only": buy,
-        "strongSell": strong_sell,
-        "sell_only": sell,
-        "target_high": round(target_high, 4),
-        "target_low": round(target_low, 4),
-        "target_mean": round(target_mean, 4),
-        "history": history
-    }
-
-def generate_mock_itick(pair):
-    import random
-    from datetime import datetime
-    random.seed(hash(pair) % 10000)
-    base_prices = {"EUR/USD": 1.0850, "GBP/USD": 1.2720, "USD/JPY": 158.50, "USD/CHF": 0.8910, "AUD/USD": 0.6650, "USD/CAD": 1.3680, "NZD/USD": 0.6120, "EUR/GBP": 0.8520}
-    base = base_prices.get(pair, 1.0)
-    change = random.normalvariate(0, 0.005)
-    close = base * (1 + change)
-    op = base * (1 + change * 0.5)
-    hi = max(op, close) * 1.002
-    lo = min(op, close) * 0.998
-    vol = random.uniform(50000, 150000)
-    return {
-        "open": op,
-        "high": hi,
-        "low": lo,
-        "close": close,
-        "volume": vol,
-        "timestamp": int(datetime.now().timestamp() * 1000)
-    }
-
-def generate_mock_fcs_history(from_symbol, to_symbol):
-    np.random.seed(95)
-    dates = pd.date_range(start="1995-01-01", end=datetime.now(), freq="D")
-    pair = f"{from_symbol}/{to_symbol}"
-    base_prices = {"EUR/USD": 1.15, "GBP/USD": 1.55, "USD/JPY": 105.0, "USD/CHF": 1.12, "AUD/USD": 0.72, "USD/CAD": 1.25, "NZD/USD": 0.65, "EUR/GBP": 0.85}
-    base = base_prices.get(pair, 1.0)
-    prices = [base]
-    for _ in range(len(dates)-1):
-        prices.append(prices[-1] * (1 + np.random.normal(0, 0.005)))
-    return pd.DataFrame({
-        "date": dates,
-        "open": prices,
-        "high": [p * 1.004 for p in prices],
-        "low": [p * 0.996 for p in prices],
-        "close": prices
-    })
-
-def generate_mock_fcs_correlation():
-    pairs = ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "NZD/USD", "EUR/GBP"]
-    matrix = [
-        [1.0, 0.78, -0.45, -0.68, 0.58, -0.52, 0.61, 0.15],
-        [0.78, 1.0, -0.38, -0.59, 0.52, -0.48, 0.55, -0.45],
-        [-0.45, -0.38, 1.0, 0.72, -0.31, 0.35, -0.28, -0.12],
-        [-0.68, -0.59, 0.72, 1.0, -0.49, 0.44, -0.42, -0.18],
-        [0.58, 0.52, -0.31, -0.49, 1.0, -0.65, 0.85, 0.05],
-        [-0.52, -0.48, 0.35, 0.44, -0.65, 1.0, -0.59, -0.08],
-        [0.61, 0.55, -0.28, -0.42, 0.85, -0.59, 1.0, 0.02],
-        [0.15, -0.45, -0.12, -0.18, 0.05, -0.08, 0.02, 1.0]
-    ]
-    return pd.DataFrame(matrix, index=pairs, columns=pairs)
-
-def generate_mock_stockdata():
-    return np.clip(np.random.normal(1.5, 3.5), -10.0, 10.0)
-
-
-def generate_mock_worldbank(wb_code, indicator):
-    np.random.seed(99)
-    years = list(range(2015, 2026))
-    if indicator == "NY.GDP.MKTP.KD.ZG":
-        # GDP YoY
-        values = np.clip(np.random.normal(2.0, 1.2, len(years)), -5.0, 10.0)
-    else:
-        # CPI YoY
-        values = np.clip(np.random.normal(2.5, 1.5, len(years)), -1.0, 15.0)
-    return pd.DataFrame({"date": pd.to_datetime([f"{y}-12-31" for y in years]), "value": values})
-
 
 # ----------------- 1. LIVE DATA FETCHING FUNCTIONS -----------------
 def fetch_fred_live(series_id, key, units=None):
@@ -1148,82 +959,7 @@ def fetch_fred_live(series_id, key, units=None):
     df["date"] = pd.to_datetime(df["date"])
     return df.sort_values("date").reset_index(drop=True)
 
-def fetch_av_live(from_symbol, to_symbol, key):
-    url = f"https://www.alphavantage.co/query?function=FX_DAILY&from_symbol={from_symbol}&to_symbol={to_symbol}&outputsize=full&apikey={key}"
-    r = requests.get(url, timeout=8)
-    r.raise_for_status()
-    data = r.json()
-    if "Time Series FX (Daily)" not in data:
-        raise ValueError("Invalid AV API response structure")
-    ts = data["Time Series FX (Daily)"]
-    parsed = []
-    for k, v in ts.items():
-        parsed.append({
-            "date": k,
-            "open": float(v["1. open"]),
-            "high": float(v["2. high"]),
-            "low": float(v["3. low"]),
-            "close": float(v["4. close"])
-        })
-    df = pd.DataFrame(parsed)
-    df["date"] = pd.to_datetime(df["date"])
-    return df.sort_values("date").reset_index(drop=True)
 
-def fetch_benzinga_live(key):
-    url = f"https://api.benzinga.com/api/v2.1/calendar/economics?token={key}"
-    r = requests.get(url, headers={"Accept": "application/json"}, timeout=8)
-    r.raise_for_status()
-    res = r.json()
-    calendar = res.get("economics", [])
-    parsed = []
-    for item in calendar:
-        dt = item.get("date") or ""
-        tm = item.get("time") or ""
-        combined_time = f"{dt} {tm}".strip()
-        
-        act_val = item.get("actual")
-        if act_val is not None and str(act_val).strip() != "":
-            act_unit = item.get("actual_t") or ""
-            actual_str = f"{act_val}{act_unit}"
-        else:
-            actual_str = None
-
-        cons_val = item.get("consensus")
-        if cons_val is not None and str(cons_val).strip() != "":
-            cons_unit = item.get("consensus_t") or ""
-            consensus_str = f"{cons_val}{cons_unit}"
-        else:
-            consensus_str = "-"
-
-        prior_val = item.get("prior")
-        if prior_val is not None and str(prior_val).strip() != "":
-            prior_unit = item.get("prior_t") or ""
-            prior_str = f"{prior_val}{prior_unit}"
-        else:
-            prior_str = "-"
-
-        imp_raw = item.get("importance")
-        if imp_raw == 3 or imp_raw == "3" or imp_raw == "High":
-            imp = "High"
-        elif imp_raw == 2 or imp_raw == "2" or imp_raw == "Medium":
-            imp = "Medium"
-        else:
-            imp = "Low"
-
-        parsed.append({
-            "time": combined_time,
-            "country": item.get("country") or "",
-            "event": item.get("event_name") or "",
-            "consensus": consensus_str,
-            "actual": actual_str,
-            "prior": prior_str,
-            "importance": imp
-        })
-    df = pd.DataFrame(parsed)
-    if not df.empty:
-        df["dt_temp"] = pd.to_datetime(df["time"], errors="coerce")
-        df = df.sort_values("dt_temp", ascending=True).drop(columns=["dt_temp"])
-    return df
 
 def fetch_finnhub_live(pair, key):
     symbol = f"OANDA:{pair.replace('/', '_')}"
@@ -1278,23 +1014,6 @@ def fetch_finnhub_live(pair, key):
         "history": history
     }
 
-def fetch_itick_live(pair, key):
-    symbol = pair.replace("/", "")
-    url = f"https://api.itick.org/forex/quote?region=GB&code={symbol}"
-    r = requests.get(url, headers={"Accept": "application/json", "token": key}, timeout=8)
-    r.raise_for_status()
-    res = r.json()
-    if res.get("code") != 0 or "data" not in res:
-        raise ValueError(res.get("msg") or "Invalid response format from iTick")
-    data = res["data"]
-    return {
-        "open": float(data["o"]),
-        "high": float(data["h"]),
-        "low": float(data["l"]),
-        "close": float(data["ld"]),
-        "volume": float(data.get("v") or 0.0),
-        "timestamp": data.get("t")
-    }
 
 def fetch_fcs_history_live(pair, key):
     """Read FCS v4 daily candles; reject another pair, interval or invalid OHLC."""
@@ -1431,7 +1150,7 @@ def fetch_worldbank_live(country_code, indicator):
     # Auto-translate ZG to ZS for unemployment to get live data from World Bank
     if indicator == "SL.UEM.TOTL.ZG":
         indicator = "SL.UEM.TOTL.ZS"
-    url = f"http://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?format=json&date=2015:2026"
+    url = f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator}?format=json&date=2015:2026"
     r = requests.get(url, timeout=8)
     r.raise_for_status()
     res = r.json()
@@ -1447,198 +1166,6 @@ def fetch_worldbank_live(country_code, indicator):
     df["date"] = pd.to_datetime(df["date"])
     return df.sort_values("date").reset_index(drop=True)
 
-
-# ----------------- NEW DATA FETCHERS & HELPERS (Tiingo, BLS, IMF, EODHD, World Bank) -----------------
-@st.cache_data(ttl=3600)
-def get_tiingo_prices(ticker, api_key):
-    if not api_key:
-        return None
-    url = f"https://api.tiingo.com/tiingo/daily/{ticker}/prices"
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Token {api_key}"
-    }
-    try:
-        response = requests.get(url, headers=headers, timeout=10)
-        if response.status_code == 200:
-            data = response.json()
-            if data and isinstance(data, list):
-                # Ascending order: data[-1] is the most recent
-                return data[-1]
-    except Exception:
-        pass
-    return None
-
-@st.cache_data(ttl=3600)
-def get_apifreaks_prices(api_key):
-    if not api_key:
-        return None
-    url = "https://api.apifreaks.com/v1.0/commodity/rates/latest"
-    params = {
-        "apiKey": api_key,
-        "symbols": "XAU,XAG,WTIOIL-SPOT,BRENTOIL-SPOT,VIX",
-        "updates": "1m"
-    }
-    try:
-        response = requests.get(url, params=params, timeout=10)
-        if response.status_code == 200:
-            data = response.json()
-            if data and data.get("success") and "rates" in data:
-                return data
-    except Exception:
-        pass
-    return None
-
-@st.cache_data(ttl=86400)
-def get_bls_data(api_key):
-    if not api_key:
-        return None
-    url = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
-    headers = {"Content-type": "application/json"}
-    
-    current_year = datetime.now().year
-    start_year = str(current_year - 2)
-    end_year = str(current_year)
-    
-    payload = {
-        "seriesid": ["CES0000000001", "CES0500000003", "LNS11300000"],
-        "startyear": start_year,
-        "endyear": end_year,
-        "registrationkey": api_key
-    }
-    try:
-        import json
-        response = requests.post(url, data=json.dumps(payload), headers=headers, timeout=12)
-        if response.status_code == 200:
-            res_json = response.json()
-            if res_json.get("status") == "REQUEST_SUCCEEDED":
-                return res_json
-    except Exception:
-        pass
-    return None
-
-def parse_bls_series(bls_data, series_id):
-    if not bls_data:
-        return pd.DataFrame()
-    try:
-        series_list = bls_data.get("Results", {}).get("series", [])
-        for s in series_list:
-            if s.get("seriesID") == series_id:
-                data_points = s.get("data", [])
-                if not data_points:
-                    return pd.DataFrame()
-                
-                records = []
-                for dp in data_points:
-                    year = dp.get("year")
-                    period = dp.get("period")
-                    period_name = dp.get("periodName")
-                    val_str = dp.get("value")
-                    try:
-                        val = float(val_str)
-                    except ValueError:
-                        continue
-                    
-                    if period.startswith("M") and period[1:].isdigit():
-                        month = int(period[1:])
-                        date_obj = datetime(int(year), month, 1)
-                        records.append({
-                            "date": date_obj,
-                            "value": val,
-                            "period_name": period_name,
-                            "year": year
-                        })
-                df = pd.DataFrame(records)
-                if not df.empty:
-                    df = df.sort_values("date").reset_index(drop=True)
-                return df
-    except Exception:
-        pass
-    return pd.DataFrame()
-
-from html.parser import HTMLParser
-
-class TradingEconomicsParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.in_table = False
-        self.in_row = False
-        self.in_cell = False
-        self.current_row = []
-        self.current_cell_data = []
-        self.rows = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "table":
-            self.in_table = True
-        elif tag == "tr" and self.in_table:
-            self.in_row = True
-            self.current_row = []
-        elif tag in ["td", "th"] and self.in_row:
-            self.in_cell = True
-            self.current_cell_data = []
-
-    def handle_endtag(self, tag):
-        if tag == "table":
-            self.in_table = False
-        elif tag == "tr" and self.in_row:
-            self.in_row = False
-            self.rows.append(self.current_row)
-        elif tag in ["td", "th"] and self.in_cell:
-            self.in_cell = False
-            cell_text = " ".join(self.current_cell_data).strip()
-            self.current_row.append(cell_text)
-
-    def handle_data(self, data):
-        if self.in_cell:
-            self.current_cell_data.append(data)
-
-@st.cache_data(ttl=3600)
-def parse_tradingeconomics_pmi(url):
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
-    try:
-        r = requests.get(url, headers=headers, timeout=10)
-        if r.status_code == 200:
-            parser = TradingEconomicsParser()
-            parser.feed(r.text)
-            
-            g8_names = {
-                "United States": "USA",
-                "Euro Area": "EUR",
-                "United Kingdom": "GBP",
-                "Switzerland": "CHF",
-                "Canada": "CAD",
-                "Australia": "AUD",
-                "New Zealand": "NZD",
-                "Japan": "JPY"
-            }
-            
-            results = {}
-            for row in parser.rows:
-                if len(row) >= 4:
-                    country = row[0].strip()
-                    if country in g8_names:
-                        code = g8_names[country]
-                        try:
-                            last_val = float(row[1])
-                        except (ValueError, TypeError):
-                            last_val = None
-                        try:
-                            prev_val = float(row[2])
-                        except (ValueError, TypeError):
-                            prev_val = None
-                        ref_date = row[3].strip()
-                        results[code] = {
-                            "last": last_val,
-                            "previous": prev_val,
-                            "reference": ref_date
-                        }
-            return results
-    except Exception:
-        pass
-    return None
 
 EODHD_EVENTS_CACHE_FILE = ".eodhd_events_cache.json"
 
@@ -1745,218 +1272,20 @@ def get_eodhd_pmi_historical(country_code, indicator_keyword, target_date, api_k
         }
     return None
 
-FRED_PMI_SERIES = {
-    "USD": {"m": "NAPM", "s": "NMFPT"},
-    "EUR": {"m": "EUROPAMIMIPDSMEI", "s": "EUROPASEIPDSMEI"},
-    "GBP": {"m": "GBRPAMIMIPDSMEI", "s": "GBRPASEIPDSMEI"},
-    "JPY": {"m": "JPNPAMIMIPDSMEI", "s": "JPNPASEIPDSMEI"},
-    "CAD": {"m": "CANPAMIMIPDSMEI", "s": "CANPASEIPDSMEI"},
-    "AUD": {"m": "AUSPAMIMIPDSMEI", "s": "AUSPASEIPDSMEI"},
-    "CHF": {"m": "CHEPAMIMIPDSMEI", "s": "CHEPASEIPDSMEI"},
-    "NZD": {"m": "NZLPAMIMIPDSMEI", "s": "NZLPASEIPDSMEI"}
-}
-
 def get_all_pmi_data_historical(fred_key, eodhd_key, target_date):
-    pmi_results = {}
-    
-    # USD (FRED)
-    usa_m_last, usa_m_dt, _ = get_fred_data_historical("NAPM", target_date, fred_key)
-    usa_m_prev = None
-    if fred_key and usa_m_last is not None:
-        df_napm, _, _ = get_fred_data("NAPM", fred_key)
-        if df_napm is not None and not df_napm.empty:
-            target_dt = pd.to_datetime(target_date)
-            df_filtered = df_napm[df_napm["date"] <= target_dt].sort_values("date")
-            if len(df_filtered) >= 2:
-                usa_m_prev = float(df_filtered.iloc[-2]["value"])
-                
-    usa_s_last, usa_s_dt, _ = get_fred_data_historical("NMFPT", target_date, fred_key)
-    usa_s_prev = None
-    if fred_key and usa_s_last is not None:
-        df_nmfpt, _, _ = get_fred_data("NMFPT", fred_key)
-        if df_nmfpt is not None and not df_nmfpt.empty:
-            target_dt = pd.to_datetime(target_date)
-            df_filtered = df_nmfpt[df_nmfpt["date"] <= target_dt].sort_values("date")
-            if len(df_filtered) >= 2:
-                usa_s_prev = float(df_filtered.iloc[-2]["value"])
-                
-    usa_m_ref_str = usa_m_dt.strftime("%Y-%m-%d") if isinstance(usa_m_dt, datetime) else str(usa_m_dt) if usa_m_dt else None
-    usa_s_ref_str = usa_s_dt.strftime("%Y-%m-%d") if isinstance(usa_s_dt, datetime) else str(usa_s_dt) if usa_s_dt else None
-    usa_m_src = "FRED"
-    usa_s_src = "FRED"
+    """No licensed point-in-time pair of original PMI releases is available."""
+    return {}
 
-    pmi_results["USD"] = {
-        "m_last": usa_m_last, "m_prev": usa_m_prev, "m_ref": usa_m_ref_str, "m_src": usa_m_src,
-        "s_last": usa_s_last, "s_prev": usa_s_prev, "s_ref": usa_s_ref_str, "s_src": usa_s_src
-    }
-    
-    # Other G8 Currencies (EODHD with FRED fallback)
-    for code in ["EUR", "GBP", "CHF", "CAD", "AUD", "NZD", "JPY"]:
-        m_last, m_prev, m_ref, m_src = None, None, None, "EODHD"
-        s_last, s_prev, s_ref, s_src = None, None, None, "EODHD"
-        
-        if eodhd_key or load_eodhd_events_cache():
-            res_m = get_eodhd_pmi_historical(code, "Manufacturing PMI", target_date, eodhd_key)
-            if res_m:
-                m_last = res_m["last"]
-                m_prev = res_m["previous"]
-                m_ref = res_m["reference"]
-                
-            res_s = get_eodhd_pmi_historical(code, "Services PMI", target_date, eodhd_key)
-            if res_s:
-                s_last = res_s["last"]
-                s_prev = res_s["previous"]
-                s_ref = res_s["reference"]
-                
-        # FRED Fallback
-        if m_last is None and fred_key:
-            series_info = FRED_PMI_SERIES.get(code)
-            if series_info:
-                val, dt, _ = get_fred_data_historical(series_info["m"], target_date, fred_key)
-                if val is not None:
-                    m_last = val
-                    m_ref = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else str(dt) if dt else None
-                    m_src = "FRED"
-                    df_m, _, _ = get_fred_data(series_info["m"], fred_key)
-                    if df_m is not None and not df_m.empty:
-                        target_dt = pd.to_datetime(target_date)
-                        df_filtered = df_m[df_m["date"] <= target_dt].sort_values("date")
-                        if len(df_filtered) >= 2:
-                            m_prev = float(df_filtered.iloc[-2]["value"])
-
-        if s_last is None and fred_key:
-            series_info = FRED_PMI_SERIES.get(code)
-            if series_info:
-                val, dt, _ = get_fred_data_historical(series_info["s"], target_date, fred_key)
-                if val is not None:
-                    s_last = val
-                    s_ref = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else str(dt) if dt else None
-                    s_src = "FRED"
-                    df_s, _, _ = get_fred_data(series_info["s"], fred_key)
-                    if df_s is not None and not df_s.empty:
-                        target_dt = pd.to_datetime(target_date)
-                        df_filtered = df_s[df_s["date"] <= target_dt].sort_values("date")
-                        if len(df_filtered) >= 2:
-                            s_prev = float(df_filtered.iloc[-2]["value"])
-                            
-        pmi_results[code] = {
-            "m_last": m_last, "m_prev": m_prev, "m_ref": m_ref, "m_src": m_src,
-            "s_last": s_last, "s_prev": s_prev, "s_ref": s_ref, "s_src": s_src
-        }
-        
-    return pmi_results
 
 def get_all_pmi_data(fred_key, eodhd_key, target_date=None):
-    if not check_demo_active() and (target_date is None or pd.Timestamp(target_date).date() == datetime.now().date()):
-        # Survey identity and redistribution permission are not established yet.
-        # Historical research paths are preserved; live CORE stays unavailable.
-        return {}
-    is_today_or_yesterday = False
-    if target_date is not None:
-        try:
-            target_dt = pd.to_datetime(target_date).date()
-            today_dt = datetime.now().date()
-            is_today_or_yesterday = (today_dt - target_dt).days <= 2
-        except Exception:
-            pass
-            
-    if target_date is not None and not is_today_or_yesterday:
-        return get_all_pmi_data_historical(fred_key, eodhd_key, target_date)
-        
-    te_m = parse_tradingeconomics_pmi("https://tradingeconomics.com/country-list/manufacturing-pmi")
-    te_s = parse_tradingeconomics_pmi("https://tradingeconomics.com/country-list/services-pmi")
-    
-    pmi_results = {}
-    
-    # USD
-    usa_m_last, usa_m_prev, usa_m_ref = None, None, None
-    usa_s_last, usa_s_prev, usa_s_ref = None, None, None
-    
-    if fred_key:
-        df_napm, _, is_live = get_fred_data("NAPM", fred_key)
-        if is_live and df_napm is not None and not df_napm.empty:
-            df_napm = df_napm.sort_values("date", ascending=False)
-            if len(df_napm) >= 1:
-                usa_m_last = float(df_napm.iloc[0]["value"])
-                usa_m_ref = df_napm.iloc[0]["date"].strftime("%b/%y")
-            if len(df_napm) >= 2:
-                usa_m_prev = float(df_napm.iloc[1]["value"])
-                
-    if usa_m_last is None and te_m and "USA" in te_m:
-        usa_m_last = te_m["USA"]["last"]
-        usa_m_prev = te_m["USA"]["previous"]
-        usa_m_ref = te_m["USA"]["reference"]
-        
-    if te_s and "USA" in te_s:
-        usa_s_last = te_s["USA"]["last"]
-        usa_s_prev = te_s["USA"]["previous"]
-        usa_s_ref = te_s["USA"]["reference"]
-        
-    pmi_results["USD"] = {
-        "m_last": usa_m_last, "m_prev": usa_m_prev, "m_ref": usa_m_ref, "m_src": "FRED/TE" if fred_key else "TE",
-        "s_last": usa_s_last, "s_prev": usa_s_prev, "s_ref": usa_s_ref, "s_src": "TE"
-    }
-    
-    for code in ["EUR", "GBP", "CHF", "CAD", "AUD", "NZD", "JPY"]:
-        m_last, m_prev, m_ref, m_src = None, None, None, "TE"
-        s_last, s_prev, s_ref, s_src = None, None, None, "TE"
-        
-        if te_m and code in te_m:
-            m_last = te_m[code]["last"]
-            m_prev = te_m[code]["previous"]
-            m_ref = te_m[code]["reference"]
-        
-        if m_last is None:
-            res_eod = get_eodhd_pmi_fallback(code, "Manufacturing PMI", eodhd_key)
-            if res_eod:
-                m_last = res_eod["last"]
-                m_prev = res_eod["previous"]
-                m_ref = res_eod["reference"]
-                m_src = "EODHD"
-                
-        # FRED Fallback for Manufacturing
-        if m_last is None and fred_key:
-            series_info = FRED_PMI_SERIES.get(code)
-            if series_info:
-                df_m, _, _ = get_fred_data(series_info["m"], fred_key)
-                if df_m is not None and not df_m.empty:
-                    m_last = float(df_m.iloc[-1]["value"])
-                    m_ref = df_m.iloc[-1]["date"].strftime("%Y-%m-%d")
-                    m_src = "FRED"
-                    if len(df_m) >= 2:
-                        m_prev = float(df_m.iloc[-2]["value"])
-                        
-        if te_s and code in te_s:
-            s_last = te_s[code]["last"]
-            s_prev = te_s[code]["previous"]
-            s_ref = te_s[code]["reference"]
-            
-        if s_last is None:
-            res_eod = get_eodhd_pmi_fallback(code, "Services PMI", eodhd_key)
-            if res_eod:
-                s_last = res_eod["last"]
-                s_prev = res_eod["previous"]
-                s_ref = res_eod["reference"]
-                s_src = "EODHD"
-                
-        # FRED Fallback for Services
-        if s_last is None and fred_key:
-            series_info = FRED_PMI_SERIES.get(code)
-            if series_info:
-                df_s, _, _ = get_fred_data(series_info["s"], fred_key)
-                if df_s is not None and not df_s.empty:
-                    s_last = float(df_s.iloc[-1]["value"])
-                    s_ref = df_s.iloc[-1]["date"].strftime("%Y-%m-%d")
-                    s_src = "FRED"
-                    if len(df_s) >= 2:
-                        s_prev = float(df_s.iloc[-2]["value"])
-                        
-        pmi_results[code] = {
-            "m_last": m_last, "m_prev": m_prev, "m_ref": m_ref, "m_src": m_src,
-            "s_last": s_last, "s_prev": s_prev, "s_ref": s_ref, "s_src": s_src
-        }
-        
-    return pmi_results
+    """Apply the PMI hold to every date, including the previous two days.
+
+    A current country list cannot reconstruct an earlier release. Unverified
+    event caches and series aliases cannot establish either original survey.
+    Stored observations are independently validated by the history reader.
+    """
+    return {}
+
 
 @st.cache_data(ttl=604800) # 1 week
 def get_imf_data(indicator):
@@ -2070,18 +1399,12 @@ def get_latest_oecd_cli(curr):
 
 
 # ----------------- 2. CACHED API LOADERS (Zero-Overlap & TTLs) -----------------
-def check_demo_active():
-    try:
-        return st.session_state.get("demo_mode_chk", False)
-    except Exception:
-        return False
-
 def is_data_valid(val, is_live):
     if val is None:
         return False
     if isinstance(val, pd.DataFrame) and val.empty:
         return False
-    if not is_live and not check_demo_active():
+    if not is_live:
         return False
     return True
 
@@ -2161,19 +1484,6 @@ def get_ons_cpi_data(*, propagate_transport=False):
     except Exception as error:
         if propagate_transport and live_data.temporary_source_outage(error):
             raise
-        if check_demo_active():
-            # Generate clean mock data
-            mock_records = []
-            now = datetime.now()
-            for i in range(24):
-                dt = (now - timedelta(days=30 * (23 - i))).replace(day=1)
-                mock_records.append({
-                    "date": pd.to_datetime(dt.strftime("%Y-%m-%d")),
-                    "value": 2.0 + 0.1 * i,
-                    "release_date": pd.to_datetime((dt + timedelta(days=20)).strftime("%Y-%m-%d"))
-                })
-            df_mock = pd.DataFrame(mock_mock_records if 'mock_mock_records' in locals() else mock_records)
-            return df_mock, datetime.now(), False
         return None, datetime.now(), False
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -2238,19 +1548,6 @@ def get_statcan_cpi_data(*, propagate_transport=False, latest_periods=300):
     except Exception as error:
         if propagate_transport and live_data.temporary_source_outage(error):
             raise
-        if check_demo_active():
-            mock_records = []
-            now = datetime.now()
-            for i in range(300):
-                dt = (now - timedelta(days=30 * (299 - i))).replace(day=1)
-                mock_records.append({
-                    "date": pd.to_datetime(dt.strftime("%Y-%m-%d")),
-                    "value": 100.0 + 0.25 * i,
-                    "release_date": pd.to_datetime((dt + timedelta(days=20)).strftime("%Y-%m-%d")),
-                    "is_pit_limited": False
-                })
-            df_mock = pd.DataFrame(mock_records)
-            return df_mock, datetime.now(), False
         return None, datetime.now(), False
 
 
@@ -2305,19 +1602,6 @@ def get_abs_cpi_data():
         df = pd.DataFrame(records).sort_values("date").reset_index(drop=True)
         return df, datetime.now(), True
     except Exception:
-        if check_demo_active():
-            mock_records = []
-            now = datetime.now()
-            for i in range(15):
-                dt = (now - timedelta(days=30 * (14 - i))).replace(day=1)
-                mock_records.append({
-                    "date": pd.to_datetime(dt.strftime("%Y-%m-%d")),
-                    "value": 2.5 + 0.1 * i,
-                    "release_date": pd.to_datetime((dt + timedelta(days=30)).strftime("%Y-%m-%d")),
-                    "is_pit_limited": True
-                })
-            df_mock = pd.DataFrame(mock_records)
-            return df_mock, datetime.now(), False
         return None, datetime.now(), False
 
 
@@ -2399,21 +1683,6 @@ def get_estat_cpi_data():
         except Exception:
             continue
             
-    if check_demo_active():
-        mock_records = []
-        now = datetime.now()
-        for i in range(24):
-            dt = (now - timedelta(days=30 * (23 - i))).replace(day=1)
-            mock_records.append({
-                "date": pd.to_datetime(dt.strftime("%Y-%m-%d")),
-                "value": 1.5 + 0.05 * i,
-                "index_level": 110.0 + 0.2 * i,
-                "derived_yoy": 1.5 + 0.05 * i,
-                "release_date": pd.to_datetime((dt + timedelta(days=21)).strftime("%Y-%m-%d")),
-                "is_pit_limited": True
-            })
-        df_mock = pd.DataFrame(mock_records)
-        return df_mock, datetime.now(), False
     return None, datetime.now(), False
 
 
@@ -2571,8 +1840,6 @@ def get_statsnz_cpi_data(*, propagate_transport=False):
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_fred_data(series_id, key, units=None, *, propagate_transport=False):
     if not key:
-        if check_demo_active():
-            return generate_mock_fred(series_id), datetime.now(), False
         return None, datetime.now(), False
     try:
         df = fetch_fred_live(series_id, key, units=units)
@@ -2580,39 +1847,8 @@ def get_fred_data(series_id, key, units=None, *, propagate_transport=False):
     except Exception as error:
         if propagate_transport and live_data.temporary_source_outage(error):
             raise
-        if check_demo_active():
-            return generate_mock_fred(series_id), datetime.now(), False
         return None, datetime.now(), False
 
-@st.cache_data(ttl=900, show_spinner=False)
-def get_av_data(from_symbol, to_symbol, key):
-    if not key:
-        if check_demo_active():
-            return generate_mock_av(from_symbol, to_symbol), datetime.now(), False
-        return None, datetime.now(), False
-    try:
-        df = fetch_av_live(from_symbol, to_symbol, key)
-        return df, datetime.now(), True
-    except Exception:
-        if check_demo_active():
-            return generate_mock_av(from_symbol, to_symbol), datetime.now(), False
-        return None, datetime.now(), False
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def get_benzinga_data(key):
-    if not key:
-        if check_demo_active():
-            return generate_mock_benzinga(), datetime.now(), False
-        return None, datetime.now(), False
-    try:
-        df = fetch_benzinga_live(key)
-        if df.empty:
-            raise ValueError("Empty response")
-        return df, datetime.now(), True
-    except Exception:
-        if check_demo_active():
-            return generate_mock_benzinga(), datetime.now(), False
-        return None, datetime.now(), False
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def get_finnhub_data(pair, key):
@@ -2620,91 +1856,29 @@ def get_finnhub_data(pair, key):
         st.session_state["api_errors"] = {}
     if not key:
         st.session_state["api_errors"]["Finnhub API"] = "API-Key nicht konfiguriert"
-        if check_demo_active():
-            return generate_mock_finnhub(pair), datetime.now(), False
         return None, datetime.now(), False
     try:
         data = fetch_finnhub_live(pair, key)
         st.session_state["api_errors"]["Finnhub API"] = None
         return data, datetime.now(), True
-    except Exception as e:
-        st.session_state["api_errors"]["Finnhub API"] = str(e)
-        if check_demo_active():
-            return generate_mock_finnhub(pair), datetime.now(), False
+    except Exception:
+        st.session_state["api_errors"]["Finnhub API"] = "Datenabruf fehlgeschlagen"
         return None, datetime.now(), False
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_itick_data(pair, key):
-    if not key:
-        if check_demo_active():
-            return generate_mock_itick(pair), datetime.now(), False
-        return None, datetime.now(), False
-    try:
-        data = fetch_itick_live(pair, key)
-        return data, datetime.now(), True
-    except Exception:
-        if check_demo_active():
-            return generate_mock_itick(pair), datetime.now(), False
-        return None, datetime.now(), False
-
-@st.cache_data(ttl=900, show_spinner=False)
-def get_av_technical_data(pair, key):
-    if not key:
-        if check_demo_active():
-            import random
-            random.seed(hash(pair) % 15000)
-            base_prices = {"EUR/USD": 1.0850, "GBP/USD": 1.2720, "USD/JPY": 158.50, "USD/CHF": 0.8910, "AUD/USD": 0.6650, "USD/CAD": 1.3680, "NZD/USD": 0.6120, "EUR/GBP": 0.8520}
-            base = base_prices.get(pair, 1.0)
-            return {
-                "SMA_50": base * random.uniform(0.99, 1.01),
-                "SMA_200": base * random.uniform(0.97, 0.99)
-            }, datetime.now(), False
-        return None, datetime.now(), False
-    try:
-        from_sym, to_sym = pair.split("/")
-        df = fetch_av_live(from_sym, to_sym, key)
-        if not df.empty and len(df) >= 50:
-            df = calculate_smas(df)
-            latest = df.iloc[-1]
-            return {
-                "SMA_50": float(latest["SMA_50"]) if "SMA_50" in latest else None,
-                "SMA_200": float(latest["SMA_200"]) if "SMA_200" in latest else None
-            }, datetime.now(), True
-        else:
-            raise ValueError("Insufficient data for SMA")
-    except Exception:
-        if check_demo_active():
-            import random
-            random.seed(hash(pair) % 15000)
-            base_prices = {"EUR/USD": 1.0850, "GBP/USD": 1.2720, "USD/JPY": 158.50, "USD/CHF": 0.8910, "AUD/USD": 0.6650, "USD/CAD": 1.3680, "NZD/USD": 0.6120, "EUR/GBP": 0.8520}
-            base = base_prices.get(pair, 1.0)
-            return {
-                "SMA_50": base * random.uniform(0.99, 1.01),
-                "SMA_200": base * random.uniform(0.97, 0.99)
-            }, datetime.now(), False
-        return None, datetime.now(), False
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_fcs_history_data(pair, key):
     if not key:
-        if check_demo_active():
-            from_sym, to_sym = pair.split("/")
-            return generate_mock_fcs_history(from_sym, to_sym), datetime.now(), False
         return None, datetime.now(), False
     try:
         df = fetch_fcs_history_live(pair, key)
         return df, datetime.now(), True
     except Exception:
-        if check_demo_active():
-            from_sym, to_sym = pair.split("/")
-            return generate_mock_fcs_history(from_sym, to_sym), datetime.now(), False
         return None, datetime.now(), False
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_fcs_correlation_data(key):
     if not key:
-        if check_demo_active():
-            return generate_mock_fcs_correlation(), datetime.now(), False
         return None, datetime.now(), False
     try:
         pairs = ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "NZD/USD", "EUR/GBP"]
@@ -2719,8 +1893,6 @@ def get_fcs_correlation_data(key):
         else:
             raise ValueError("Failed to retrieve all pairs for correlation")
     except Exception:
-        if check_demo_active():
-            return generate_mock_fcs_correlation(), datetime.now(), False
         return None, datetime.now(), False
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -2730,29 +1902,25 @@ def get_stockdata_sentiment(pair, key):
     if not key:
         status_msg = "🔴 StockData Sentiment: API-Key fehlt"
         st.session_state["api_errors"]["StockData Sentiment"] = "API-Key nicht in Streamlit Secrets konfiguriert"
-        if check_demo_active():
-            return 0.0, datetime.now(), False, status_msg
         return None, datetime.now(), False, status_msg
     try:
         val = fetch_stockdata_live(pair, key)
         status_msg = "🟢 StockData Sentiment: Aktiv (API-Verbindung erfolgreich)"
         st.session_state["api_errors"]["StockData Sentiment"] = None
         return val, datetime.now(), True, status_msg
-    except Exception as e:
-        err_str = str(e)
-        if "ungültig" in err_str:
-            status_msg = "🔴 StockData Sentiment: API-Key ungültig"
-        elif "Rate Limit" in err_str:
-            status_msg = "🟠 StockData Sentiment: API Rate Limit erreicht"
-        elif "nicht erreichbar" in err_str:
-            status_msg = "🟠 StockData Sentiment: API momentan nicht erreichbar"
-        else:
-            status_msg = f"🟠 StockData Sentiment: {err_str}"
-            
-        st.session_state["api_errors"]["StockData Sentiment"] = err_str
-        if check_demo_active():
-            return 0.0, datetime.now(), False, status_msg
-        return None, datetime.now(), False, status_msg
+    except Exception as error:
+        # Only pass on known local categories. Provider errors can contain request URLs.
+        message = "Datenabruf fehlgeschlagen"
+        if type(error) is ValueError and error.args in (
+            ("API-Key ungültig",),
+            ("API Rate Limit erreicht",),
+            ("API momentan nicht erreichbar",),
+            ("Keine aktuellen Nachrichten für dieses Paar gefunden",),
+            ("Keine Sentiment-Bewertung in Nachrichten vorhanden",),
+        ):
+            message = error.args[0]
+        st.session_state["api_errors"]["StockData Sentiment"] = message
+        return None, datetime.now(), False, f"StockData Sentiment: {message}"
 
 @st.cache_data(ttl=604800, show_spinner=False)
 def get_worldbank_data(country_code, indicator):
@@ -2760,7 +1928,7 @@ def get_worldbank_data(country_code, indicator):
         df = fetch_worldbank_live(country_code, indicator)
         return df, datetime.now(), True
     except Exception:
-        return generate_mock_worldbank(country_code, indicator), datetime.now(), False
+        return None, datetime.now(), False
 
 def parse_worldbank_latest(wb_result):
     try:
@@ -2825,151 +1993,6 @@ def get_snb_rate_cached():
     bps_change = int((latest_val - prev_val) * 100)
     return latest_val, bps_change
 
-
-
-# ----------------- NEWS LOADER & FALLBACKS -----------------
-@st.cache_data(ttl=60, show_spinner=False)
-def get_news_data_search(query, newsdata_key, newsapi_key):
-    debug_logs = []
-    articles = []
-    source = None
-    success = False
-
-    # 1. Test NewsData.io Key first with a simple check if present
-    if newsdata_key:
-        debug_logs.append("NewsData.io: API-Key vorhanden. Starte Verbindungstest...")
-        try:
-            url = "https://newsdata.io/api/1/latest"
-            params = {
-                "apikey": newsdata_key,
-                "q": "forex",
-                "size": 1
-            }
-            r = requests.get(url, params=params, timeout=10)
-            debug_logs.append(f"NewsData.io Test: HTTP Status {r.status_code}")
-            
-            if r.status_code == 200:
-                res = r.json()
-                if res.get("status") == "success":
-                    debug_logs.append("NewsData.io: Verbindungstest erfolgreich.")
-                    debug_logs.append(f"NewsData.io: Führe Suche für '{query}' aus...")
-                    params_actual = {
-                        "apikey": newsdata_key,
-                        "q": query,
-                        "language": "en,de"
-                    }
-                    r_actual = requests.get(url, params=params_actual, timeout=10)
-                    debug_logs.append(f"NewsData.io Suche: HTTP Status {r_actual.status_code}")
-                    if r_actual.status_code == 200:
-                        res_actual = r_actual.json()
-                        if res_actual.get("status") == "success" and res_actual.get("results"):
-                            for a in res_actual["results"]:
-                                articles.append({
-                                    "title": a.get("title") or "Ohne Titel",
-                                    "description": a.get("description") or "",
-                                    "url": a.get("link") or "#",
-                                    "source": a.get("source_id") or "NewsData",
-                                    "publishedAt": a.get("pubDate") or "",
-                                    "urlToImage": a.get("image_url"),
-                                    "api": "NewsData.io"
-                                })
-                            debug_logs.append(f"NewsData.io: Suche erfolgreich, {len(articles)} Artikel gefunden.")
-                            success = True
-                            source = "NewsData.io"
-                        else:
-                            debug_logs.append("NewsData.io: Keine passenden Artikel für diese Suchanfrage gefunden.")
-                    else:
-                        debug_logs.append(f"NewsData.io Suche fehlgeschlagen: HTTP {r_actual.status_code}. Antwort: {r_actual.text[:150]}")
-                else:
-                    debug_logs.append(f"NewsData.io Verbindungstest meldete Fehler: {res.get('results') or res.get('error')}")
-            else:
-                debug_logs.append(f"NewsData.io Verbindungstest fehlgeschlagen: HTTP {r.status_code}. Antwort: {r.text[:150]}")
-        except Exception as e:
-            debug_logs.append(f"NewsData.io: Netzwerkfehler: {str(e)}")
-    else:
-        debug_logs.append("NewsData.io: API-Key fehlt in .env.")
-
-    time.sleep(0.5)
-
-    # 2. Try NewsAPI.org
-    if newsapi_key:
-        debug_logs.append("NewsAPI.org: API-Key vorhanden. Starte Suche...")
-        
-        def query_newsapi(q_term):
-            url = "https://newsapi.org/v2/everything"
-            params = {
-                "q": q_term,
-                "apiKey": newsapi_key,
-                "sortBy": "publishedAt",
-                "pageSize": 25,
-                "language": "de,en"
-            }
-            r = requests.get(url, params=params, timeout=10)
-            debug_logs.append(f"NewsAPI.org Suche ({q_term[:30]}...): HTTP Status {r.status_code}")
-            if r.status_code == 200:
-                res = r.json()
-                if res.get("status") == "ok" and res.get("articles"):
-                    parsed_articles = []
-                    for a in res["articles"]:
-                        if a.get("title") and a.get("title") != "[Removed]":
-                            parsed_articles.append({
-                                "title": a.get("title"),
-                                "description": a.get("description") or "",
-                                "url": a.get("url") or "#",
-                                "source": a.get("source", {}).get("name") or "NewsAPI",
-                                "publishedAt": a.get("publishedAt") or "",
-                                "urlToImage": a.get("urlToImage"),
-                                "api": "NewsAPI.org"
-                            })
-                    return parsed_articles
-                else:
-                    debug_logs.append(f"NewsAPI.org ({q_term[:30]}...): Antwort enthielt keine Artikel.")
-            else:
-                debug_logs.append(f"NewsAPI.org fehlgeschlagen ({q_term[:30]}...): HTTP {r.status_code}. Antwort: {r.text[:100]}")
-            return []
-
-        na_articles = query_newsapi(query)
-        if not na_articles:
-            words = query.split()
-            base_q = words[0] if len(words) >= 1 else "EUR"
-            quote_q = words[1] if len(words) >= 2 else "USD"
-            simple_q = f"{base_q} {quote_q} forex"
-            debug_logs.append(f"NewsAPI.org: Erster Versuch leer. Weiche auf einfacheren Suchbegriff '{simple_q}' aus...")
-            na_articles = query_newsapi(simple_q)
-            
-        if na_articles:
-            debug_logs.append(f"NewsAPI.org: Suche erfolgreich, {len(na_articles)} Artikel gefunden.")
-            if not articles:
-                articles = na_articles
-                source = "NewsAPI.org (Fallback)"
-            else:
-                existing_titles = {art["title"].lower()[:50] for art in articles}
-                for a in na_articles:
-                    title_prefix = a["title"].lower()[:50]
-                    if title_prefix not in existing_titles:
-                        articles.append(a)
-                source = "Combined (NewsData & NewsAPI)"
-            success = True
-        else:
-            debug_logs.append("NewsAPI.org: Beide Suchversuche lieferten keine Artikel.")
-    else:
-        debug_logs.append("NewsAPI.org: API-Key fehlt in .env.")
-
-    if success and articles:
-        debug_logs.append(f"Zusammenfassung: API {source} verwendet, insgesamt {len(articles)} Artikel geladen.")
-        return articles[:25], source, True, datetime.now(), debug_logs
-
-    # Both failed completely
-    debug_logs.append("Zusammenfassung: Keine API lieferte Ergebnisse. News-APIs momentan nicht verfügbar. Weiche auf Mock-News aus.")
-    mock_articles = []
-    base_mock = generate_mock_news()
-    for m in base_mock:
-        m_copy = m.copy()
-        m_copy["title"] = f"[{query}] " + m_copy["title"]
-        m_copy["urlToImage"] = "https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=500&auto=format&fit=crop&q=80"
-        m_copy["api"] = "MOCK-News Engine"
-        mock_articles.append(m_copy)
-    return mock_articles, "News-APIs momentan nicht verfügbar (Demo-Modus)", False, datetime.now(), debug_logs
 
 
 # ----------------- HISTORICAL BACKTEST DATA HELPERS -----------------
@@ -3268,6 +2291,9 @@ def get_eodhd_bond_historical(ticker, target_date, api_key=EODHD_KEY):
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_official_2y_data(curr, target_date):
     """Two keyless official benchmark series; no alternate maturity or curve proxy."""
+    from source_contracts import publication_hold
+    if publication_hold(curr, "Geldpolitik"):
+        return None
     try:
         target = pd.Timestamp(target_date).normalize()
         end = min(target, pd.Timestamp(datetime.now().date()))
@@ -3280,7 +2306,8 @@ def get_official_2y_data(curr, target_date):
                 params={"format": "csv", "lang": "en", "startPeriod": start.strftime("%Y-%m-%d"),
                         "endPeriod": end.strftime("%Y-%m-%d")}, timeout=12)
             response.raise_for_status()
-            frame = pd.read_csv(io.StringIO(response.text.lstrip("\ufeff")), dtype=str)
+            # Preserve literal flags such as "NA" and "NULL" instead of treating them as empty.
+            frame = pd.read_csv(io.StringIO(response.text.lstrip("\ufeff")), dtype=str, keep_default_na=False)
             if len(frame.columns) != 3 or frame.columns[1] != series:
                 return None
             metadata = dict(zip(frame.iloc[:, 0], frame.iloc[:, 1]))
@@ -3289,7 +2316,7 @@ def get_official_2y_data(curr, target_date):
             for row in frame.itertuples(index=False, name=None):
                 if isinstance(row[0], str) and len(row[0]) == 10 and row[0][4] == "-" and row[0][7] == "-":
                     # Bundesbank flags such as provisional/estimated are not silently accepted.
-                    if pd.notna(row[2]) and str(row[2]).strip():
+                    if str(row[2]).strip():
                         continue
                     records.append({"date": row[0], "value": row[1]})
             source = f"Bundesbank (Germany 2Y benchmark; {series})"
@@ -3300,13 +2327,27 @@ def get_official_2y_data(curr, target_date):
                                             "end_date": end.strftime("%Y-%m-%d")}, timeout=12)
             response.raise_for_status()
             payload = response.json()
+            if not isinstance(payload, dict) or not isinstance(payload.get("seriesDetail"), dict):
+                return None
+            details = payload["seriesDetail"].get(series)
+            observations = payload.get("observations")
+            if not isinstance(details, dict) or not isinstance(observations, list):
+                return None
             # The BoC changed this label's punctuation while retaining the
             # exact two-year benchmark series identifier and observations.
-            if payload.get("seriesDetail", {}).get(series, {}).get("label") not in {
+            if details.get("label") not in {
                     "Benchmark bond yield: 2 year", "Benchmark bond yield, 2-year"}:
                 return None
-            records = [{"date": row.get("d"), "value": row.get(series, {}).get("v")}
-                       for row in payload.get("observations", [])]
+            for row in observations:
+                if not isinstance(row, dict) or not isinstance(row.get(series), dict):
+                    return None
+                day = row.get("d")
+                if not isinstance(day, str) or datetime.strptime(day, "%Y-%m-%d").date().isoformat() != day:
+                    return None
+                value = row[series].get("v")
+                if type(value) not in (str, int, float):
+                    return None
+                records.append({"date": day, "value": value})
             source = f"Bank of Canada (2Y benchmark; {series})"
         else:
             return None
@@ -3330,6 +2371,9 @@ def get_official_2y_data(curr, target_date):
 
 
 def get_genuine_2y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_key=EODHD_KEY):
+    from source_contracts import publication_hold
+    if publication_hold(curr, "Geldpolitik"):
+        return None, None, "UNAVAILABLE"
     if use_live_core_cache(target_date):
         detail = live_data.details(curr)
         observation = detail["_observations"].get("Geldpolitik", {})
@@ -3364,83 +2408,16 @@ def get_genuine_2y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_
             val, dt, is_live = get_fred_data_historical("DGS2", target_date, fred_key)
             if val is not None:
                 return val, dt, "FRED"
-        if eodhd_key or load_eodhd_bonds_cache():
-            val, dt, is_live = get_eodhd_bond_historical("US2Y.GBOND", target_date, eodhd_key)
-            if val is not None:
-                return val, dt, "EODHD (US2Y.GBOND)"
-                
-    # EUR: EODHD DE2Y.GBOND (transparently Germany 2Y)
-    elif curr == "EUR":
-        if eodhd_key or load_eodhd_bonds_cache():
-            val, dt, is_live = get_eodhd_bond_historical("DE2Y.GBOND", target_date, eodhd_key)
-            if val is not None:
-                return val, dt, "EODHD"
-                
-    # Other G8 currencies: genuine EODHD 2Y yields
-    elif curr in ["GBP", "JPY", "CHF", "CAD", "AUD", "NZD"]:
-        ticker_map = {
-            "GBP": "UK2Y.GBOND",
-            "JPY": "JP2Y.GBOND",
-            "CHF": "SW2Y.GBOND",
-            "CAD": "CA2Y.GBOND",
-            "AUD": "AU2Y.GBOND",
-            "NZD": "NZ2Y.GBOND"
-        }
-        ticker = ticker_map.get(curr)
-        if ticker:
-            val, dt, is_live = get_eodhd_bond_historical(ticker, target_date, eodhd_key)
-            if val is not None:
-                return val, dt, "EODHD"
-                
-    if check_demo_active():
-        mock_map = {
-            "USD": 4.25, "EUR": 2.75, "GBP": 4.35, "JPY": 0.15,
-            "CHF": 0.85, "CAD": 3.15, "AUD": 3.85, "NZD": 4.15
-        }
-        return mock_map.get(curr, 2.0), pd.to_datetime(target_date), "Demo Mock"
-        
+    # A cached GBOND price does not establish a licensed, matching 2Y series.
     return None, None, ""
 
+
 def get_genuine_5y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_key=EODHD_KEY):
-    """
-    Fetches genuine 5Y government benchmark bond yields.
-    Strictly forbids proxies, synthetic blends, or mock data.
-    If unavailable (e.g. CHF), returns None, None, '5Y YIELD UNAVAILABLE'.
-    """
-    if curr == "USD":
-        if fred_key:
-            val, dt, is_live = get_fred_data_historical("DGS5", target_date, fred_key)
-            if val is not None:
-                return val, dt, "FRED (DGS5)"
-        if eodhd_key or load_eodhd_bonds_cache():
-            val, dt, is_live = get_eodhd_bond_historical("US5Y.GBOND", target_date, eodhd_key)
-            if val is not None:
-                return val, dt, "EODHD (US5Y.GBOND)"
-                
-    elif curr == "EUR":
-        if eodhd_key or load_eodhd_bonds_cache():
-            val, dt, is_live = get_eodhd_bond_historical("DE5Y.GBOND", target_date, eodhd_key)
-            if val is not None:
-                return val, dt, "EODHD (Germany 5Y Benchmark)"
-                
-    elif curr in ["GBP", "CAD", "AUD", "NZD", "JPY"]:
-        ticker_map = {
-            "GBP": ("UK5Y.GBOND", "EODHD (UK 5Y Gilt)"),
-            "CAD": ("CA5Y.GBOND", "EODHD (Canada 5Y)"),
-            "AUD": ("AU5Y.GBOND", "EODHD (Australia 5Y)"),
-            "NZD": ("NZ5Y.GBOND", "EODHD (New Zealand 5Y)"),
-            "JPY": ("JP5Y.GBOND", "EODHD (Japan 5Y JGB)")
-        }
-        entry = ticker_map.get(curr)
-        if entry:
-            ticker, src_label = entry
-            val, dt, is_live = get_eodhd_bond_historical(ticker, target_date, eodhd_key)
-            if val is not None:
-                return val, dt, src_label
-                
-    elif curr == "CHF":
-        return None, None, "5Y YIELD UNAVAILABLE"
-        
+    """Private historical context only. Never substitute unlicensed GBOND data."""
+    if curr == "USD" and fred_key:
+        value, observed, _ = get_fred_data_historical("DGS5", target_date, fred_key)
+        if value is not None:
+            return value, observed, "FRED (DGS5)"
     return None, None, "5Y YIELD UNAVAILABLE"
 
 
@@ -3448,10 +2425,7 @@ def get_yield_series(curr):
     if curr == "USD":
         df, _, is_live = get_fred_data("DGS2", FRED_KEY)
         return df
-    else:
-        ticker = YIELD_2Y_SERIES.get(curr)
-        if ticker:
-            return get_eodhd_bond_data(ticker, EODHD_KEY)
+    # No approved 2Y history for the other currencies is stored here.
     return None
 
 
@@ -3888,102 +2862,6 @@ def get_historical_labor_data(target_date, key=FRED_KEY):
         return None
     return res
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_historical_news(pair, target_date, key=STOCKDATA_KEY):
-    if not key:
-        return None
-    symbol = pair.replace("/", "")
-    target_dt = pd.to_datetime(target_date)
-    date_str = target_dt.strftime("%Y-%m-%d")
-    url = f"https://api.stockdata.org/v1/news/all?language=en&symbols={symbol}&published_on={date_str}&api_token={key}"
-    try:
-        r = requests.get(url, timeout=10)
-        if r.status_code == 200:
-            res = r.json()
-            articles = res.get("data", [])
-            parsed = []
-            for art in articles[:5]:
-                parsed.append({
-                    "title": art.get("title"),
-                    "source": art.get("source"),
-                    "publishedAt": art.get("published_at"),
-                    "url": art.get("url"),
-                    "description": art.get("description"),
-                    "urlToImage": art.get("image_url") or "https://images.unsplash.com/photo-1611974789855-9c2a0a7236a3?w=500&auto=format&fit=crop&q=80",
-                    "api": "StockData API"
-                })
-            return parsed
-    except Exception:
-        pass
-    return None
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_historical_recommendations(pair, target_date, key=FINNHUB_KEY):
-    if not key:
-        return None
-    symbol = pair.replace("/", "")
-    url = f"https://finnhub.io/api/v1/stock/recommendation?symbol={symbol}&token={key}"
-    try:
-        r = requests.get(url, timeout=10)
-        if r.status_code == 200:
-            trends = r.json()
-            if isinstance(trends, list) and trends:
-                target_dt = pd.to_datetime(target_date)
-                valid = []
-                for t in trends:
-                    p_dt = pd.to_datetime(t.get("period"))
-                    if p_dt <= target_dt:
-                        valid.append((p_dt, t))
-                if valid:
-                    valid.sort(key=lambda x: x[0])
-                    latest_trend = valid[-1][1]
-                    
-                    buy_cnt = latest_trend.get("buy", 0) + latest_trend.get("strongBuy", 0)
-                    hold_cnt = latest_trend.get("hold", 0)
-                    sell_cnt = latest_trend.get("sell", 0) + latest_trend.get("strongSell", 0)
-                    
-                    return {
-                        "buy": buy_cnt,
-                        "hold": hold_cnt,
-                        "sell": sell_cnt,
-                        "strongBuy": latest_trend.get("strongBuy", 0),
-                        "strongSell": latest_trend.get("strongSell", 0),
-                        "targetMean": None,
-                        "targetHigh": None,
-                        "targetLow": None,
-                        "history": []
-                    }
-    except Exception:
-        pass
-    return None
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def get_historical_sentiment(pair, target_date, key=STOCKDATA_KEY):
-    if not key:
-        return None
-    symbol = pair.replace("/", "")
-    target_dt = pd.to_datetime(target_date)
-    date_str = target_dt.strftime("%Y-%m-%d")
-    url = f"https://api.stockdata.org/v1/news/all?language=en&symbols={symbol}&published_on={date_str}&api_token={key}"
-    try:
-        r = requests.get(url, timeout=10)
-        if r.status_code == 200:
-            res = r.json()
-            articles = res.get("data", [])
-            sentiments = []
-            for art in articles:
-                entities = art.get("entities", [])
-                for ent in entities:
-                    if ent.get("symbol") == symbol:
-                        sent_score = ent.get("sentiment_score")
-                        if sent_score is not None:
-                            sentiments.append(float(sent_score))
-            if sentiments:
-                avg_sent = sum(sentiments) / len(sentiments)
-                return avg_sent * 10.0
-    except Exception:
-        pass
-    return None
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_fcs_history_data_historical(pair, target_date, key=FCS_KEY):
@@ -4002,14 +2880,14 @@ def get_fcs_history_data_historical(pair, target_date, key=FCS_KEY):
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_historical_correlation_matrix(target_date):
-    target_dt = pd.to_datetime(target_date)
-    start_dt = target_dt - timedelta(days=30)
-    
-    limit_dt = datetime(2025, 12, 31)
-    if start_dt > limit_dt:
-        start_dt = limit_dt - timedelta(days=30)
-        target_dt = limit_dt
-        
+    try:
+        target_dt = pd.Timestamp(target_date)
+        if pd.isna(target_dt) or target_dt.tzinfo is not None or target_dt > pd.Timestamp.now():
+            return None, False
+        start_dt = target_dt - timedelta(days=30)
+    except (ValueError, TypeError, OverflowError):
+        return None, False
+
     start_str = start_dt.strftime("%Y-%m-%d")
     end_str = target_dt.strftime("%Y-%m-%d")
     
@@ -4029,7 +2907,10 @@ def get_historical_correlation_matrix(target_date):
                 
                 daily_rates = []
                 for date_str, val_dict in rates_dict.items():
-                    row = {"date": pd.to_datetime(date_str)}
+                    observed = pd.to_datetime(date_str, format="%Y-%m-%d")
+                    if not start_dt <= observed <= target_dt:
+                        return None, False
+                    row = {"date": observed}
                     for sym, val in val_dict.items():
                         if val is not None:
                             row[sym] = float(val)
@@ -4041,6 +2922,9 @@ def get_historical_correlation_matrix(target_date):
                 if not df_raw.empty and all(col in df_raw.columns for col in required):
                     df_raw = df_raw.dropna(subset=required)
                     
+                    if (df_raw["date"].duplicated().any() or (df_raw[required] <= 0).any().any()
+                            or not np.isfinite(df_raw[required].to_numpy()).all()):
+                        return None, False
                     if len(df_raw) >= 5:
                         df_pairs = pd.DataFrame()
                         df_pairs["EUR/USD"] = 1.0 / df_raw["EUR"]
@@ -4056,7 +2940,7 @@ def get_historical_correlation_matrix(target_date):
                         return corr, True
     except Exception:
         pass
-    return generate_mock_fcs_correlation(), False
+    return None, False
 
 
 
@@ -4389,49 +3273,21 @@ PMI_SERIES = {
 }
 
 def get_vix_value(target_date=None):
-    """Live VIX requires a centrally validated index observation; history is unchanged."""
-    if use_live_core_cache(target_date):
-        # No VIX index is currently collected. An ETF price or constant cannot
-        # certify today's volatility regime.
+    """No live VIX feed. Only an observed historical VIXCLS close can be used."""
+    from datetime import date
+    from math import isfinite
+    if target_date is None or use_live_core_cache(target_date):
         return None
-    if target_date is None:
-        target_date = datetime.now().strftime("%Y-%m-%d")
-        
     try:
-        val, _, _ = get_fred_data_historical("VIXCLS", target_date, FRED_KEY)
-        if val is not None and val > 0:
-            return float(val)
+        requested = date.fromisoformat(str(target_date)[:10])
+        val, observed, verified = get_fred_data_historical("VIXCLS", target_date, FRED_KEY)
+        if (verified is not True or type(val) not in (int, float) or not isfinite(val) or val <= 0
+                or observed is None or date.fromisoformat(str(observed)[:10]) != requested):
+            return None
+        return float(val)
     except Exception:
-        pass
+        return None
 
-    try:
-        df_vix, _, _ = get_fred_data("VIXCLS", FRED_KEY)
-        if df_vix is not None and not df_vix.empty:
-            val = float(df_vix.iloc[-1]["value"])
-            if val > 0:
-                return val
-    except Exception:
-        pass
-
-    try:
-        apifreaks_data = get_apifreaks_prices(APIFREAKS_KEY)
-        if apifreaks_data:
-            rates = apifreaks_data.get("rates", {})
-            vix_str = rates.get("VIX")
-            if vix_str is not None:
-                return float(vix_str)
-    except Exception:
-        pass
-
-    try:
-        if TIINGO_KEY:
-            tiingo_res = get_tiingo_prices("VIXY", TIINGO_KEY)
-            if tiingo_res and tiingo_res.get("close") is not None:
-                return float(tiingo_res.get("close"))
-    except Exception:
-        pass
-
-    return 15.0
 
 def explain_currency_score_bullets(curr: str, target_date=None) -> list:
     bullets = []
@@ -4828,7 +3684,7 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
                 status = "SOURCE_UNAVAILABLE" if live_data.temporary_source_outage(error) else "UNAVAILABLE"
                 return None, None, metric_type, source, series_id, status
             if df is not None and not df.empty:
-                if not is_live and not check_demo_active():
+                if not is_live:
                     pass
                 else:
                     target_dt = (pd.Timestamp.now(tz="UTC").tz_localize(None) if dt_str == datetime.now().strftime("%Y-%m-%d") else pd.to_datetime(dt_str))
@@ -4890,7 +3746,7 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
                 code = CURRENCIES[curr]["wb_code"]
                 val, act_dt, is_live = get_worldbank_data_historical(code, "FP.CPI.TOTL.ZG", target_date)
                 if val is not None:
-                    if is_live or check_demo_active():
+                    if is_live:
                         days_diff = (target_dt - pd.to_datetime(act_dt)).days
                         if days_diff <= 365 * 2:
                             if abs(val) <= 25.0:
@@ -4898,8 +3754,6 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
     except Exception:
         pass
         
-    if check_demo_active():
-        return 2.0, datetime.now().strftime("%Y-%m-%d"), "CPI_YOY", "Demo", "DEMO", "🟢 FRESH"
         
     return None, None, "CPI_YOY", "UNAVAILABLE", "NONE", "🔴 UNAVAILABLE"
 
@@ -5072,7 +3926,7 @@ def get_macro_observation_details(curr, category, target_date=None):
               "freshness": "UNAVAILABLE", "frequency": "monthly" if category == "Arbeitsmarkt" else "quarterly"}
     try:
         df, _, is_live = get_fred_data(series_id, FRED_KEY)
-        if df is not None and not df.empty and (is_live or check_demo_active()):
+        if df is not None and not df.empty and is_live:
             frame = df.copy()
             frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
             frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
@@ -5093,7 +3947,7 @@ def get_macro_observation_details(curr, category, target_date=None):
                                                   90 if category == "Arbeitsmarkt" else 180,
                                                   monthly=category == "Arbeitsmarkt")
                 valid_range = value is not None and (0 <= value <= 25 if category == "Arbeitsmarkt" else abs(value) <= 25)
-                result.update(date=age_observed.strftime("%Y-%m-%d"), source="FRED" if is_live else "Demo",
+                result.update(date=age_observed.strftime("%Y-%m-%d"), source="FRED",
                               freshness=freshness if valid_range else "FAILED")
                 if curr == "USD" and category == "Arbeitsmarkt" and series_id == "UNRATE" and is_live:
                     result["source_url"] = "https://fred.stlouisfed.org/series/UNRATE"
@@ -5111,7 +3965,7 @@ def get_macro_observation_details(curr, category, target_date=None):
             value, observed, is_live = get_worldbank_data_historical(CURRENCIES[curr]["wb_code"], indicator, target_dt)
             value = finite_number(value)
             freshness = observation_freshness(observed, target_dt, 730, 730)
-            if value is not None and abs(value) <= 25 and freshness == "FRESH" and (is_live or check_demo_active()):
+            if value is not None and abs(value) <= 25 and freshness == "FRESH" and is_live:
                 result.update(value=value, date=pd.to_datetime(observed).strftime("%Y-%m-%d"),
                               source="World Bank (Historical Annual)", series_id=indicator,
                               freshness="HISTORICAL_ANNUAL", frequency="annual")
@@ -5269,7 +4123,7 @@ def get_surprise_points(curr: str, category: str, target_date=None) -> float:
 def detect_market_regime(curr: str, target_date=None) -> str:
     try:
         vix = get_vix_value(target_date)
-        if vix is None and use_live_core_cache(target_date):
+        if vix is None:
             return "Unbekannt (VIX nicht geprüft)"
         if vix > 22.0:
             return "Risk-Off"
@@ -5291,10 +4145,10 @@ def detect_market_regime(curr: str, target_date=None) -> str:
         m_val = pmi_data.get("m_last")
         s_val = pmi_data.get("s_last")
         pmi_vals = [v for v in [m_val, s_val] if v is not None and v > 0]
-        pmi_avg = np.mean(pmi_vals) if pmi_vals else 50.0
+        pmi_avg = np.mean(pmi_vals) if len(pmi_vals) == 2 else None
         
         gdp = get_gdp_yoy_value(curr, target_date)
-        if pmi_avg < 50.0 and gdp < 1.0:
+        if pmi_avg is not None and gdp is not None and pmi_avg < 50.0 and gdp < 1.0:
             return "Growth"
             
         yield_val, _, _ = get_fred_data_historical(YIELD_SERIES[curr], dt_str, fred_key)
@@ -5457,8 +4311,6 @@ CORE_FACTOR_WEIGHTS = {"Geldpolitik": 35.0, "Inflation": 20.0, "Arbeitsmarkt": 2
 
 
 def use_live_core_cache(target_date=None):
-    if check_demo_active():
-        return False
     live_date = target_date is None or pd.Timestamp(target_date).date() == datetime.now().date()
     return live_date and (os.environ.get("FX_COLLECTOR") != "1" or os.environ.get("FX_READ_CORE_CACHE") == "1")
 
@@ -5473,7 +4325,7 @@ def live_core_observation_for_display(details, factor):
         reason = details.get("_blocking_reasons", {}).get(factor) or "CORE-Faktor nicht freigegeben"
         observation["_display_status"] = f"Gesperrt: {reason}"
     else:
-        observation["_display_status"] = "Geprüft"
+        observation["_display_status"] = details.get("_display_status", {}).get(factor, "Geprüft")
     return observation
 
 
@@ -5752,201 +4604,6 @@ def save_backtest_decision(decision):
     return decisions
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def get_roro_index(fred_key, tiingo_key, apifreaks_key=None):
-    debug_logs = []
-    
-    # 1. Check API Key presence
-    if fred_key:
-        debug_logs.append("FRED: API-Key in .env vorhanden.")
-    else:
-        debug_logs.append("FRED: API-Key fehlt in .env.")
-        
-    if apifreaks_key:
-        debug_logs.append("APIFreaks: API-Key in .env vorhanden.")
-    else:
-        debug_logs.append("APIFreaks: API-Key fehlt in .env.")
-
-    def query_fred(series_id, key):
-        url = f"https://api.stlouisfed.org/fred/series/observations?series_id={series_id}&api_key={key}&file_type=json&observation_start=2015-01-01"
-        return requests.get(url, timeout=8)
-
-    # 2. Test general FRED key validity with FEDFUNDS
-    fred_works = False
-    if fred_key:
-        debug_logs.append("FRED: Teste API-Verbindung mit Indikator 'FEDFUNDS'...")
-        try:
-            r = query_fred("FEDFUNDS", fred_key)
-            debug_logs.append(f"FRED (FEDFUNDS) Test: HTTP Status {r.status_code}")
-            if r.status_code == 200:
-                obs = r.json().get("observations", [])
-                if obs:
-                    fred_works = True
-                    debug_logs.append("FRED: Verbindungstest erfolgreich. FEDFUNDS geladen.")
-                else:
-                    debug_logs.append("FRED: Antwort für FEDFUNDS war leer (keine observations).")
-            else:
-                debug_logs.append(f"FRED: Verbindungstest fehlgeschlagen mit HTTP {r.status_code}. Antwort: {r.text[:150]}")
-        except Exception as e:
-            debug_logs.append(f"FRED: Netzwerkfehler bei Verbindungstest: {str(e)}")
-
-    # 3. Attempt KCRORO
-    if fred_works:
-        debug_logs.append("FRED: Versuche primären RORO-Indikator 'KCRORO' zu laden...")
-        try:
-            r = query_fred("KCRORO", fred_key)
-            debug_logs.append(f"FRED (KCRORO) Abfrage: HTTP Status {r.status_code}")
-            if r.status_code == 200:
-                obs = r.json().get("observations", [])
-                parsed = []
-                for o in obs:
-                    if o["value"] != ".":
-                        parsed.append({"date": o["date"], "value": float(o["value"])})
-                if parsed:
-                    val = float(parsed[-1]["value"])
-                    dt = pd.to_datetime(parsed[-1]["date"])
-                    debug_logs.append("FRED (KCRORO) erfolgreich geladen.")
-                    return val, dt, "FRED Risk-On/Risk-Off (KCRORO)", debug_logs
-                else:
-                    debug_logs.append("FRED (KCRORO): Observations waren leer oder ungültig.")
-            else:
-                debug_logs.append(f"FRED (KCRORO) fehlgeschlagen: HTTP {r.status_code}. Antwort: {r.text[:150]}")
-        except Exception as e:
-            debug_logs.append(f"FRED (KCRORO): Netzwerkfehler: {str(e)}")
-
-    # 4. Swap: Option A1: VIX via APIFreaks immediately after FRED KCRORO
-    if apifreaks_key:
-        debug_logs.append("Weiche auf Option A1 aus: APIFreaks VIX Index...")
-        try:
-            url = "https://api.apifreaks.com/v1.0/commodity/rates/latest"
-            params = {
-                "apiKey": apifreaks_key,
-                "symbols": "VIX",
-                "updates": "1m"
-            }
-            r = requests.get(url, params=params, timeout=10)
-            debug_logs.append(f"APIFreaks (VIX) Abfrage: HTTP Status {r.status_code}")
-            if r.status_code == 200:
-                data = r.json()
-                if data and data.get("success") and "rates" in data:
-                    rates = data["rates"]
-                    vix_val = rates.get("VIX")
-                    if vix_val is not None:
-                        val = float(vix_val)
-                        dt_str = data.get("date", "")
-                        dt = pd.to_datetime(dt_str) if dt_str else datetime.now()
-                        debug_logs.append(f"APIFreaks (VIX): Erfolgreich geladen (Wert: {val:.2f}).")
-                        return val, dt, "APIFreaks VIX Volatilitätsindex", debug_logs
-                    else:
-                        debug_logs.append("APIFreaks (VIX): VIX-Wert nicht in Antwort gefunden.")
-                else:
-                    debug_logs.append("APIFreaks (VIX): Antwort war leer oder ungültig.")
-            else:
-                debug_logs.append(f"APIFreaks (VIX) fehlgeschlagen: HTTP {r.status_code}. Antwort: {r.text[:150]}")
-        except Exception as e:
-            debug_logs.append(f"APIFreaks (VIX): Netzwerkfehler: {str(e)}")
-    else:
-        debug_logs.append("APIFreaks: API-Key (APIFREAKS_API_KEY) fehlt in .env. Option A1 (VIX) übersprungen.")
-
-    # 5. Swap: Option A2: VIX via Tiingo (VIXY)
-    if tiingo_key:
-        debug_logs.append("Weiche auf Option A2 aus: Tiingo VIXY Index...")
-        try:
-            url = "https://api.tiingo.com/tiingo/daily/VIXY/prices"
-            headers = {"Authorization": f"Token {tiingo_key}"}
-            r = requests.get(url, headers=headers, timeout=10)
-            debug_logs.append(f"Tiingo (VIXY) Abfrage: HTTP Status {r.status_code}")
-            if r.status_code == 200:
-                data = r.json()
-                if data and isinstance(data, list):
-                    latest_vix = data[-1]
-                    val = float(latest_vix["close"])
-                    dt_str = latest_vix.get("date", "")
-                    dt = pd.to_datetime(dt_str) if dt_str else datetime.now()
-                    debug_logs.append(f"Tiingo (VIXY): Erfolgreich geladen (Schlusskurs: {val:.2f}).")
-                    return val, dt, "Tiingo VIXY Volatilitätsindex", debug_logs
-                else:
-                    debug_logs.append("Tiingo (VIXY): Antwort war leer oder ungültig.")
-            else:
-                debug_logs.append(f"Tiingo (VIXY) fehlgeschlagen: HTTP {r.status_code}. Antwort: {r.text[:150]}")
-        except Exception as e:
-            debug_logs.append(f"Tiingo (VIXY): Netzwerkfehler: {str(e)}")
-    else:
-        debug_logs.append("Tiingo: API-Key (TIINGO_API_KEY) fehlt in .env. Option A2 (VIX) übersprungen.")
-
-    # 5. Option B: 10Y-2Y Spread over FRED
-    if fred_works:
-        debug_logs.append("Weiche auf Option B aus: FRED 10Y-2Y Spread (DGS10 - DGS2)...")
-        try:
-            r_10y = query_fred("DGS10", fred_key)
-            r_2y = query_fred("DGS2", fred_key)
-            debug_logs.append(f"FRED DGS10 Abfrage: HTTP Status {r_10y.status_code}")
-            debug_logs.append(f"FRED DGS2 Abfrage: HTTP Status {r_2y.status_code}")
-            if r_10y.status_code == 200 and r_2y.status_code == 200:
-                obs_10y = r_10y.json().get("observations", [])
-                obs_2y = r_2y.json().get("observations", [])
-                parsed_10y = {o["date"]: float(o["value"]) for o in obs_10y if o["value"] != "."}
-                parsed_2y = {o["date"]: float(o["value"]) for o in obs_2y if o["value"] != "."}
-                
-                common_dates = sorted(list(set(parsed_10y.keys()).intersection(set(parsed_2y.keys()))))
-                if common_dates:
-                    latest_date = common_dates[-1]
-                    val = parsed_10y[latest_date] - parsed_2y[latest_date]
-                    dt = pd.to_datetime(latest_date)
-                    debug_logs.append(f"FRED (10Y-2Y): Spread erfolgreich berechnet ({val:+.4f}%).")
-                    return val, dt, "FRED 10Y-2Y Spread (DGS10 - DGS2)", debug_logs
-                else:
-                    debug_logs.append("FRED (10Y-2Y): Keine gemeinsamen Datumsangaben gefunden.")
-            else:
-                debug_logs.append("FRED (10Y-2Y): Fehlerhafte Statuscodes bei DGS10 oder DGS2.")
-        except Exception as e:
-            debug_logs.append(f"FRED (10Y-2Y): Netzwerkfehler: {str(e)}")
-
-    # 6. Option C: USD/JPY Daily Change Proxy
-    debug_logs.append("Weiche auf Option C aus: USD/JPY Exchange Rate Proxy...")
-    try:
-        url = "https://currencyapi.vitalmedx.com/api/v1/timeseries"
-        params = {
-            "start_date": "2025-12-20",
-            "end_date": "2025-12-31",
-            "base": "USD",
-            "symbols": "JPY"
-        }
-        r = requests.get(url, params=params, timeout=10)
-        debug_logs.append(f"CurrencyArchiveAPI USD/JPY: HTTP Status {r.status_code}")
-        if r.status_code == 200:
-            data = r.json()
-            if data.get("success") and "data" in data:
-                rates_dict = data["data"].get("rates", {})
-                sorted_dates = sorted(rates_dict.keys())
-                parsed = []
-                for d in sorted_dates:
-                    val = rates_dict[d].get("JPY")
-                    if val is not None:
-                        parsed.append((d, float(val)))
-                if len(parsed) >= 2:
-                    latest_close = parsed[-1][1]
-                    prev_close = parsed[-2][1]
-                    change = (latest_close - prev_close) / prev_close
-                    dt = pd.to_datetime(parsed[-1][0])
-                    debug_logs.append(f"CurrencyArchiveAPI (USD/JPY): Erfolgreich geladen (Änderung: {change:+.2%}).")
-                    return change, dt, "USD/JPY Proxy (Tagesänderung)", debug_logs
-                else:
-                    debug_logs.append("CurrencyArchiveAPI USD/JPY: Weniger als 2 Kurse im Zeitraum gefunden.")
-            else:
-                debug_logs.append("CurrencyArchiveAPI USD/JPY: Fehlermeldung in JSON-Antwort.")
-        else:
-            debug_logs.append(f"CurrencyArchiveAPI USD/JPY fehlgeschlagen: HTTP {r.status_code}. Antwort: {r.text[:150]}")
-    except Exception as e:
-        debug_logs.append(f"CurrencyArchiveAPI USD/JPY: Netzwerkfehler: {str(e)}")
-
-    debug_logs.append("FRED: Alle Indikatoren und alternative Fallbacks fehlgeschlagen.")
-    return None, None, None, debug_logs
-
-
-
-
-
 # ----------------- Helper Functions -----------------
 def calculate_smas(df):
     if len(df) >= 50:
@@ -6213,23 +4870,10 @@ def _live_cot_report_date(value, short_format=False):
 
 
 def _live_cot_source_reference(value):
-    from urllib.parse import urlsplit
-    message = "Herkunft muss ein HTTPS-Link ohne Zugangsdaten, Query oder Fragment sein."
-    if (not isinstance(value, str) or not value.strip() or len(value.strip()) > 500
-            or any(character.isspace() or ord(character) < 32 or character in '<>"\\' for character in value.strip())):
-        raise ValueError(message)
-    reference = value.strip()
-    try:
-        parsed = urlsplit(reference)
-        if (parsed.scheme.lower() != "https" or not parsed.hostname or parsed.username is not None
-                or parsed.password is not None or parsed.query or parsed.fragment):
-            raise ValueError(message)
-        parsed.port  # Reject malformed ports; this performs no connection.
-        host = parsed.hostname.encode("idna").decode("ascii")
-        if not all(character.isalnum() or character in ".-:" for character in host):
-            raise ValueError(message)
-    except (ValueError, UnicodeError):
-        raise ValueError(message) from None
+    from publication_guard import safe_manual_reference
+    reference = value.strip() if isinstance(value, str) else None
+    if not safe_manual_reference(reference):
+        raise ValueError("Bitte einen öffentlichen HTTPS-Link ohne private Angaben, Zugangsdaten, Query oder Fragment verwenden.")
     return reference
 
 
@@ -6316,22 +4960,25 @@ def parse_live_cot_frames(symbol_code, frames, now):
             matching = frame[frame[code_col].map(_live_cot_contract_code) == code].copy()
             if matching.empty:
                 continue
-            expected_market = {"099741": "EURO FX - CHICAGO MERCANTILE EXCHANGE",
-                               "098662": "USD INDEX - ICE FUTURES U.S."}.get(code)
-            market_col = next((column for column in ("Market and Exchange Names", "Market_and_Exchange_Names")
-                               if column in matching.columns), None)
-            if expected_market and market_col:
-                names = matching[market_col].map(lambda value: " ".join(str(value).upper().split()))
-                if (names != expected_market).any():
-                    result.update(status="INVALID", reason="COT-Kontraktkennung und amtlicher Marktname widersprechen sich.")
-                    return result
+            from cot_context import market_name
+            expected_market = market_name(code)
+            for column in ("Market and Exchange Names", "Market_and_Exchange_Names"):
+                if expected_market and column in matching:
+                    names = matching[column].map(lambda value: " ".join(str(value).upper().split()))
+                    if (names != expected_market).any():
+                        result.update(status="INVALID", reason="COT-Kontraktkennung und amtlicher Marktname widersprechen sich.")
+                        return result
             date_col = next((column for column in ("As of Date in Form YYYY-MM-DD", "As of Date in Form YYMMDD")
                              if column in matching.columns), None)
             if date_col is None or long_col not in matching or short_col not in matching:
                 result.update(status="INVALID", reason="COT-Berichtsdatum oder Long-/Short-Pflichtspalten fehlen.")
                 return result
-            matching["as_of"] = matching[date_col].map(
-                lambda value: _live_cot_report_date(value, date_col == "As of Date in Form YYMMDD"))
+            dates = matching[date_col]
+            if date_col.endswith("YYYY-MM-DD") and all(isinstance(d, str) and len(d) == 10 for d in dates):
+                matching["as_of"] = pd.to_datetime(dates, format="%Y-%m-%d", errors="coerce", utc=True)
+            else:
+                matching["as_of"] = dates.map(
+                    lambda value: _live_cot_report_date(value, date_col == "As of Date in Form YYMMDD"))
             if "As of Date in Form YYYY-MM-DD" in matching and "As of Date in Form YYMMDD" in matching:
                 second_dates = matching["As of Date in Form YYMMDD"].map(
                     lambda value: _live_cot_report_date(value, True))
@@ -6341,8 +4988,14 @@ def parse_live_cot_frames(symbol_code, frames, now):
             if matching["as_of"].isna().any():
                 result.update(status="INVALID", reason="COT-Berichtsdatum ist nicht gültig auswertbar.")
                 return result
-            for original, normalized in ((long_col, "long"), (short_col, "short")):
+            for original, alias, normalized in ((long_col, "NonComm_Positions_Long_All", "long"),
+                                                (short_col, "NonComm_Positions_Short_All", "short")):
                 matching[normalized] = matching[original].map(_live_cot_number)
+                if alias in matching:
+                    other = matching[alias].map(_live_cot_number)
+                    if other.isna().any() or (matching[normalized] != other).any():
+                        result.update(status="INVALID", reason="COT-Positionsspalten widersprechen sich.")
+                        return result
                 matching[normalized] = matching[normalized].map(
                     lambda value: value if pd.notna(value) and value >= 0 and float(value).is_integer() else np.nan)
             selected_frames.append(matching[["as_of", "long", "short"]])
@@ -6362,9 +5015,10 @@ def parse_live_cot_frames(symbol_code, frames, now):
         if selected.loc[selected["as_of"] == latest, ["long", "short"]].isna().any().any():
             result.update(status="INVALID", reason="Neueste COT-Position ist fehlend oder keine zulässige Kontraktzahl.")
             return result
-        for _, group in selected.groupby("as_of"):
-            values = group[["long", "short"]]
-            if len(values) > 1 and (values.isna().any().any() or len(values.drop_duplicates()) > 1):
+        duplicates = selected[selected.duplicated("as_of", keep=False)]
+        if not duplicates.empty:
+            if (duplicates[["long", "short"]].isna().any().any()
+                    or duplicates.drop_duplicates().duplicated("as_of").any()):
                 result.update(status="INVALID", reason="Widersprüchliche COT-Berichte für denselben Kontrakt und Berichtstag.")
                 return result
         sample = selected.dropna(subset=["long", "short"]).drop_duplicates("as_of").tail(156)
@@ -6381,7 +5035,10 @@ def parse_live_cot_frames(symbol_code, frames, now):
         return result
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+from shared_snapshot import display_context
+
+
+@display_context
 def load_live_cot_context(revision):
     """Read a collector artifact; never contact CFTC from a UI instance."""
     from cot_context import decode_context, read_context
@@ -6391,7 +5048,7 @@ def load_live_cot_context(revision):
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         return None
     import requests as github_http
-    from shared_snapshot import _get, _decode, _time, _atomic, Limited, RAW_BASE
+    from shared_snapshot import _get, _decode, _time, _atomic, Limited, context_url
     cooldown = live_data.runtime_directory() / "cot-reader-cooldown.json"
     try:
         if cooldown.exists():
@@ -6407,7 +5064,7 @@ def load_live_cot_context(revision):
     client.headers.update({"User-Agent": "fx-cot-snapshot", "Accept": "application/json"})
     client.mount("https://", github_http.adapters.HTTPAdapter(max_retries=0))
     try:
-        raw = _get(client, RAW_BASE + revision + "/cot_context.json", checked,
+        raw = _get(client, context_url(client, revision, "cot_context.json"), checked,
                    time.monotonic() + 20)
         return decode_context(raw, now=checked)
     except Limited as error:
@@ -6421,6 +5078,12 @@ def load_live_cot_context(revision):
         return None
     finally:
         client.close()
+
+
+@display_context
+def load_daily_reference(revision):
+    from ecb_daily import pinned_bulletin
+    return pinned_bulletin(revision, live_data.runtime_directory(), live_data.now_utc())
 
 
 def collect_live_cot_context():
@@ -6444,7 +5107,7 @@ def _live_cot_inputs(now):
     except Exception:
         context = None
     try:
-        manual = load_live_manual_cot()
+        manual = load_live_manual_cot() if operator_is_authorized() else {}
     except Exception:
         manual = {"_store_error": True}
     return frames, manual if isinstance(manual, dict) else {"_store_error": True}, context
@@ -6500,6 +5163,9 @@ def _live_cot_select(curr, frames, manual, now, context=None):
     code = LIVE_COT_SYMBOLS.get(curr)
     if code:
         result = _live_cot_publication(parse_live_cot_frames(code, frames, now), context, now)
+        if isinstance(context, dict) and context.get("last_error") == "COT_WEEKLY_INVALID":
+            result.update(status="UNAVAILABLE", percentile=None,
+                          reason="Die wöchentliche CFTC-Datei hat die Datenprüfung nicht bestanden.")
     else:
         result = _live_cot_result(now, reason="Keine automatische COT-Kontraktzuordnung für diese Währung.")
         result["source"] = "Keine automatische COT-Quelle zugeordnet"
@@ -6560,9 +5226,21 @@ def _live_cot_json_object(pairs):
     return result
 
 
+def _live_cot_store_path():
+    """The tracked legacy file is read-only and never a write destination."""
+    for path in (".manual_cot.private.json", "manual_cot.json"):
+        if os.path.islink(path):
+            raise ValueError("Manuelle COT-Ablage ist nicht verfügbar.")
+        if os.path.exists(path):
+            return path
+    return ".manual_cot.private.json"
+
+
 def load_live_manual_cot():
-    """Read the live manual store strictly; never alter the historical reader or file."""
-    file_path = "manual_cot.json"
+    """Only operators may load manual data, including any legacy fallback."""
+    if not operator_is_authorized():
+        return {}
+    file_path = _live_cot_store_path()
     if not os.path.exists(file_path):
         return {}
     message = "Manuelle COT-Ablage ist nicht lesbar oder ungültig."
@@ -6592,10 +5270,11 @@ def save_manual_cot_entry(curr, position, net_pos, percentile, date_str, source_
     if checked["status"] != "VALID":
         raise ValueError(checked["reason"])
     entry["percentile"] = checked["percentile"]
-    file_path = "manual_cot.json"
-    if os.path.exists(file_path):
+    file_path = ".manual_cot.private.json"
+    existing_path = _live_cot_store_path()
+    if os.path.exists(existing_path):
         try:
-            with open(file_path, "r", encoding="utf-8") as existing:
+            with open(existing_path, "r", encoding="utf-8") as existing:
                 cot_data = json.load(existing, parse_constant=_live_cot_reject_json_constant,
                                      object_pairs_hook=_live_cot_json_object)
         except (OSError, ValueError):
@@ -6624,6 +5303,11 @@ def save_manual_cot_entry(curr, position, net_pos, percentile, date_str, source_
                 os.remove(temporary_path)
             except OSError:
                 pass
+
+def check_demo_active():
+    """Compatibility for the frozen historical COT routine. Never use simulated data."""
+    return False
+
 
 def get_latest_cot_percentile(curr, target_date=None):
     # Check manual COT input first
@@ -6941,34 +5625,47 @@ invalid_pair = False
 base_curr = "USD"
 quote_curr = "EUR"
 selected_pair = "USD/EUR"
-latest_close = 0.0
 cot_live_rows = None
 
 if not getattr(st, "_mock_mode", False):
     with st.sidebar:
         st.title("Analyse-Einstellungen")
-        demo_mode_chk = st.checkbox('Demo Mode (Mock-Daten aktiv)', value=False, key="demo_mode_chk")
         st.markdown("### Währungspaar")
-        preferred_base = st.query_params.get("fx_base", "USD")
-        base_index = list(CURRENCIES).index(preferred_base) if preferred_base in CURRENCIES else 0
-        base_curr = st.selectbox("Basiswährung (Base)", options=list(CURRENCIES.keys()), index=base_index)
-        preferred_quote = st.query_params.get("fx_quote", "EUR")
-        quote_index = list(CURRENCIES).index(preferred_quote) if preferred_quote in CURRENCIES else 1
-        quote_curr = st.selectbox("Quote-Währung (Quote)", options=list(CURRENCIES.keys()), index=quote_index)
+        choices = list(CURRENCIES)
+        for side, default in (("base", "USD"), ("quote", "EUR")):
+            key = "sidebar_" + side
+            if st.session_state.get(key) not in choices:
+                preferred = st.query_params.get("fx_" + side)
+                st.session_state[key] = preferred if preferred in choices else default
+
+        def sync_pair_side(source, target):
+            st.session_state[target] = st.session_state[source]
+
+        base_curr = st.selectbox("Basiswährung (Base)", choices, key="sidebar_base",
+                                 on_change=sync_pair_side, args=("sidebar_base", "pair_div_base"))
+        quote_curr = st.selectbox("Quote-Währung (Quote)", choices, key="sidebar_quote",
+                                  on_change=sync_pair_side, args=("sidebar_quote", "pair_div_quote"))
         selected_pair = f"{base_curr}/{quote_curr}"
         
         invalid_pair = (base_curr == quote_curr)
         if invalid_pair:
             st.error('Basis- und Quote-Währung dürfen nicht identisch sein.')
             
-        show_all_pairs = st.checkbox("Alle Paare anzeigen (inkl. Neutral)", value=False, key="show_all_pairs_chk")
         with st.expander('Betreiberzugang', expanded=False):
-            if load_api_key("DASHBOARD_OPERATOR_PASSWORD"):
-                st.text_input("Betreiber-Passwort", type="password", key="operator_password")
+            from operator_access import configured
+            if operator_is_authorized():
+                st.caption("Als Betreiber angemeldet")
+                st.button("Abmelden", key="operator_logout", on_click=logout_operator)
+            elif configured(load_api_key("DASHBOARD_OPERATOR_PASSWORD")):
+                with st.form("operator_login", clear_on_submit=True):
+                    st.text_input("Betreiber-Passwort", type="password", key="operator_password")
+                    st.form_submit_button("Anmelden", key="operator_login_submit", on_click=submit_operator_login)
+                if st.session_state.pop("_operator_denied", False):
+                    st.error("Anmeldung fehlgeschlagen.")
             else:
                 st.caption("Bearbeitungsfunktionen sind gesperrt. Betreiberzugang ist nicht eingerichtet.")
-        st.button('System-Cache leeren', on_click=st.cache_data.clear, disabled=not operator_is_authorized())
-        
+        st.button('System-Cache leeren', on_click=clear_operator_cache, disabled=not operator_is_authorized())
+
         st.markdown("---")
         st.markdown("### Verifizierte Leitzinsen")
         st.caption("Automatisch verifizierte Leitzinssätze (Official Central-Bank Sources):")
@@ -6979,8 +5676,7 @@ if not getattr(st, "_mock_mode", False):
             pol = rates_obj.get(c, {})
             if use_live_core_cache():
                 pol = _policy_live_display(pol)
-            last_rate = (None if pol.get("verification_status") == "🔴 MANUAL OVERRIDE"
-                         else pol.get("last_verified_rate", pol.get("rate")))
+            last_rate = pol.get("last_verified_rate", pol.get("rate"))
             r_val = pol.get("rate")
             p_val = pol.get("previous_rate", r_val)
             stat = pol.get("verification_status", "🔴 OFFICIAL SOURCE UNAVAILABLE")
@@ -6997,94 +5693,54 @@ if not getattr(st, "_mock_mode", False):
                 "Last Verified": pol.get("verified_at", "N/A"),
                 "Source": pol.get("primary_source", "Central Bank")
             })
-        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", display_columns=(0, 3))
+        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", defer_download=operator_is_authorized(), display_columns=(0, 3))
 
         if st.button('Gemeinsamen Datensatz neu anzeigen'):
             st.rerun()
         st.caption("Offizielle Leitzinsen werden ausschließlich vom zentralen Collector geprüft. Die gemeinsame Ablage wird höchstens alle fünf Minuten abgerufen.")
 
-        with st.expander('Advanced / Emergency Manual Override', expanded=False):
-            st.caption("Standard: AUS. Manuelle Werte sind als Override gekennzeichnet. Der Live-CORE verwendet weiterhin den zentral geprüften Collector-Datensatz.")
-            emergency_on = st.checkbox("Manuelles Emergency-Override aktivieren", value=False, key="emergency_manual_rates_override", disabled=not operator_is_authorized())
+        with st.expander('Manuelle Leitzinsansicht', expanded=False):
+            st.caption("Nur für das Zinsdiagramm dieser Sitzung. Die amtliche Tabelle, ihr CSV-Export "
+                       "und der Live-CORE verwenden weiterhin die zentral geprüften Daten.")
+            emergency_on = st.checkbox("Manuelle Eingaben aktivieren", value=False,
+                                       key="emergency_manual_rates_override", disabled=not operator_is_authorized())
             if emergency_on and operator_is_authorized():
-                st.warning('MANUAL POLICY RATE OVERRIDE ACTIVE – Manuelle Leitzinswerte sind aktiv. Der Live-CORE liest den zentral geprüften Datensatz.')
-                st.number_input("European Central Bank (EUR) %", min_value=0.0, max_value=15.0, key="manual_rate_EUR", value=2.25, step=0.05)
-                st.number_input("Federal Reserve (USD) %", min_value=0.0, max_value=15.0, key="manual_rate_USD", value=3.50, step=0.05)
-                st.number_input("Bank of England (GBP) %", min_value=0.0, max_value=15.0, key="manual_rate_GBP", value=3.75, step=0.05)
-                st.number_input("Bank of Japan (JPY) %", min_value=-5.0, max_value=15.0, key="manual_rate_JPY", value=1.00, step=0.05)
-                st.number_input("Swiss National Bank (CHF) %", min_value=-5.0, max_value=15.0, key="manual_rate_CHF", value=0.00, step=0.05)
-                st.number_input("Bank of Canada (CAD) %", min_value=0.0, max_value=15.0, key="manual_rate_CAD", value=2.25, step=0.05)
-                st.number_input("Reserve Bank of Australia (AUD) %", min_value=0.0, max_value=15.0, key="manual_rate_AUD", value=4.35, step=0.05)
-                st.number_input("Reserve Bank of New Zealand (NZD) %", min_value=0.0, max_value=15.0, key="manual_rate_NZD", value=2.50, step=0.05)
-        
+                st.caption("Leere Felder behalten den amtlichen Status. Für einen Nullzins ausdrücklich 0 eingeben.")
+                for code in ("EUR", "USD", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"):
+                    bank = POLICY_RATE_DEFINITIONS[code]["central_bank"]
+                    st.number_input(f"{bank} ({code}) %", min_value=-5.0 if code in ("JPY", "CHF") else 0.0,
+                                    max_value=15.0, key=f"manual_rate_{code}", value=None, step=0.05,
+                                    placeholder="Keine manuelle Eingabe")
+
         with st.expander('COT-Status', expanded=False):
             cot_live_rows = get_live_cot_rows()
             usable_count = sum(row["status"] == "VALID" for row in cot_live_rows)
             st.write(f"**Berichtsdatum zulässig:** {usable_count}/8 Währungen")
             st.caption("As-of ist der Positionsstichtag. Automatische Werte werden mit dem planmäßigen CFTC-Bericht abgeglichen; tatsächliche Veröffentlichungszeit unbekannt. Abruf und Plantermin stehen in den Details.")
             render_table(st, pd.DataFrame(cot_live_rows)[[
-                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", display_columns=(0, 1))
+                "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", defer_download=operator_is_authorized(), display_columns=(0, 1))
     
         if operator_is_authorized():
             with st.expander('API-Konfiguration', expanded=False):
                 st.caption("Schlüssel vorhanden bedeutet nur konfiguriert. Verbindung, Nutzungsrechte und verbleibendes Kontingent werden damit nicht bestätigt.")
                 for key_name, configured in (
                     ("FRED_API_KEY", FRED_KEY),
-                    ("NEWSDATA_API_KEY", NEWSDATA_KEY),
-                    ("NEWSAPI_KEY", NEWSAPI_KEY),
-                    ("APIFREAKS_API_KEY", APIFREAKS_KEY),
                     ("ESTAT_APP_ID", ESTAT_APP_ID),
                 ):
-                    st.write(f"{key_name}: {'Konfiguriert; Verbindung ungeprüft' if configured else 'Nicht konfiguriert'}")
-                st.write(f"EODHD: gespeicherter Abrufstatus · {plain_text(get_eodhd_status_label())}")
+                    st.write(f"{key_name}: {'Konfiguriert, Verbindung ungeprüft' if configured else 'Nicht konfiguriert'}")
+                st.write("EODHD · Abruf deaktiviert. Kostenloser Zugriff auf die benötigten Reihen ist nicht belegt.")
 
-            with st.expander('Streamlit Secrets Anleitung', expanded=False):
-                st.markdown("""
-                Wenn die App auf Streamlit Cloud läuft, tragen Sie Keys im Dashboard unter **Settings -> Secrets** ein:
-                ```toml
-                APIFREAKS_API_KEY = "IhrKey"
-                FRED_API_KEY = "IhrKey"
-                EODHD_API_KEY = "IhrKey"
-                # ...
-                ```
-                """)
+            with st.expander("Zugangsdaten sicher hinterlegen", expanded=False):
+                st.caption("Für die Anzeige der geprüften Daten braucht der Browser keine API-Schlüssel. "
+                           "Zugangsdaten für die Datensammlung gehören in die geschützte Konfiguration des Collectors. "
+                           "Zugangsdaten für die App nur lokal in .env oder in Streamlit Secrets speichern.")
             
         df_cal, t_cal, is_live_cal = None, None, False
-        st.caption("News-Termine werden manuell geprüft; automatische News-Abfragen sind deaktiviert.")
-    
-# ----------------- 4. GLOBAL DATA INITIALIZATION & FRESHNESS -----------------
-    if invalid_pair:
-        base_score = 50.0
-        quote_score = 50.0
-        signal_value = 0.0
-        sig = "NT"
-        badge = "NEUTRAL"
-        latest_close = 0.0
-        t_itick = None
-        is_live_itick = False
-    else:
-        with st.spinner("Initialisiere globale Marktdaten..."):
-            m_weights = st.session_state.get("active_live_model_weights") if hasattr(st, "session_state") else None
-            _, _, base_core, _, b_details = compute_currency_professional_score_and_regime_custom(base_curr, m_weights)
-            _, _, quote_core, _, q_details = compute_currency_professional_score_and_regime_custom(quote_curr, m_weights)
-            base_score = base_core
-            quote_score = quote_core
-            
-            badge, _, raw_diff, sig = get_pair_signal_and_badge(base_curr, quote_curr, m_weights)
-            signal_value = raw_diff
-                
-            itick_data, t_itick, is_live_itick = get_itick_data(selected_pair, ITICK_KEY)
-            latest_close = itick_data["close"] if itick_data else 0.0
+        st.caption("Automatische Nachrichtenabfragen sind deaktiviert. Amtliche Termine stehen im Kalender.")
     
     # ----------------- 5. HEADER SECTION -----------------
     render_header(st, base_curr, quote_curr)
     st.title("Fundamentaler Überblick")
-    if not check_demo_active():
-        sync_status = LIVE_SNAPSHOT_REFRESH.get("outcome")
-        if sync_status == "UPDATED":
-            st.caption("Gemeinsamer Collector-Datensatz übernommen. Abruf- und Prüfzeiten der Quellen bleiben unverändert.")
-        elif sync_status in ("RATE_LIMITED", "UNAVAILABLE", "INVALID_STATE"):
-            st.warning("Der gemeinsame Collector-Datensatz konnte nicht aktualisiert werden. Vorhandene Werte behalten ihre bisherigen Prüfzeiten und Sperrfristen; die App startet keinen eigenen Anbieterabruf.")
     # A full rerun rechecks every badge/table against the current clock and cache.
     # The timestamp belongs to this render, so the initial fragment call cannot
     # create a rerun loop. No provider requests are made by the timer itself.
@@ -7093,38 +5749,54 @@ if not getattr(st, "_mock_mode", False):
         refresh_live_view_if_due(rendered_at)
 
     revalidate_open_live_view(time.monotonic())
-    live_data.render_status(st, operator_is_authorized(), base_curr, quote_curr)
-    if st.session_state.get("demo_mode_chk", False):
-        st.warning('**DEMO MODE ACTIVE – DATA IS NOT REAL (using mock data)**')
-    
-    if invalid_pair:
-        st.error('**Ungültiges Währungspaar ausgewählt:** Basis- und Kurswährung müssen unterschiedlich sein. Bitte wählen Sie zwei verschiedene G10-Währungen in der Sidebar aus (z. B. USD/EUR).')
-    else:
-        base_details_raw = compute_currency_details(base_curr, None)
-        quote_details_raw = compute_currency_details(quote_curr, None)
-        base_comp = base_details_raw.get("_completeness", 100.0)
-        quote_comp = quote_details_raw.get("_completeness", 100.0)
-        pair_completeness = (base_comp + quote_comp) / 2.0
-        
-        if pair_completeness < 100.0:
-            st.warning(f" **CORE-Datenabdeckung: {base_curr} {base_comp:.0f}% · {quote_curr} {quote_comp:.0f}%**. "
-                       f"Fehlend bei {base_curr}: {', '.join(base_details_raw.get('_missing', [])) or 'keine'}; "
-                       f"bei {quote_curr}: {', '.join(quote_details_raw.get('_missing', [])) or 'keine'}. "
-                       "Abdeckung ist keine Trefferwahrscheinlichkeit.")
-        st.caption(f"Modell {CURRENT_MODEL_VERSION}: Paar-Signale nur bei 100% CORE-Abdeckung beider Währungen. Einzelwährungsanalysen bleiben ab 50% sichtbar.")
-    
-# ----------------- 6. TABS MODULES -----------------
+    # Changing notices must not shift the tab group's position in the
+    # page tree on refresh, including the first click after a sync failure.
+    with st.container(key="fx_current_status"):
+        sync_status = LIVE_SNAPSHOT_REFRESH.get("outcome")
+        if sync_status == "PENDING":
+            # Only check the local completion event. Pin the new generation on
+            # a full rerun so the policy, CORE and operator views stay together.
+            @st.fragment(run_every=2)
+            def finish_snapshot_poll(started):
+                from shared_snapshot import display_poll
+                if time.monotonic() - started >= 1 and not display_poll.pending():
+                    st.rerun()
 
-def get_historical_yield_trends(series_id, dt_str, fred_key):
-    try:
-        val_now, _, _ = get_fred_data_historical(series_id, dt_str, fred_key)
-        dt_1w = (pd.to_datetime(dt_str) - timedelta(days=7)).strftime("%Y-%m-%d")
-        val_1w, _, _ = get_fred_data_historical(series_id, dt_1w, fred_key)
-        dt_1m = (pd.to_datetime(dt_str) - timedelta(days=30)).strftime("%Y-%m-%d")
-        val_1m, _, _ = get_fred_data_historical(series_id, dt_1m, fred_key)
-        return val_now, val_1w, val_1m
-    except Exception:
-        return None, None, None
+            finish_snapshot_poll(time.monotonic())
+            st.caption("Aktualisierung läuft. Die angezeigten Daten behalten ihre bisherigen Prüfzeiten und Sperrfristen.")
+        elif sync_status == "UPDATED":
+            st.caption("Gemeinsamer Collector-Datensatz übernommen. Abruf- und Prüfzeiten der Quellen bleiben unverändert.")
+        elif sync_status in ("RATE_LIMITED", "UNAVAILABLE", "INVALID_STATE",
+                              "TLS_ERROR", "TIMEOUT", "CONNECTION_ERROR"):
+            message = {
+                "RATE_LIMITED": "Die Datenquelle hat den Zugriff begrenzt. Die App wartet bis zur nächsten zulässigen Abfrage.",
+                "INVALID_STATE": "Der lokale Aktualisierungsstand ist nicht verlässlich prüfbar.",
+                "TLS_ERROR": "Die sichere Verbindung zur Projektquelle ist fehlgeschlagen (TLS).",
+                "TIMEOUT": "Zeitüberschreitung beim Abruf des gemeinsamen Datensatzes.",
+                "CONNECTION_ERROR": "Die Verbindung zur Projektquelle ist fehlgeschlagen.",
+                "UNAVAILABLE": "Der gemeinsame Datensatz konnte nicht aktualisiert werden.",
+            }[sync_status]
+            st.warning(message + " Für gespeicherte Werte gelten weiterhin die ursprünglichen Prüffristen. "
+                       "Abgelaufene Werte sind gesperrt.")
+        factor_rows = live_data.render_status(st, operator_is_authorized(), base_curr, quote_curr, return_rows=True)
+
+        if invalid_pair:
+            st.error('**Ungültiges Währungspaar ausgewählt:** Basis- und Kurswährung müssen unterschiedlich sein. Bitte wählen Sie zwei verschiedene G8-Währungen in der Seitenleiste aus (z. B. USD/EUR).')
+        else:
+            base_details_raw = compute_currency_details(base_curr, None)
+            quote_details_raw = compute_currency_details(quote_curr, None)
+            base_comp = base_details_raw.get("_completeness", 100.0)
+            quote_comp = quote_details_raw.get("_completeness", 100.0)
+            pair_completeness = (base_comp + quote_comp) / 2.0
+
+            if pair_completeness < 100.0:
+                st.warning(f" **CORE-Datenabdeckung: {base_curr} {base_comp:.0f}% · {quote_curr} {quote_comp:.0f}%**. "
+                           f"Fehlend bei {base_curr}: {', '.join(base_details_raw.get('_missing', [])) or 'keine'}; "
+                           f"bei {quote_curr}: {', '.join(quote_details_raw.get('_missing', [])) or 'keine'}. "
+                           "Abdeckung ist keine Trefferwahrscheinlichkeit.")
+            st.caption(f"Modell {CURRENT_MODEL_VERSION}: Paar-Signale nur bei 100% CORE-Abdeckung beider Währungen. Einzelwährungsanalysen bleiben ab 50% sichtbar.")
+
+# ----------------- 6. TABS MODULES -----------------
 
 def get_yield_details(curr, series_map=None, fred_key=None):
     if series_map is None:
@@ -7138,96 +5810,70 @@ def get_yield_details(curr, series_map=None, fred_key=None):
         # Only the validated 2Y observation is available in the live cache.
         return None
     
-    val_now, val_1w, val_1m = None, None, None
-    source = "FRED"
-    series_id_used = series_map.get(curr, "")
-    
-    if is_2y and use_live_core_cache():
-        detail = live_data.details(curr)
-        observation = detail.get("_observations", {}).get("Geldpolitik", {})
-        value = finite_number(observation.get("yield_2y"))
-        if detail.get("Geldpolitik") is None or value is None:
-            return None
-        return {"value": value, "chg_1w": None, "chg_1m": None,
-                "trend": "N/A", "series_id": observation.get("series_id"),
-                "source": observation.get("source") or "UNAVAILABLE",
-                "date": observation.get("date")}
-
     if is_2y:
-        val_now, dt_now, src_now = get_genuine_2y_yield_historical(curr, datetime.now().strftime("%Y-%m-%d"), fred_key, EODHD_KEY)
-        if val_now is not None:
-            dt_1w = (pd.to_datetime(dt_now) - timedelta(days=7)).strftime("%Y-%m-%d")
-            val_1w, _, _ = get_genuine_2y_yield_historical(curr, dt_1w, fred_key, EODHD_KEY)
-            dt_1m = (pd.to_datetime(dt_now) - timedelta(days=30)).strftime("%Y-%m-%d")
-            val_1m, _, _ = get_genuine_2y_yield_historical(curr, dt_1m, fred_key, EODHD_KEY)
-            source = src_now
-            series_id_used = "DGS2" if src_now == "FRED" else f"{curr}2Y.GBOND"
-            if curr == "EUR":
-                series_id_used = "DE2Y.GBOND"
-            elif curr == "CHF":
-                series_id_used = "SW2Y.GBOND"
-            elif curr == "GBP":
-                series_id_used = "UK2Y.GBOND"
-            elif curr == "JPY":
-                series_id_used = "JP2Y.GBOND"
-            elif curr == "CAD":
-                series_id_used = "CA2Y.GBOND"
-            elif curr == "AUD":
-                series_id_used = "AU2Y.GBOND"
-            elif curr == "NZD":
-                series_id_used = "NZ2Y.GBOND"
-            elif curr == "USD" and src_now != "FRED":
-                series_id_used = "US2Y.GBOND"
+        from source_contracts import publication_hold
+        if publication_hold(curr, "Geldpolitik"):
+            return None
+        series = {
+            ("USD", "FRED"): "DGS2",
+            ("USD", "US Treasury nominal 2Y constant maturity"): "BC_2YEAR",
+            ("USD", "US Treasury nominal 2Y constant maturity (TextView)"): "BC_2YEAR",
+            ("EUR", "Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)"):
+                "BBSSY.D.REN.EUR.A610.000000WT0202.A",
+            ("JPY", "Japan MOF 2Y constant maturity"): "2Y",
+            ("CAD", "Bank of Canada (2Y benchmark; BD.CDN.2YR.DQ.YLD)"): "BD.CDN.2YR.DQ.YLD",
+        }
+        if use_live_core_cache():
+            detail = live_data.details(curr)
+            observation = detail.get("_observations", {}).get("Geldpolitik", {})
+            value = finite_number(observation.get("yield_2y"))
+            if detail.get("Geldpolitik") is None or value is None:
+                return None
+            source = observation.get("source") or "UNAVAILABLE"
+            return {"value": value, "chg_1w": None, "chg_1m": None, "trend": "N/A",
+                    "series_id": observation.get("series_id") or series.get((curr, source)),
+                    "source": source, "date": observation.get("date")}
+
+        def read(day):
+            return get_genuine_2y_yield_historical(curr, day, fred_key, EODHD_KEY)
     elif is_5y:
-        val_now, dt_now, src_now = get_genuine_5y_yield_historical(curr, datetime.now().strftime("%Y-%m-%d"), fred_key, EODHD_KEY)
-        if val_now is not None:
-            dt_1w = (pd.to_datetime(dt_now) - timedelta(days=7)).strftime("%Y-%m-%d")
-            val_1w, _, _ = get_genuine_5y_yield_historical(curr, dt_1w, fred_key, EODHD_KEY)
-            dt_1m = (pd.to_datetime(dt_now) - timedelta(days=30)).strftime("%Y-%m-%d")
-            val_1m, _, _ = get_genuine_5y_yield_historical(curr, dt_1m, fred_key, EODHD_KEY)
-            source = src_now
-            series_id_used = "DGS5" if curr == "USD" and "FRED" in src_now else f"{curr}5Y.GBOND"
-            if curr == "EUR":
-                series_id_used = "DE5Y.GBOND"
-            elif curr == "GBP":
-                series_id_used = "UK5Y.GBOND"
-            elif curr == "CAD":
-                series_id_used = "CA5Y.GBOND"
-            elif curr == "AUD":
-                series_id_used = "AU5Y.GBOND"
-            elif curr == "NZD":
-                series_id_used = "NZ5Y.GBOND"
-            elif curr == "JPY":
-                series_id_used = "JP5Y.GBOND"
-            elif curr == "USD" and "EODHD" in src_now:
-                series_id_used = "US5Y.GBOND"
+        series = {("USD", "FRED (DGS5)"): "DGS5"}
+
+        def read(day):
+            return get_genuine_5y_yield_historical(curr, day, fred_key, EODHD_KEY)
+    elif series_map == YIELD_10Y_SERIES and series_map.get(curr) and fred_key:
+        series = {(curr, "FRED"): series_map[curr]}
+
+        def read(day):
+            value, observed, _ = get_fred_data_historical(series_map[curr], day, fred_key)
+            return value, observed, "FRED"
     else:
-        if series_id_used and fred_key:
-            v_now, v_1w, v_1m = get_historical_yield_trends(series_id_used, datetime.now().strftime("%Y-%m-%d"), fred_key)
-            val_now, val_1w, val_1m = v_now, v_1w, v_1m
-            
-    if val_now is None:
         return None
-        
-    chg_1w = val_now - val_1w if val_1w is not None else 0.0
-    chg_1m = val_now - val_1m if val_1m is not None else 0.0
-    trend = "▲" if chg_1w > 0 else "▼" if chg_1w < 0 else "▬"
-    
-    src_label = source
-    if is_2y and curr == "EUR":
-        src_label = "EODHD (Germany 2Y Benchmark)"
-    elif is_5y and curr == "EUR":
-        src_label = "EODHD (Germany 5Y Benchmark)"
-        
-    return {
-        "value": val_now,
-        "chg_1w": chg_1w,
-        "chg_1m": chg_1m,
-        "trend": trend,
-        "series_id": series_id_used,
-        "source": src_label,
-        "date": datetime.now().strftime("%Y-%m-%d")
-    }
+
+    today = datetime.now().date()
+    value, observed, source = read(today.isoformat())
+    identifier = series.get((curr, source))
+    if finite_number(value) is None or observed is None or not identifier:
+        return None
+    day = pd.to_datetime(observed, errors="coerce").date()
+    if pd.isna(day) or day > today:
+        return None
+
+    def change(days):
+        as_of = day - timedelta(days=days)
+        prior, prior_day, prior_source = read(as_of.isoformat())
+        if prior_source != source or finite_number(prior) is None or prior_day is None:
+            return None
+        previous_day = pd.to_datetime(prior_day, errors="coerce").date()
+        if pd.isna(previous_day) or previous_day > as_of:
+            return None
+        return float(value) - float(prior)
+
+    week = change(7)
+    return {"value": value, "chg_1w": week, "chg_1m": change(30),
+            "trend": "N/A" if week is None else "▲" if week > 0 else "▼" if week < 0 else "▬",
+            "series_id": identifier, "source": source, "date": day.isoformat()}
+
 
 def get_forward_rates_data(curr, target_date=None):
     if target_date is None:
@@ -7426,180 +6072,6 @@ def get_historical_inflation_expectations(curr, days=365, step=30):
             pass
     return pd.DataFrame(series_data)
 
-REAL_HISTORICAL_SURPRISES = [
-    {"date": "2026-07-08", "country": "USA", "event": "Non-Farm Payrolls (NFP)", "actual": 206.0, "consensus": 190.0, "unit": "K", "importance": "High"},
-    {"date": "2026-07-08", "country": "USA", "event": "Unemployment Rate", "actual": 4.1, "consensus": 4.0, "unit": "%", "importance": "High"},
-    {"date": "2026-07-11", "country": "USA", "event": "CPI YoY", "actual": 3.0, "consensus": 3.1, "unit": "%", "importance": "High"},
-    {"date": "2026-07-11", "country": "USA", "event": "Core CPI YoY", "actual": 3.3, "consensus": 3.4, "unit": "%", "importance": "High"},
-    {"date": "2026-07-02", "country": "EUR", "event": "Eurozone CPI YoY", "actual": 2.5, "consensus": 2.5, "unit": "%", "importance": "High"},
-    {"date": "2026-07-17", "country": "GBR", "event": "UK CPI YoY", "actual": 2.0, "consensus": 2.0, "unit": "%", "importance": "High"},
-    {"date": "2026-07-18", "country": "JPN", "event": "Japan CPI YoY", "actual": 2.8, "consensus": 2.9, "unit": "%", "importance": "High"},
-    {"date": "2026-07-04", "country": "CAN", "event": "Canada Unemployment Rate", "actual": 6.4, "consensus": 6.3, "unit": "%", "importance": "High"},
-    {"date": "2026-07-11", "country": "AUS", "event": "Australia Unemployment Rate", "actual": 4.1, "consensus": 4.0, "unit": "%", "importance": "High"}
-]
-
-INDICATOR_SDEVS = {
-    "cpi": 0.15,
-    "pmi": 1.0,
-    "gdp": 0.2,
-    "unemployment": 0.1,
-    "nfp": 30.0
-}
-
-def fetch_benzinga_history(key, date_from, date_to):
-    try:
-        url = f"https://api.benzinga.com/api/v2.1/calendar/economics?token={key}&parameters[date_from]={date_from}&parameters[date_to]={date_to}"
-        r = requests.get(url, headers={"Accept": "application/json"}, timeout=8)
-        r.raise_for_status()
-        res = r.json()
-        calendar = res.get("economics", [])
-        parsed = []
-        for item in calendar:
-            dt = item.get("date") or ""
-            tm = item.get("time") or ""
-            combined_time = f"{dt} {tm}".strip()
-            
-            act_val = item.get("actual")
-            cons_val = item.get("consensus")
-            prior_val = item.get("prior")
-            
-            parsed.append({
-                "time": combined_time,
-                "date": dt,
-                "country": item.get("country") or "",
-                "event": item.get("event_name") or "",
-                "consensus": cons_val,
-                "actual": act_val,
-                "prior": prior_val,
-                "importance": item.get("importance")
-            })
-        return pd.DataFrame(parsed)
-    except Exception:
-        return pd.DataFrame()
-
-def parse_numeric_calendar_value(val_str):
-    if val_str is None:
-        return None
-    val_cleaned = "".join([c for c in str(val_str) if c.isdigit() or c == "." or c == "-"])
-    try:
-        return float(val_cleaned)
-    except ValueError:
-        return None
-
-def compute_currency_surprise_score(curr, halflife=5, target_date=None):
-    if target_date is None:
-        target_dt = datetime.now()
-    else:
-        try:
-            target_dt = pd.to_datetime(target_date)
-        except Exception:
-            target_dt = datetime.now()
-        
-    releases = []
-    curr_countries = {
-        "USD": "USA",
-        "EUR": "EUR",
-        "GBP": "GBR",
-        "JPY": "JPN",
-        "CHF": "CHE",
-        "CAD": "CAN",
-        "AUD": "AUS",
-        "NZD": "NZL"
-    }
-    country_code = curr_countries.get(curr, "USA")
-    
-    has_live = False
-    if BENZINGA_KEY:
-        try:
-            date_from = (target_dt - timedelta(days=30)).strftime("%Y-%m-%d")
-            date_to = target_dt.strftime("%Y-%m-%d")
-            df_bz = fetch_benzinga_history(BENZINGA_KEY, date_from, date_to)
-            if not df_bz.empty:
-                has_live = True
-                df_bz_curr = df_bz[df_bz["country"] == country_code]
-                for _, row in df_bz_curr.iterrows():
-                    act = parse_numeric_calendar_value(row["actual"])
-                    cons = parse_numeric_calendar_value(row["consensus"])
-                    if act is not None and cons is not None:
-                        releases.append({
-                            "date": row["date"],
-                            "event": row["event"],
-                            "actual": act,
-                            "consensus": cons
-                        })
-        except Exception:
-            pass
-            
-    if not has_live:
-        for item in REAL_HISTORICAL_SURPRISES:
-            if item["country"] == country_code:
-                item_dt = pd.to_datetime(item["date"])
-                if 0 <= (target_dt - item_dt).days <= 30:
-                    releases.append({
-                        "date": item["date"],
-                        "event": item["event"],
-                        "actual": item["actual"],
-                        "consensus": item["consensus"]
-                    })
-                    
-    if not releases:
-        return 0.0, []
-        
-    weighted_scores = []
-    for rel in releases:
-        event_name = rel["event"].lower()
-        actual = rel["actual"]
-        consensus = rel["consensus"]
-        rel_date = pd.to_datetime(rel["date"])
-        age_days = (target_dt - rel_date).days
-        if age_days < 0:
-            continue
-            
-        sd = 1.0
-        multiplier = 1.0
-        
-        if "cpi" in event_name or "inflation" in event_name:
-            sd = INDICATOR_SDEVS["cpi"]
-            multiplier = 1.0 
-        elif "pmi" in event_name:
-            sd = INDICATOR_SDEVS["pmi"]
-            multiplier = 1.0
-        elif "gdp" in event_name:
-            sd = INDICATOR_SDEVS["gdp"]
-            multiplier = 1.0
-        elif "unemployment" in event_name or "arbeitslos" in event_name:
-            sd = INDICATOR_SDEVS["unemployment"]
-            multiplier = -1.0
-        elif "payrolls" in event_name or "nfp" in event_name or "employment" in event_name:
-            sd = INDICATOR_SDEVS["nfp"]
-            multiplier = 1.0
-            
-        surprise = actual - consensus
-        z_score = (surprise / sd) * multiplier
-        
-        decay_weight = np.exp(-np.log(2) * age_days / max(1, halflife))
-        weighted_z = z_score * decay_weight
-        
-        weighted_scores.append({
-            "event": rel["event"],
-            "date": rel["date"],
-            "actual": actual,
-            "consensus": consensus,
-            "surprise": surprise,
-            "z_score": z_score,
-            "weight": decay_weight,
-            "weighted_z": weighted_z,
-            "age": age_days
-        })
-        
-    if not weighted_scores:
-        return 0.0, []
-        
-    total_score = sum(item["weighted_z"] for item in weighted_scores)
-    capped_score = float(np.clip(total_score * 2.0, -10.0, 10.0))
-    
-    return capped_score, weighted_scores
-
 def load_live_signals():
     """Read stored evidence verbatim; a damaged file must never become an empty log."""
     file_path = "live_signals.json"
@@ -7669,7 +6141,7 @@ def _live_price_history(df, today_str):
     if history["date"].isna().any():
         raise ValueError("INVALID_PRICE_DATE")
     history["date_str"] = history["date"].dt.strftime("%Y-%m-%d")
-    history = history[(history["date_str"] <= today_str) & (history["date"].dt.dayofweek < 5)]
+    history = history[(history["date_str"] <= today_str) & (history["date"].dt.day_of_week < 5)]
     if history["date_str"].duplicated().any():
         raise ValueError("DUPLICATE_DAILY_PRICE_BAR")
     return history.sort_values("date").reset_index(drop=True)
@@ -7779,29 +6251,15 @@ def save_live_signal_snapshot(selected_pair, base_curr, quote_curr, base_score, 
     base_eff_weights = get_effective_weights(base_details_raw, model_weights)
     quote_eff_weights = get_effective_weights(quote_details_raw, model_weights)
     
-    vix_val = None
-    try:
-        vix_val = get_vix_value(today_str)
-    except Exception:
-        pass
-        
-    oil_val = None
-    try:
-        oil_val = get_oil_price(today_str)
-    except Exception:
-        pass
-        
-    milk_val = None
-    try:
-        milk_val = get_milk_price(today_str)
-    except Exception:
-        pass
-        
+    # This collector batch contains no verified VIX, oil or milk observation.
+    # Historical transforms may return zero for missing inputs.
     snapshot = {
         "metadata": {
             "snapshot_id": snapshot_id,
             "date": today_str,
             "entry_price_date": entry_price_date,
+            "collector_completed_at": dataset.get("completed_at"),
+            "eligibility_checked_at": checked_now.isoformat(),
             "time": datetime.now().strftime("%H:%M:%S"),
             "timezone": str(datetime.now().astimezone().tzinfo),
             "pair": selected_pair,
@@ -7820,8 +6278,8 @@ def save_live_signal_snapshot(selected_pair, base_curr, quote_curr, base_score, 
             "signal": badge,
             "signal_strength": "STARK" if abs(signal_value) >= 50.0 else "MITTEL" if abs(signal_value) >= 20.0 else "SCHWACH",
             "confidence": None,  # Score magnitude is not a calibrated success probability.
-            "regime": base_details_raw.get("regime", "Normal"),
-            "risk_on_off": "Unbekannt (VIX nicht geprüft)" if vix_val is None else "Risk-Off" if vix_val > 22.0 else "Risk-On",
+            "regime": "Context nicht geprüft",
+            "risk_on_off": "Unbekannt (VIX nicht geprüft)",
             "data_quality": (base_details_raw.get("_completeness", 100.0) + quote_details_raw.get("_completeness", 100.0)) / 2.0
         },
         "base_currency_details": {
@@ -7843,9 +6301,9 @@ def save_live_signal_snapshot(selected_pair, base_curr, quote_curr, base_score, 
             "data_quality_status": "🟢 VALID" if quote_details_raw.get("_completeness", 100.0) == 100.0 else "🟡 PARTIAL"
         },
         "market_context": {
-            "vix": vix_val,
-            "oil": oil_val,
-            "milk": milk_val
+            "vix": None,
+            "oil": None,
+            "milk": None
         },
         "checklist_snapshot": checklist_copy,
         "outcome_status": "OPEN",
@@ -7925,6 +6383,28 @@ def update_open_outcomes():
             outcomes = s_data.get("outcomes")
             if not isinstance(outcomes, dict) or not outcomes:
                 raise ValueError("INVALID_OUTCOMES")
+            # A corrected feed can insert/remove bars or change an old close.
+            # Do not combine new outcomes with a different observation sequence.
+            conflict = False
+            for n_str, saved in outcomes.items():
+                if not isinstance(saved, dict) or saved.get("exit_date") is None:
+                    continue
+                if n_str not in {"1", "3", "5", "10", "15", "20"}:
+                    raise ValueError("INVALID_OUTCOME_HORIZON")
+                previous_idx = idx + int(n_str)
+                if previous_idx >= len(df):
+                    conflict = True
+                    break
+                bar = df.iloc[previous_idx]
+                if (saved["exit_date"] != bar["date_str"] or not _live_positive_price(saved.get("exit_price"))
+                        or not _live_positive_price(bar["close"])
+                        or float(saved["exit_price"]) != float(bar["close"])):
+                    conflict = True
+                    break
+            if conflict:
+                summary["skipped"] += 1
+                summary["issues"].append({"item": s_id, "reason": "PRICE_HISTORY_CONFLICT", "severity": "warning"})
+                continue
             row_updated = False
             row_errors = False
             for n_str, out_data in outcomes.items():
@@ -8157,6 +6637,15 @@ def save_currency_snapshot(curr, total_score, core_score, corr_score, regime, de
         snapshot['collector_completed_at'] = dataset.get('completed_at')
         snapshot['eligibility_checked_at'] = checked_now.isoformat()
         snapshot['observations'] = observations
+        # A reused factor retains the last successful collector check. Neither
+        # this snapshot's clock nor the latest attempt can certify that value.
+        snapshot['factor_checked_at'] = {}
+        for factor in active:
+            record = dataset['currencies'][curr][factor]
+            verified = live_data.timestamp(record.get('checked_at'))
+            if verified is None or verified > live_data.timestamp(dataset['completed_at']):
+                raise ValueError('CURRENCY_INVALID_FACTOR_CHECK')
+            snapshot['factor_checked_at'][factor] = verified.isoformat()
     signals[snap_id] = snapshot
     save_live_signals(signals)
     return True
@@ -8168,7 +6657,7 @@ def save_all_g10_live_snapshots():
     summary = _live_run_summary()
     summary["currencies"] = _live_run_summary()
     summary["pairs"] = _live_run_summary()
-    if getattr(st, "_mock_mode", False) or check_demo_active():
+    if getattr(st, "_mock_mode", False):
         summary["issues"].append({"item": "collector", "reason": "LIVE_COLLECTION_DISABLED", "severity": "warning"})
         return _finish_live_summary(summary)
 
@@ -8189,7 +6678,7 @@ def save_all_g10_live_snapshots():
         child["attempted"] += 1
         try:
             snapshot_id = f"PAIR_{pair.replace('/', '')}_{today_str}_{CURRENT_MODEL_VERSION}"
-            if snapshot_id in load_live_signals() or pd.Timestamp(today_str).dayofweek >= 5:
+            if snapshot_id in load_live_signals() or pd.Timestamp(today_str).day_of_week >= 5:
                 child["skipped"] += 1
                 continue
             base, quote = pair.split("/")
@@ -8240,12 +6729,12 @@ if not getattr(st, "_mock_mode", False):
         "Positionierung",
         "Signalhistorie & Ergebnisse",
         "Research & Modelle"
-    ])
+    ], key="fx_main_views")
     
     # ----------------- TAB 1: CURRENCY STRENGTH OVERVIEW -----------------
     with tab1, st.container():
         st.header("Währungsstärke")
-        st.caption("Primäre fundamentale Stärkeanalyse der 8 G8-Währungen (Strongest  Weakest). Identifizieren Sie divergierende Währungen für die anschließende Paarbildung.")
+        st.caption("Die Rangfolge vergleicht Währungen ab 50 % CORE-Abdeckung. Bei Lücken beruhen die Werte auf unterschiedlichen Teilmengen. Für ein Paar-Signal müssen beide Währungen vollständig geprüft sein.")
         
         with st.expander("Analyseablauf", expanded=False):
             st.info(" **3-Schritte Fundamentalanalyse Workflow:**\n"
@@ -8270,13 +6759,13 @@ if not getattr(st, "_mock_mode", False):
         sorted_curr_keys = sorted(CURRENCIES.keys(), key=lambda k: g8_data[k]["core"] if g8_data[k]["core"] is not None else -999.0, reverse=True)
         
         valid_scores = [k for k in CURRENCIES.keys() if g8_data[k]["core"] is not None]
-        if valid_scores:
-            sorted_valid = sorted(valid_scores, key=lambda k: g8_data[k]["core"], reverse=True)
-            strongest_c = sorted_valid[0]
-            weakest_c = sorted_valid[-1]
-        else:
-            strongest_c = "N/A"
-            weakest_c = "N/A"
+        strongest_c = weakest_c = "N/A"
+        if len(valid_scores) >= 2:
+            ordered = sorted(valid_scores, key=lambda k: g8_data[k]["core"])
+            if g8_data[ordered[-1]]["core"] > g8_data[ordered[-2]]["core"]:
+                strongest_c = ordered[-1]
+            if g8_data[ordered[0]]["core"] < g8_data[ordered[1]]["core"]:
+                weakest_c = ordered[0]
             
         vix = get_vix_value()
         cpi_us = get_cpi_yoy_value("USD", datetime.now().strftime("%Y-%m-%d"))
@@ -8298,12 +6787,12 @@ if not getattr(st, "_mock_mode", False):
             if strongest_c != "N/A":
                 st.metric("Stärkste Währung (BASE CORE)", f"{strongest_c} ({g8_data[strongest_c]['core']:+.1f})")
             else:
-                st.metric("Stärkste Währung (BASE CORE)", "N/A (Insufficient Data)")
+                st.metric("Stärkste Währung (BASE CORE)", "Kein eindeutiger Vergleich")
         with m_col2:
             if weakest_c != "N/A":
                 st.metric("Schwächste Währung (BASE CORE)", f"{weakest_c} ({g8_data[weakest_c]['core']:+.1f})")
             else:
-                st.metric("Schwächste Währung (BASE CORE)", "N/A (Insufficient Data)")
+                st.metric("Schwächste Währung (BASE CORE)", "Kein eindeutiger Vergleich")
         with m_col3:
             st.metric("Globale Marktphase", plain_text(f"{global_regime} (VIX: {vix:.1f})" if vix is not None else global_regime))
         with m_col4:
@@ -8314,6 +6803,8 @@ if not getattr(st, "_mock_mode", False):
         # Visual horizontal bar chart based purely on BASE CORE
         plot_keys = [k for k in sorted_curr_keys if g8_data[k]["core"] is not None]
         if plot_keys:
+            st.caption("CORE-Abdeckung im Diagramm · " + " · ".join(
+                f"{k} {g8_data[k]['details']['_completeness']:.0f}%" for k in plot_keys))
             fig_rank = go.Figure(go.Bar(
                 x=[g8_data[k]["core"] for k in reversed(plot_keys)],
                 y=[f"{k}" for k in reversed(plot_keys)],
@@ -8431,7 +6922,7 @@ if not getattr(st, "_mock_mode", False):
             raw_metrics = [
                 {"Kategorie": "Zentralbank Leitzins", "Wert": f"{rate_val:.2f}%" if rate_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Geldpolitik', 0.0))} (Blended)"},
                 {"Kategorie": "2Y Sovereign Yield", "Wert": f"{y2_val:.3f}%" if y2_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Geldpolitik', 0.0))} (Blended)"},
-                {"Kategorie": "Verbraucherpreise (CPI YoY)", "Wert": f"{cpi_val:.2f}%" if cpi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Inflation', 0.0))}"},
+                {"Kategorie": live_data.inflation_index(sel_curr_fund) + " zum Vorjahr", "Wert": f"{cpi_val:.2f}%" if cpi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Inflation', 0.0))}"},
                 {"Kategorie": "Arbeitslosenquote", "Wert": f"{unemp_val:.2f}%" if unemp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Arbeitsmarkt', 0.0))}"},
                 {"Kategorie": "PMI Einkaufsmanagerindex", "Wert": f"{pmi_val:.1f}" if pmi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('PMI', 0.0))}"},
                 {"Kategorie": "Reales BIP-Wachstum (YoY)", "Wert": f"{gdp_val:.2f}%" if gdp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('GDP', 0.0))}"}
@@ -8532,7 +7023,9 @@ if not getattr(st, "_mock_mode", False):
         ])
         manual_policy_display = df_rates_plot["Quelle"].eq("MANUAL OVERRIDE").any()
         if manual_policy_display:
-            st.warning("Dieses Diagramm enthält manuell eingegebene Leitzinsen. Der Live-CORE verwendet weiterhin ausschließlich den zentral geprüften Datensatz.")
+            manual_codes = df_rates_plot.loc[df_rates_plot["Quelle"].eq("MANUAL OVERRIDE"), "Zentralbank"]
+            st.warning("Manuelle Leitzinsen im Diagramm für " + ", ".join(manual_codes) + ". "
+                       "Der Live-CORE verwendet weiterhin ausschließlich den zentral geprüften Datensatz.")
         
         fig_rates_g8 = go.Figure()
         fig_rates_g8.add_trace(go.Bar(
@@ -8562,148 +7055,69 @@ if not getattr(st, "_mock_mode", False):
         
         # Bond Market & Yield Curve
         st.subheader("Renditen & Laufzeiten")
-        bond_rows = []
-        for curr, info in CURRENCIES.items():
-            y2_det = get_yield_details(curr, YIELD_2Y_SERIES, FRED_KEY)
-            y5_det = get_yield_details(curr, YIELD_5Y_SERIES, FRED_KEY)
-            y10_det = get_yield_details(curr, YIELD_10Y_SERIES, FRED_KEY)
-            
-            status_2y = "🟢 REAL 2Y YIELD" if (y2_det and y2_det.get("source") != "Demo Mock" and y2_det.get("value") is not None) else "🟡 2Y YIELD UNAVAILABLE"
-            status_5y = "🟢 REAL 5Y YIELD" if (y5_det and y5_det.get("source") != "Demo Mock" and y5_det.get("value") is not None) else "🟡 5Y YIELD UNAVAILABLE"
-            
-            y2_str = f"{y2_det['value']:.2f}%" if (y2_det and y2_det.get('value') is not None) else "N/A"
-            y5_str = f"{y5_det['value']:.2f}%" if (y5_det and y5_det.get('value') is not None) else "5Y YIELD UNAVAILABLE"
-            y10_str = f"{y10_det['value']:.2f}%" if (y10_det and y10_det.get('value') is not None) else "N/A"
-            
-            spread_str = f"{(y10_det['value'] - y2_det['value']):+.2f}%" if (y2_det and y10_det and y2_det.get('value') is not None and y10_det.get('value') is not None) else "N/A"
-            chg_1w = f"{y2_det['chg_1w']:+.2f}%" if (y2_det and y2_det.get('chg_1w') is not None) else "N/A"
-            chg_1m = f"{y2_det['chg_1m']:+.2f}%" if (y2_det and y2_det.get('chg_1m') is not None) else "N/A"
-            trend_str = y2_det["trend"] if y2_det else "N/A"
-            src_str = y2_det["source"] if y2_det else "N/A"
-            src_5y_str = y5_det["source"] if y5_det else "5Y YIELD UNAVAILABLE"
-            
-            bond_rows.append({
-                "Währung": f"{curr}",
-                "Status (2Y)": status_2y,
-                "Status (5Y)": status_5y,
-                "2Y Rendite": y2_str,
-                "5Y Rendite": y5_str,
-                "10Y Rendite": y10_str,
-                "2Y-10Y Spread": spread_str,
-                "Veränderung 1W (2Y)": chg_1w,
-                "Veränderung 1M (2Y)": chg_1m,
-                "Trend (2Y)": trend_str,
-                "Quelle 2Y": src_str,
-                "Quelle 5Y": src_5y_str
-            })
-            
-        df_bonds = pd.DataFrame(bond_rows)
-        render_table(st, df_bonds, hide_index=True, use_container_width=True, title='Renditen & Laufzeiten', key="fx_table_bonds", layout="records", display_columns=(0, 3, 1, 4, 5, 6, 9))
-    
+        render_table(st, live_data.bond_table(factor_rows), title="Renditen & Laufzeiten",
+                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 10, 4, 5, 6, 9))
+
     # ----------------- TAB 4: INFLATION / CPI -----------------
     with tab4, st.container():
         st.header("Inflation")
-        st.caption("Verbraucherpreisindizes (CPI YoY), Inflationstrends und OECD Consumer Inflation Expectations für alle 8 G8-Währungen.")
-        if use_live_core_cache():
-            st.caption("Live werden nur zentral geprüfte CPI-Werte angezeigt. Trend und Erwartungen sind derzeit nicht gesammelt und erscheinen als N/A.")
-        
-        today_s = datetime.now().strftime("%Y-%m-%d")
-        cpi_rows = []
-        for curr, info in CURRENCIES.items():
-            c_val, obs_date, metric_type, source, series_id, freshness = get_cpi_yoy_details(curr, today_s)
-            inf_data = get_inflation_expectations_data(curr, today_s)
-            c_trend = inf_data.get("cpi_trend")
-            oecd_val = inf_data.get("oecd_expectation")
-            
-            # Display label for Swiss HICP
-            metric_label = "HICP YoY" if curr in ("CHF", "EUR") else "CPI YoY"
-            inflation_yoy_str = f"{c_val:.2f}% ({metric_label})" if c_val is not None else "N/A"
-            
-            cpi_change_str = f"{c_trend:+.2f} pp" if c_trend is not None else "N/A"
-            cpi_trend_str = "↑ RISING" if (c_trend is not None and c_trend > 0.05) else "↓ FALLING" if (c_trend is not None and c_trend < -0.05) else "→ STABLE" if c_trend is not None else "N/A"
-            oecd_str = f"{oecd_val:.1f} (% Saldo)" if oecd_val is not None else "N/A"
-            
-            cpi_rows.append({
-                "Währung": f"{curr}",
-                "Inflation YoY": inflation_yoy_str,
-                "Change": cpi_change_str,
-                "Trend": cpi_trend_str,
-                "Freshness": freshness,
-                "Source": source,
-                "OECD Expectations": oecd_str
-            })
-            
-        render_table(st, pd.DataFrame(cpi_rows), hide_index=True, use_container_width=True, title='Inflation', key="fx_table_inflation")
-    
+        st.caption("Änderung zum Vorjahr. Eurozone und Schweiz verwenden den harmonisierten "
+                   "Verbraucherpreisindex (HVPI), die übrigen Länder den nationalen Index (VPI). "
+                   "Neuseeland veröffentlicht Quartalswerte. Die Bezugszeiträume können abweichen.")
+        render_table(st, live_data.inflation_table(factor_rows), title='Inflation', key="fx_table_inflation")
+
     # ----------------- TAB 5: LABOUR MARKET -----------------
     with tab5, st.container():
         st.header("Arbeitsmarkt")
-        st.caption("Arbeitslosenquoten und Beschäftigungsdynamik der 8 G8-Währungen.")
-        
-        today_s = datetime.now().strftime("%Y-%m-%d")
-        unemp_rows = []
-        for curr, info in CURRENCIES.items():
-            unemp_rows.append(get_live_labour_display_row(curr, info, today_s))
-            
+        st.caption("Arbeitslosenquoten nach nationaler Definition. Die Bezugszeiträume können abweichen. "
+                   "Die Einordnung verwendet 6 % als Schwelle und ist keine amtliche Bewertung.")
+        unemp_rows = live_data.macro_table(factor_rows, "Arbeitsmarkt")
         render_table(st, pd.DataFrame(unemp_rows), hide_index=True, use_container_width=True, title='Arbeitsmarkt', key="fx_table_labour")
     
     # ----------------- TAB 6: PMI (MANUFACTURING & SERVICES) -----------------
     with tab6, st.container():
         st.header("Einkaufsmanagerindizes")
-        st.caption("Einkaufsmanagerindizes zur Messung der konjunkturellen Dynamik (Expansion > 50 / Kontraktion < 50).")
-        
-        pmi_data = get_all_pmi_data(FRED_KEY, EODHD_KEY)
-        if pmi_data:
-            rows = []
-            for code, data in pmi_data.items():
-                m_val = data.get("m_last")
-                s_val = data.get("s_last")
-                m_str = f"{m_val:.1f} ({'Expansion' if m_val >= 50 else 'Kontraktion'})" if m_val is not None else "N/A"
-                s_str = f"{s_val:.1f} ({'Expansion' if s_val >= 50 else 'Kontraktion'})" if s_val is not None else "N/A"
-                
-                rows.append({
-                    "Währung": f"{code}",
-                    "Manufacturing PMI": m_str,
-                    "Services PMI": s_str,
-                    "Datenquelle": "S&P Global / ISM"
-                })
-            render_table(st, pd.DataFrame(rows), hide_index=True, use_container_width=True, title='PMI-Werte', key="fx_table_pmi_values")
-        else:
-            if use_live_core_cache():
-                st.info("PMI-Werte sind für den Live-CORE derzeit gesperrt, bis Datenidentität und öffentliche Nutzungsrechte bestätigt sind.")
-                pmi_rows = []
-                for curr, info in CURRENCIES.items():
-                    detail = live_data.details(curr)
-                    pmi_rows.append({"Währung": f"{curr}",
-                                     "Status": "Geprüft" if detail.get("PMI") is not None else "Gesperrt",
-                                     "Grund": detail.get("_blocking_reasons", {}).get("PMI") or "—"})
-                render_table(st, pd.DataFrame(pmi_rows), hide_index=True, use_container_width=True, title='PMI-Datenstatus', key="fx_table_pmi_status")
-            else:
-                st.info("PMI Daten zur Zeit nicht geladen.")
-    
+        st.caption("Werte über 50 zeigen eine Zunahme gegenüber dem Vormonat, Werte unter 50 einen Rückgang. Bei 50 bleibt die Aktivität unverändert.")
+
+        st.info("Beide saisonbereinigten Originalreihen müssen für denselben Monat vorliegen und zur Nutzung freigegeben sein. "
+                "Für Dienstleistungen zählt der eigene Aktivitätsindex. Ein Gesamtindex für beide Branchen reicht dafür nicht aus.")
+        required_surveys = {
+            "USD": "ISM Manufacturing PMI und Services PMI",
+            "EUR": "S&P Global Eurozone Manufacturing und Services Business Activity",
+            "GBP": "S&P Global UK Manufacturing und Services Business Activity",
+            "JPY": "S&P Global Japan Manufacturing und Services Business Activity",
+            "CHF": "procure.ch / UBS Industrie- und Dienstleistungs-PMI",
+            "CAD": "S&P Global Canada Manufacturing und Services Business Activity",
+            "AUD": "S&P Global Australia Manufacturing und Services Business Activity",
+            "NZD": "BNZ / BusinessNZ Manufacturing PMI und Services PSI",
+        }
+        pmi_rows = []
+        for row in factor_rows:
+            if row["Faktor"] != "PMI":
+                continue
+            curr = row["Währung"]
+            pmi_rows.append({"Währung": curr,
+                             "Status": row["Status"],
+                             "Benötigte Originalreihen": required_surveys[curr],
+                             "Grund": row["Grund"] if row["Status"] == "Gesperrt" else "—"})
+        render_table(st, pd.DataFrame(pmi_rows), hide_index=True, title="PMI-Datenstatus", key="fx_table_pmi_status")
+
     # ----------------- TAB 7: GDP GROWTH -----------------
     with tab7, st.container():
         st.header("Reales Wirtschaftswachstum")
-        st.caption("Reale Wirtschaftswachstumsraten (YoY) im internationalen G8-Vergleich.")
-        
-        today_s = datetime.now().strftime("%Y-%m-%d")
-        gdp_rows = []
-        for curr, info in CURRENCIES.items():
-            gdp_observation = get_macro_observation_details(curr, "GDP", today_s)
-            g_val = finite_number(gdp_observation.get("value"))
-            gdp_rows.append({
-                "Währung": f"{curr}",
-                "Reales BIP-Wachstum (YoY)": f"{g_val:.2f}%" if g_val is not None else "N/A",
-                "Klassifikation": "N/A" if g_val is None else "🟢 Starkes Wachstum" if g_val > 2.0 else "🟡 Moderat" if g_val > 0.5 else "🔴 Schwäche",
-                "Quelle": gdp_observation.get("source") or "Nicht verfügbar",
-                "Referenzperiode": gdp_observation.get("reference_period") or gdp_observation.get("date") or "Unbekannt",
-                "Aktualität": gdp_observation.get("freshness") or "UNAVAILABLE",
-            })
+        st.caption("Veränderung zum Vorjahresquartal. Die Klassifikation verwendet die Schwellen "
+                   "0,5 % und 2 % und ist keine amtliche Bewertung.")
+        gdp_rows = live_data.macro_table(factor_rows, "GDP")
         render_table(st, pd.DataFrame(gdp_rows), hide_index=True, use_container_width=True, title='Reales BIP', key="fx_table_gdp")
     
     # ----------------- TAB 8: MARKET REGIME & MACRO FACTORS -----------------
     with tab8, st.container():
         st.header("Marktkontext")
+        from ecb_daily import render_daily
+        render_daily(st, lambda: load_daily_reference(live_data.selected_live_directory().name))
+        if operator_is_authorized():
+            from ecb_reference import render_reference
+            render_reference(st, operator_authorized=True)
         st.caption("Globales Marktregime, Volatilität (VIX), Rohstoffeinflüsse und strukturelle Makrokorrekturen (Leistungsbilanz & Staatsverschuldung).")
         
         vix = get_vix_value()
@@ -8751,43 +7165,33 @@ if not getattr(st, "_mock_mode", False):
             })
         render_table(st, pd.DataFrame(com_rows), hide_index=True, use_container_width=True, title='Rohstoffkontext', key="fx_table_context")
     
-    # ----------------- TAB 9: MANUAL NEWS CHECK -----------------
+    # ----------------- TAB 9: OFFICIAL RELEASES AND NEWS -----------------
     with tab9, st.container():
         st.header("Wirtschaftskalender & News")
-        st.caption("Manuelle Vor-Trade-Prüfung wichtiger Marktereignisse. Automatische News-APIs fließen nicht in die Signalberechnung ein.")
-        
-        st.warning('**Wichtiger Hinweis:** News-APIs wurden vollständig aus der Signal- und CORE-Berechnung entfernt (0% Einfluss). Bitte prüfen Sie anstehende High-Impact-Termine vor jedem Trade-Einstieg manuell auf **Forex Factory**.')
-        
-        st.markdown("""
-        ### Prüfung vor dem Einstieg
-        
-        Vor der Ausführung eines Trades auf Basis der Fundamentaldaten sollten folgende Schritte manuell auf [Forex Factory](https://www.forexfactory.com/calendar) geprüft werden:
-        
-        1.  **Red-Folder Events (High Impact):**
-           - Steht in den nächsten 24 Stunden eine Zinsentscheidung (FOMC, EZB, BoE, BoJ, SNB, BoC, RBA, RBNZ) für die beteiligten Währungen an?
-           - Werden heute wichtige Inflationsdaten (CPI, PPI, PCE) veröffentlicht?
-           - Stehen wichtige Arbeitsmarktdaten (z. B. US Non-Farm Payrolls, Arbeitslosenquote) an?
-        2.  **Zentralbank-Reden & Pressekonferenzen:**
-           - Gibt es Reden von Zentralbank-Präsidenten (Powell, Lagarde, Bailey, Ueda)?
-        3.  **Ungeplante geopolitische / globale Risiken:**
-           - Gibt es plötzliche Krisen oder Marktverwerfungen, die das globale Sentiment dominieren?
-           
-        > *„Fundamental stark vs. schwach gibt die fundamentale Richtung vor – der Wirtschaftskalender liefert das Timing und schützt vor Slippage bei News-Events.“*
-        """)
-        
-        st.info('**Direktlink zum Kalender:** [Forex Factory Economic Calendar](https://www.forexfactory.com/calendar)')
-    
+        from release_calendar import render_release_calendar
+        render_release_calendar(st, base_curr, quote_curr)
+        st.subheader("Weitere Ereignisse prüfen")
+        st.markdown("Weitere Zinsentscheidungen, Reden und kurzfristige Meldungen können fehlen. "
+                    "Prüfen Sie vor einer Entscheidung die Originalquellen und den "
+                    "[externen Wirtschaftskalender von Forex Factory](https://www.forexfactory.com/calendar).")
+        st.caption("Kalender und Meldungen haben keinen Einfluss auf den CORE-Score.")
+
     # ----------------- TAB 10: FX PAIR DIVERGENCE ANALYZER -----------------
     with tab10, st.container():
         st.header("Paaranalyse")
         st.caption("Paar-Signale erfordern 100% CORE-Abdeckung beider Währungen. Vollständigkeit ist keine Garantie für Datenrichtigkeit oder Handelserfolg.")
         
         col_pa1, col_pa2 = st.columns(2)
+        for key, value in (("pair_div_base", base_curr), ("pair_div_quote", quote_curr)):
+            if st.session_state.get(key) != value:
+                st.session_state[key] = value
         with col_pa1:
-            base_sel = st.selectbox("Basis-Währung (Base)", list(CURRENCIES.keys()), index=0, key="pair_div_base")
+            base_sel = st.selectbox("Basis-Währung (Base)", choices, key="pair_div_base",
+                                    on_change=sync_pair_side, args=("pair_div_base", "sidebar_base"))
         with col_pa2:
-            quote_sel = st.selectbox("Quote-Währung (Quote)", list(CURRENCIES.keys()), index=1, key="pair_div_quote")
-            
+            quote_sel = st.selectbox("Quote-Währung (Quote)", choices, key="pair_div_quote",
+                                     on_change=sync_pair_side, args=("pair_div_quote", "sidebar_quote"))
+
         if base_sel == quote_sel:
             st.warning('Bitte wählen Sie zwei unterschiedliche Währungen aus.')
         else:
@@ -8796,9 +7200,6 @@ if not getattr(st, "_mock_mode", False):
             
             b_score_str = f"{b_score:+.1f}" if b_score is not None else "N/A"
             q_score_str = f"{q_score:+.1f}" if q_score is not None else "N/A"
-            if b_score is None or q_score is None:
-                print(f"[DEBUG] Tab 10 import: base={base_sel} score={b_score}, quote={quote_sel} score={q_score}")
-                
             badge_name, badge_color, sig_val, s_code = get_pair_signal_and_badge(base_sel, quote_sel)
             
             st.write(f"### Paar-Divergenz: {base_sel} vs {quote_sel}")
@@ -8824,6 +7225,8 @@ if not getattr(st, "_mock_mode", False):
                 else:
                     st.caption("Die CORE-Freigabe wurde beim Lesen neu bewertet. Bitte die Ansicht aktualisieren.")
             
+            from pair_comparison import render_pair_comparison
+            render_pair_comparison(st, base_sel, quote_sel)
             col_pb1, col_pb2 = st.columns(2)
             with col_pb1:
                 st.subheader(f"{base_sel} Faktoren")
@@ -8834,7 +7237,7 @@ if not getattr(st, "_mock_mode", False):
                 st.write(f"- Geldpolitik: `{format_score(b_details.get('Geldpolitik', 0.0))}`")
                 st.write(f"- Inflation: `{format_score(b_details.get('Inflation', 0.0))}`")
                 st.write(f"- Arbeitsmarkt: `{format_score(b_details.get('Arbeitsmarkt', 0.0))}`")
-                st.write(f"- PMI: `{format_score(b_details.get('PMI', 0.0))}`")
+                st.write(f"- PMI: `{format_score(b_details.get('PMI'))}`")
                 st.write(f"- GDP: `{format_score(b_details.get('GDP', 0.0))}`")
             with col_pb2:
                 st.subheader(f"{quote_sel} Faktoren")
@@ -8845,7 +7248,7 @@ if not getattr(st, "_mock_mode", False):
                 st.write(f"- Geldpolitik: `{format_score(q_details.get('Geldpolitik', 0.0))}`")
                 st.write(f"- Inflation: `{format_score(q_details.get('Inflation', 0.0))}`")
                 st.write(f"- Arbeitsmarkt: `{format_score(q_details.get('Arbeitsmarkt', 0.0))}`")
-                st.write(f"- PMI: `{format_score(q_details.get('PMI', 0.0))}`")
+                st.write(f"- PMI: `{format_score(q_details.get('PMI'))}`")
                 st.write(f"- GDP: `{format_score(q_details.get('GDP', 0.0))}`")
     
     # ----------------- TAB 11: POSITIONING (COT) -----------------
@@ -8866,142 +7269,122 @@ if not getattr(st, "_mock_mode", False):
         
         st.info("COT dient als ergänzender Kontext. Manuelle Korrekturen sind ausschließlich im geschützten Betreiberzugang möglich.")
         
-        with st.expander('Manuelle COT-Daten eingeben / aktualisieren'):
-            st.caption("Manuelle externe Kontextwerte werden nicht automatisch nachgerechnet oder verifiziert. Ein Quellenlink bestätigt keine Nutzungsrechte oder Signalqualität.")
-            m_curr = st.selectbox("Währung:", list(CURRENCIES.keys()), key="cot_m_curr_new")
-            m_pos = st.selectbox("Positionierung:", ["Bullish", "Bearish", "Neutral"], key="cot_m_pos_new")
-            m_net = st.number_input("Netto-Kontrakte:", value=0, key="cot_m_net_new")
-            m_perc = st.slider("Percentile (0-100%):", 0.0, 100.0, 50.0, step=1.0, key="cot_m_perc_new")
-            cot_today = _live_cot_now().date()
-            m_date = st.date_input("Berichtsdatum (As-of):", min_value=cot_today - timedelta(days=10), max_value=cot_today, key="cot_m_date_new")
-            m_source = st.text_input("Herkunft (öffentlicher HTTPS-Link ohne Zugangsdaten):", max_chars=500, key="cot_m_source_new")
-            
-            if st.button('Manuellen COT-Eintrag speichern', key="save_m_cot_btn_new", disabled=not operator_is_authorized()) and operator_is_authorized():
-                try:
-                    save_manual_cot_entry(m_curr, m_pos, m_net, m_perc, m_date.strftime("%Y-%m-%d"), source_reference=m_source)
-                except ValueError as error:
-                    st.error(str(error))
-                else:
-                    st.success(f"Manueller externer COT-Kontext für {m_curr} gespeichert.")
-                    st.rerun()
+        if operator_is_authorized():
+            with st.expander('Manuelle COT-Daten eingeben / aktualisieren'):
+                st.caption("Manuelle Einträge sind nur für Betreiber sichtbar und werden lokal gespeichert. Nur öffentliche Quellen ohne personenbezogene Angaben eintragen. Die Angaben sind nicht automatisch verifiziert.")
+                m_curr = st.selectbox("Währung", list(CURRENCIES.keys()), index=None, key="cot_m_curr_new")
+                m_pos = st.selectbox("Positionierung", ["Bullish", "Bearish", "Neutral"], index=None, key="cot_m_pos_new")
+                m_net = st.number_input("Netto-Kontrakte", value=None, step=1, key="cot_m_net_new")
+                m_perc = st.number_input("Perzentil (%)", min_value=0.0, max_value=100.0, value=None, step=0.1, key="cot_m_perc_new")
+                cot_today = _live_cot_now().date()
+                m_date = st.date_input("Berichtsdatum (As-of)", value=None, min_value=cot_today - timedelta(days=10), max_value=cot_today, key="cot_m_date_new")
+                m_source = st.text_input("Herkunft (öffentlicher HTTPS-Link ohne Zugangsdaten):", max_chars=500, key="cot_m_source_new")
+
+                complete_cot = bool(m_source.strip()) and all(field is not None for field in
+                                                              (m_curr, m_pos, m_net, m_perc, m_date))
+                if st.button('Manuellen COT-Eintrag speichern', key="save_m_cot_btn_new",
+                             disabled=not complete_cot) and complete_cot and operator_is_authorized():
+                    try:
+                        save_manual_cot_entry(m_curr, m_pos, m_net, m_perc, m_date.strftime("%Y-%m-%d"), source_reference=m_source)
+                    except ValueError as error:
+                        st.error(str(error))
+                    else:
+                        st.success(f"Manueller externer COT-Kontext für {m_curr} gespeichert.")
+                        st.rerun()
 
         st.subheader("COT-Perzentile & Datenstatus")
         if cot_live_rows is None:
             cot_live_rows = get_live_cot_rows()
         render_table(st, pd.DataFrame(cot_live_rows)[[
             "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung"]],
-            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", display_columns=(0, 1, 2, 7))
+            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", defer_download=operator_is_authorized(), display_columns=(0, 1, 2, 7))
 
         render_cme_context_links()
     
     # ----------------- TAB 12: LIVE SIGNAL HISTORY & OUTCOMES -----------------
     with tab12, st.container():
-        st.header("Signalhistorie & Ergebnisse")
-        st.caption("Dauerhafte Aufzeichnung und Analyse von echten Live-Snapshots (Einzelwährungen & Währungspaare) zur empirischen Evaluierung.")
-        
-        st.warning('**Wichtiger Hinweis:** Die Live-Datensammlung dient Beobachtungszwecken. Statistische Ergebnisse beweisen keine Kausalität und Modelle werden nicht automatisch optimiert.')
-        
-        signals_data = load_live_signals()
-        
-        if not signals_data:
-            st.info("Bisher wurden keine Live-Signal-Snapshots aufgezeichnet. Die automatische Erfassung startet bei täglicher Verwendung oder via GitHub Actions.")
-        else:
-            # Separate Currency Snapshots vs Pair Snapshots
-            curr_snapshots = {k: v for k, v in signals_data.items() if k.startswith("CURR_") or v.get("metadata", {}).get("type") == "currency"}
-            pair_snapshots = {k: v for k, v in signals_data.items() if not (k.startswith("CURR_") or v.get("metadata", {}).get("type") == "currency")}
-            
-            num_pairs = len(pair_snapshots)
-            completed_outcomes = sum(1 for s in pair_snapshots.values() if s.get("outcome_status") == "COMPLETED")
-            open_outcomes = sum(1 for snapshot in pair_snapshots.values() if snapshot.get("outcome_status", "OPEN") == "OPEN")
-            invalid_outcomes = sum(1 for snapshot in pair_snapshots.values() if snapshot.get("outcome_status") == "INVALID")
+        from signal_history import load_public_history
 
-            col_st1, col_st2, col_st3, col_st4, col_st5 = st.columns(5)
-            with col_st1:
-                st.metric("Einzelwährungs-Snapshots", f"{len(curr_snapshots)}")
-            with col_st2:
-                st.metric("Paar-Snapshots", f"{num_pairs}")
-            with col_st3:
-                st.metric("Abgeschlossene Outcomes", f"{completed_outcomes}")
-            with col_st4:
-                st.metric("Laufende Outcomes", f"{open_outcomes}")
-            with col_st5:
-                st.metric("Ungültige Outcomes", f"{invalid_outcomes}")
-                
-            st.write("")
-            hist_sub1, hist_sub2, hist_sub3 = st.tabs([
-                "Währungsstände",
-                "Paarergebnisse",
-                "Export"
-            ])
-            
+        st.header("Signalhistorie & Ergebnisse")
+        st.caption("Gespeicherte Währungsstände und Paarergebnisse aus dem aktuellen Modell. "
+                   "Die Historie gibt den damaligen Stand wieder. Sie enthält keine Prognose der Trefferquote.")
+        try:
+            currency_records, pair_rows, excluded = load_public_history(Path(__file__).with_name("live_signals.json"))
+        except (OSError, ValueError, RecursionError):
+            st.warning("Die Signalhistorie konnte nicht sicher gelesen werden. Anzeige und Export der Historie sind gesperrt.")
+        else:
+            currency_rows = [currency_snapshot_history_row(key, record) for key, record in currency_records]
+            completed = sum(row["Status"] == "COMPLETED" for row in pair_rows)
+            col_currencies, col_completed, col_open = st.columns(3)
+            col_currencies.metric("Währungsstände", str(len(currency_rows)))
+            col_completed.metric("Abgeschlossene Paare", str(completed))
+            col_open.metric("Offene Paare", str(len(pair_rows) - completed))
+            if excluded["currency"] or excluded["pair"] or excluded["unknown"]:
+                st.caption(f"Von Anzeige und Export ausgeschlossen sind {excluded['currency']} Währungsstände, "
+                           f"{excluded['pair']} Paare und {excluded['unknown']} sonstige Einträge. "
+                           "Gründe sind ältere Modellversionen, fehlende Nachweise oder widersprüchliche Angaben.")
+            matched = sum("archived_inflation_check" in record for _, record in currency_records)
+            if matched:
+                st.caption(f"Für {matched} ältere Inflationswerte wurde die Prüfzeit aus dem "
+                           "zugehörigen Sammellauf bestätigt. Die Einzelzeiten stehen im Zeitvergleich.")
+            gaps = sum(len(record["hourly_without_timestamp"]) for _, record in currency_records)
+            if gaps:
+                st.caption(f"Bei {gaps} älteren Faktorwerten fehlt die eigene Prüfzeit. "
+                           "Die stündliche Kontrolle lässt sich dafür im Archiv nicht einzeln nachweisen.")
+            hist_sub1, hist_sub2, hist_sub3 = st.tabs(["Währungsstände", "Paarergebnisse", "Export"])
             with hist_sub1:
                 st.subheader("Gespeicherte Währungsstände")
-                st.caption("Gespeicherte Beobachtungen, keine aktuellen Paar-Signale. VALID bezeichnet den damaligen Einzelwährungsstatus; Teil-Scores können ab 50% CORE-Abdeckung vorliegen. Paar-Signale verlangen weiterhin 100% auf beiden Seiten. Abdeckung ist keine Trefferwahrscheinlichkeit. Unbekannt bedeutet: nicht oder nicht gültig gespeichert. Zeitangaben und Modellversionen stammen aus dem jeweiligen Snapshot; ältere Einträge werden nicht nachträglich als aktuell geprüft.")
-                if curr_snapshots:
-                    c_rows = [currency_snapshot_history_row(s_id, s)
-                              for s_id, s in curr_snapshots.items()]
-                    df_c_hist = pd.DataFrame(c_rows).sort_values("Datum", ascending=False)
-                    render_table(st, df_c_hist, hide_index=True, use_container_width=True, title='Währungsstände', key="fx_table_currency_history", primary_columns=("Währung", "BASE CORE"))
+                st.caption("VALID bezeichnet einen damaligen Einzelwert ab 50 % CORE-Abdeckung. "
+                           "Ein Paar erfordert 100 % auf beiden Seiten. Die Zeitangaben sind in UTC.")
+                if currency_rows:
+                    render_table(st, currency_rows, title="Währungsstände", key="fx_table_currency_history",
+                                 primary_columns=("Währung", "BASE CORE"))
                 else:
-                    st.info("Noch keine Einzelwährungs-Snapshots vorhanden.")
-                    
+                    st.info("Keine Währungsstände mit vollständigem Prüfnachweis verfügbar.")
             with hist_sub2:
-                st.subheader("Paarhistorie & Tracking")
-                if pair_snapshots:
-                    eval_rows = []
-                    for s_id, s in pair_snapshots.items():
-                        p_sig = s.get("pair_signal", {})
-                        outcomes = s.get("outcomes", {})
-                        ret5 = outcomes.get("5", {}).get("directional_return_pct")
-                        ret10 = outcomes.get("10", {}).get("directional_return_pct")
-                        ret20 = outcomes.get("20", {}).get("directional_return_pct")
-                        eval_rows.append({
-                            "Snapshot ID": s_id,
-                            "Datum": s.get("metadata", {}).get("date"),
-                            "FX-Paar": s.get("metadata", {}).get("pair"),
-                            "Signal": p_sig.get("signal"),
-                            "Divergenz": format_score(p_sig.get("divergence")),
-                            "Entry": s.get("entry_price"),
-                            "Status": s.get("outcome_status", "OPEN"),
-                            "Fehler / Hinweis": s.get("outcome_error", ""),
-                            "Return 5D": f"{ret5:+.2f}%" if ret5 is not None else "N/A" if s.get("outcome_status") == "INVALID" else "Pending",
-                            "Return 10D": f"{ret10:+.2f}%" if ret10 is not None else "N/A" if s.get("outcome_status") == "INVALID" else "Pending",
-                            "Return 20D": f"{ret20:+.2f}%" if ret20 is not None else "N/A" if s.get("outcome_status") == "INVALID" else "Pending"
-                        })
-                    df_eval = pd.DataFrame(eval_rows).sort_values("Datum", ascending=False)
-                    render_table(st, df_eval, hide_index=True, use_container_width=True, title='Paarergebnisse', key="fx_table_pair_history", primary_columns=("FX-Paar", "Signal"))
+                st.subheader("Paarhistorie")
+                if excluded["invalid_entry"]:
+                    st.warning(f"{excluded['invalid_entry']} Paaraufzeichnungen mit ungültigem Einstiegskurs "
+                               "wurden ausgeschlossen. Daraus lassen sich keine Renditen ableiten.")
+                if pair_rows:
+                    st.caption("Renditen beziehen sich auf die Signalrichtung nach der angegebenen Anzahl "
+                               "beobachteter Handelstage. Neutrale Signale haben keine Handelsrendite.")
+                    render_table(st, pair_rows, title="Paarergebnisse", key="fx_table_pair_history",
+                                 primary_columns=("FX-Paar", "Signal"))
                 else:
-                    st.info("Noch keine Paar-Snapshots vorhanden.")
-                    
+                    st.info("Keine auswertbaren Paare verfügbar.")
             with hist_sub3:
                 st.subheader("Datenexport")
-                json_str = json.dumps(signals_data, indent=4, ensure_ascii=False)
-                st.download_button(
-                    label="JSON-Datensatz exportieren",
-                    data=json_str,
-                    file_name=f"live_signals_full_{datetime.now().strftime('%Y%m%d')}.json",
-                    mime="application/json",
-                    key="btn_export_json_history"
-                )
-    
+                st.caption("Der Export enthält die öffentlichen Tabellen aller Seiten. Rohdaten, interne Hinweise "
+                           "und ausgeschlossene Aufzeichnungen bleiben außen vor.")
+                if currency_rows or pair_rows:
+                    st.download_button(
+                        label="Öffentliche Historie als JSON",
+                        data=json.dumps({"currencies": currency_rows, "pairs": pair_rows},
+                                        ensure_ascii=False, allow_nan=False),
+                        file_name="fx_historie.json", mime="application/json",
+                        key="btn_export_json_history", on_click="ignore",
+                    )
+                else:
+                    st.info("Keine freigegebenen Einträge für den Export.")
+
     # ----------------- TAB 13: BACKTESTING & MODEL LAB -----------------
     with tab13, st.container():
         st.header("Research & Modelle")
-        st.caption("CORE-Baseline, Datenstatus und getrennte Quellenforschung. Backtests und eigene Handelsmodelle sind noch nicht verfügbar.")
+        st.caption("Vergleich gespeicherter Beobachtungen, Modellgewichte und Quellen. Historische Vergleiche sind keine Handelssimulation.")
 
         lab1, lab2, lab3, lab4, lab5, lab6 = st.tabs([
-            "Backtest",
+            "Zeitvergleich",
             "Modell-Baseline",
             "Quellenforschung",
-            "Forward-Tests",
-            "Journal",
+            "Paarergebnisse",
+            "Laufprotokoll",
             "Datenbetrieb"
         ])
         
         with lab1:
-            st.subheader("Fundamentaler Backtest")
-            st.warning("Nicht verfügbar: Es ist keine validierte Backtest-Engine angeschlossen. Es werden keine Trades, Renditen oder Erfolgsquoten berechnet.")
-            st.button("Backtest starten – noch nicht verfügbar", disabled=True, key="btn_run_bt_lab")
+            from history_analysis import render_history_comparison
+            render_history_comparison(st, base_curr, quote_curr)
 
         with lab2:
             st.subheader("CORE-Baseline")
@@ -9024,15 +7407,15 @@ if not getattr(st, "_mock_mode", False):
                 render_niche_context(st, Path(__file__).resolve().parent / "research_data")
             with st.container():
                 render_mof_context(st, Path(__file__).resolve().parent / "research_data")
-            st.info("Nicht verfügbar: Historische Score-Rekonstruktion und eine Prüfung der zum damaligen Zeitpunkt verfügbaren Daten sind noch nicht implementiert.")
+            st.caption("Der Zeitvergleich nutzt ausschließlich archivierte Stände. Eine nachträgliche Rekonstruktion historischer Signale findet nicht statt.")
 
         with lab4:
-            st.subheader("Forward-Tests & Paper Trading")
-            st.info("Nicht verfügbar: Es läuft hier kein eigenes Forward-Testing oder Paper Trading. Vorhandene Live-Snapshots finden Sie im Tab Signalhistorie & Ergebnisse.")
+            from history_analysis import render_forward_status
+            render_forward_status(st, base_curr, quote_curr)
 
         with lab5:
-            st.subheader("Journal")
-            st.info("Nicht verfügbar: Das Journal ist noch nicht angebunden; Eingaben und Experimente werden hier nicht aufgezeichnet.")
+            from collection_log import render_collection_log
+            render_collection_log(st)
 
         with lab6:
             if operator_is_authorized():
@@ -9040,10 +7423,9 @@ if not getattr(st, "_mock_mode", False):
                 st.caption("Konfiguration der Datenquellen. Ein vorhandener API-Schlüssel bestätigt keine erfolgreiche Datenabfrage.")
 
                 api_health = [
-                    {"API / Datenquelle": "FRED API (St. Louis Fed)", "Status": "Schlüssel vorhanden (Verbindung ungeprüft)" if FRED_KEY else "Inaktiv 🔴 (API-Key fehlt)"},
-                    {"API / Datenquelle": "EODHD Macro / Bonds API", "Status": get_eodhd_status_label()},
+                    {"API / Datenquelle": "FRED API (St. Louis Fed)", "Status": "Schlüssel vorhanden (Verbindung ungeprüft)" if FRED_KEY else "Nicht konfiguriert"},
+                    {"API / Datenquelle": "EODHD Macro / Bonds API", "Status": "Deaktiviert · keine bestätigte kostenlose Nutzung"},
                     {"API / Datenquelle": "FCS Price Data API", "Status": fcs_credential_status()},
-                    {"API / Datenquelle": "Tiingo Commodity API", "Status": "Schlüssel vorhanden (Verbindung ungeprüft)" if TIINGO_KEY else "Inaktiv 🔴 (API-Key fehlt)"},
                     {"API / Datenquelle": "World Bank Indicator API", "Status": "Öffentliche Quelle (Verbindung ungeprüft)"},
                     {"API / Datenquelle": "OECD Consumer Expectations", "Status": "Öffentliche Quelle (Verbindung ungeprüft)"}
                 ]
