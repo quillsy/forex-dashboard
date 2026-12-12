@@ -10,3 +10,5 @@ beautifulsoup4>=4.12.0
 pypdf>=5.0.0
 openpyxl>=3.1.0
 python-dateutil>=2.8.2
+# IANA fallback for release calendars when the host lacks a zoneinfo database.
+tzdata

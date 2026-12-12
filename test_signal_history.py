@@ -429,3 +429,37 @@ class YieldComparisonTests(unittest.TestCase):
         self.assertIn('"+3,9 BP"', text)
         self.assertNotIn("'-9 BP", text)
         self.assertIn("'+1 BP+2", table_csv([{"Wert": "+1 BP+2"}]).decode("utf-8-sig"))
+
+    def test_partial_module_update_keeps_base_quotes_and_stable_columns(self):
+        import sys
+        import textwrap
+        from types import SimpleNamespace
+        import live_data
+        source = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+        start = source.index("    bond_rows = live_data.bond_table(factor_rows)")
+        end = source.index("    with tab2,", start)
+        render = compile(textwrap.dedent(source[start:end]), "<bond-view>", "exec")
+        rows = [{"Währung": "USD", "Faktor": "Geldpolitik", "Wert": 3.01,
+                 "Status": "Verfügbar", "Referenzperiode": "2026-11-09",
+                 "Quelle": "test", "Veröffentlichungsstatus": "",
+                 "Erfolgreich geprüft": "2026-11-09T23:00:00Z", "Letzter Abruf": "Siehe Prüfzeit"}]
+
+        def previous_table(rows):
+            output = live_data.bond_table(rows)
+            for item in output:
+                item.pop("Vergleichstag 1W")
+                item.pop("Vergleichstag 1M")
+            return output
+
+        points = self.points({CURR: self.history()})
+        for live in (SimpleNamespace(bond_table=previous_table), live_data):
+            for reader in (SimpleNamespace(), SimpleNamespace(load_yield_points=lambda path: points)):
+                ns = dict(factor_rows=rows, live_data=live, Path=Path, __file__=__file__)
+                with patch.dict(sys.modules, {"signal_history": reader}):
+                    exec(render, ns)
+                shown = ns["bond_rows"][0]
+                ready = live is live_data and hasattr(reader, "load_yield_points")
+                self.assertEqual(shown["2Y Rendite"], "3,01 %")
+                self.assertEqual(shown["Veränderung 1W (2Y)"], "+1 BP" if ready else "N/A")
+                self.assertEqual(shown["Vergleichstag 1W"], DAY if ready else "—")
+                self.assertEqual(shown["Vergleichstag 1M"], "—")
