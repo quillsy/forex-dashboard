@@ -169,4 +169,60 @@ class LiveContextTests(unittest.TestCase):
         self.assertEqual(figure.update_layout.call_args.kwargs['xaxis']['tickangle'], 0)
 
 
+
+class OriginalSourceTests(unittest.TestCase):
+    def source_panel(self, label):
+        from unittest.mock import MagicMock
+        node, = [item for item in ast.walk(TREE) if isinstance(item, ast.With)
+                 and any(isinstance(expr.context_expr, ast.Call)
+                         and isinstance(expr.context_expr.func, ast.Attribute)
+                         and expr.context_expr.func.attr == 'expander'
+                         and expr.context_expr.args
+                         and isinstance(expr.context_expr.args[0], ast.Constant)
+                         and expr.context_expr.args[0].value == label for expr in item.items)]
+        ui = MagicMock()
+        ns = {'st': ui, '__builtins__': {}}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), '<sources>', 'exec'), ns)
+        self.assertTrue(all(call[0] in ('expander', 'caption', 'markdown') for call in ui.method_calls))
+        return [call.args[0] for call in ui.markdown.call_args_list]
+
+    def test_archived_pmi_links(self):
+        import re
+        from urllib.parse import urlsplit
+        rows = self.source_panel("PMI-Originalberichte öffnen")
+        self.assertIn("Archiv für November 2026", rows[3])
+        self.assertEqual(len(rows), 9)
+        links = set()
+        for row, code in zip(rows[4:], ("EUR", "GBP", "JPY", "CAD", "AUD")):
+            self.assertTrue(row.startswith("**" + code + " · "))
+            found = re.findall(r'\((https://[^)]+)\)', row)
+            self.assertEqual(len(found), 2)
+            for url in found:
+                parsed = urlsplit(url)
+                self.assertEqual(parsed.netloc, "www.pmi.spglobal.com")
+                self.assertFalse(parsed.fragment or parsed.query)
+                parts = parsed.path.split("/")
+                self.assertEqual(parts[:-1], ["", "Public", "Home", "PressRelease"])
+                self.assertRegex(parts[-1], r"^[0-9a-f]{32}$")
+            links.update(found)
+        self.assertEqual(len(links), 10)
+
+    def test_current_survey_directories(self):
+        rows = self.source_panel("PMI-Originalberichte öffnen")
+        self.assertIn("https://www.ismworld.org/", rows[0])
+        self.assertIn("https://www.procure.ch/", rows[1])
+        self.assertIn("(https://businessnz.org.nz/pmi)", rows[2])
+        self.assertIn("(https://businessnz.org.nz/psi)", rows[2])
+
+    def test_bond_sources_explain_contract_limits(self):
+        rows = self.source_panel("Zweijahresrenditen bei den Herausgebern prüfen")
+        self.assertEqual(len(rows), 5)
+        for row, code, issue in zip(rows, ("CAD", "GBP", "CHF", "AUD", "NZD"),
+                                    ("V39051", "Folgetitel", "Spotzinsen", "wöchentlich", "B2")):
+            self.assertTrue(row.startswith("**" + code + "**"))
+            self.assertIn(issue, row)
+            self.assertIn("](https://", row)
+            self.assertNotIn("?", row)
+
+
 if __name__=='__main__':unittest.main()

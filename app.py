@@ -7141,6 +7141,19 @@ if not getattr(st, "_mock_mode", False):
                    "bleibt die Änderung offen. Die Vergleiche fließen nicht in den CORE-Score ein.")
         render_table(st, bond_rows, title="Renditen & Laufzeiten",
                      key="fx_table_bonds", display_columns=(0, 3, 1, 12, 7, 13, 8, 14, 10))
+        with st.expander("Zweijahresrenditen bei den Herausgebern prüfen"):
+            st.caption("Die Links öffnen externe Quellen. Für den Geldpolitik-Score sind Leitzins und "
+                       "passende nominale Zweijahresrendite erforderlich. Die Links lösen keinen Import aus.")
+            st.markdown("**CAD** · [Bank of Canada](https://www.bankofcanada.ca/rates/interest-rates/lookup-bond-yields/) "
+                        "· Tägliche Benchmark V39051. Die Rechte für die öffentliche Weiterverwendung sind offen.")
+            st.markdown("**GBP** · [UK Debt Management Office](https://www.dmo.gov.uk/data/gilt-market/historical-prices-and-yields/) "
+                        "· Einzelne Gilts sind dokumentiert. Die Auswahl der Zweijahresanleihe und der Wechsel zum Folgetitel sind offen.")
+            st.markdown("**CHF** · [Schweizerische Nationalbank](https://data.snb.ch/en/topics/ziredev/cube/rendeiduebd) "
+                        "· Die geschätzten Spotzinsen haben eine andere Berechnungsgrundlage als die gesuchte Schlussrendite.")
+            st.markdown("**AUD** · [Reserve Bank of Australia](https://www.rba.gov.au/statistics/tables/) "
+                        "· Tabelle F2 enthält Tageswerte und erscheint wöchentlich. Die Vergleichbarkeit der Berechnung ist offen.")
+            st.markdown("**NZD** · [Reserve Bank of New Zealand](https://www.rbnz.govt.nz/statistics/series/exchange-and-interest-rates/wholesale-interest-rates) "
+                        "· Für Tabelle B2 fehlen die Bestätigung der genauen Schlussreihe und der erlaubte automatische Zugriff.")
 
     # ----------------- TAB 4: INFLATION / CPI -----------------
     with tab4, st.container():
@@ -7185,6 +7198,27 @@ if not getattr(st, "_mock_mode", False):
                              "Benötigte Originalreihen": required_surveys[curr],
                              "Grund": row["Grund"] if row["Status"] == "Gesperrt" else "—"})
         render_table(st, pd.DataFrame(pmi_rows), hide_index=True, title="PMI-Datenstatus", key="fx_table_pmi_status")
+        with st.expander("PMI-Originalberichte öffnen"):
+            st.caption("Die Herausgeber zeigen die Berichte auf ihren eigenen Seiten. "
+                       "Die Links übertragen keine Werte in den Score. Prüfe jeweils den Berichtsmonat und den endgültigen Stand.")
+            st.markdown("**USD** · [ISM Manufacturing und Services](https://www.ismworld.org/supply-management-news-and-reports/reports/ism-pmi-reports/) "
+                        "· Eine Anmeldung kann erforderlich sein.")
+            st.markdown("**CHF** · [procure.ch für Industrie und Dienstleistungen](https://www.procure.ch/verband/service/pmi-industriedienstleistung)")
+            st.markdown("**NZD** · BusinessNZ · [Industrie (PMI)](https://businessnz.org.nz/pmi) "
+                        "· [Dienstleistungen (PSI)](https://businessnz.org.nz/psi)")
+            st.markdown("**S&P Global · Archiv für November 2026**")
+            st.caption("Für den Euroraum steht der Services Business Activity Index im Composite-Bericht. "
+                       "Der Gesamtwert des Composite umfasst beide Branchen.")
+            publisher = "https://www.pmi.spglobal.com/Public/Home"
+            for region, manufacturing, services in (
+                ("EUR · Euroraum", "b5607d94a38440ef93eac2f5ccac6923", "491cbaa7d0284285b3de98ca289c577a"),
+                ("GBP · Großbritannien", "a97de0368eb24384a9258ea14ed42516", "8cae309c69e04043b2f3145dc1daefdb"),
+                ("JPY · Japan", "4dd8e136c1c042e79f6d34b0471a0979", "9b9dc478a5294306a1c6210020f3ccdf"),
+                ("CAD · Kanada", "9d8ff42372f546d6a61c6546562feac6", "1eefd1ed25b74a5ab5c4e8fcff9e9e2e"),
+                ("AUD · Australien", "2c8abd9fd32349fcabadeb4107ccbfc4", "f879f5548b0245ba9734daeea2996309"),
+            ):
+                st.markdown(f"**{region}** · [Industrie]({publisher}/PressRelease/{manufacturing}) "
+                            f"· [Dienstleistungen]({publisher}/PressRelease/{services})")
 
     # ----------------- TAB 7: GDP GROWTH -----------------
     with tab7, st.container():
