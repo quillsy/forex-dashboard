@@ -2297,6 +2297,8 @@ def get_eodhd_bond_historical(ticker, target_date, api_key=EODHD_KEY):
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_official_2y_data(curr, target_date):
     """Two keyless official benchmark series; no alternate maturity or curve proxy."""
+    import csv
+    import re
     from source_contracts import publication_hold
     if publication_hold(curr, "Geldpolitik"):
         return None
@@ -2312,19 +2314,33 @@ def get_official_2y_data(curr, target_date):
                 params={"format": "csv", "lang": "en", "startPeriod": start.strftime("%Y-%m-%d"),
                         "endPeriod": end.strftime("%Y-%m-%d")}, timeout=12)
             response.raise_for_status()
-            # Preserve literal flags such as "NA" and "NULL" instead of treating them as empty.
-            frame = pd.read_csv(io.StringIO(response.text.lstrip("\ufeff")), dtype=str, keep_default_na=False)
-            if len(frame.columns) != 3 or frame.columns[1] != series:
+            # Read raw rows before any padding or missing-value conversion.
+            # A missing flags field is different from an explicitly empty one.
+            reader = csv.reader(io.StringIO(response.text.lstrip("\ufeff")), strict=True)
+            header = next(reader, [])
+            if len(header) != 3 or header[1:] != [series, series + "_FLAGS"]:
                 return None
-            metadata = dict(zip(frame.iloc[:, 0], frame.iloc[:, 1]))
-            if metadata.get("unit") != "PROZENT" or metadata.get("unit multiplier") != "One":
+            units = {}
+            for row in reader:
+                if not row or not any(field.strip() for field in row):
+                    continue
+                key = row[0].strip()
+                if key in ("unit", "unit multiplier"):
+                    if len(row) < 2 or key in units:
+                        return None
+                    units[key] = row[1].strip()
+                    continue
+                if not key[:1].isdigit():
+                    if records:
+                        return None
+                    continue
+                if len(row) != 3 or datetime.strptime(key, "%Y-%m-%d").date().isoformat() != key:
+                    return None
+                if row[2].strip() or row[1].strip() in ("", "."):
+                    continue
+                records.append({"date": key, "value": row[1]})
+            if units != {"unit": "PROZENT", "unit multiplier": "One"}:
                 return None
-            for row in frame.itertuples(index=False, name=None):
-                if isinstance(row[0], str) and len(row[0]) == 10 and row[0][4] == "-" and row[0][7] == "-":
-                    # Bundesbank flags such as provisional/estimated are not silently accepted.
-                    if str(row[2]).strip():
-                        continue
-                    records.append({"date": row[0], "value": row[1]})
             source = f"Bundesbank (Germany 2Y benchmark; {series})"
         elif curr == "CAD":
             series = "BD.CDN.2YR.DQ.YLD"
@@ -2359,10 +2375,18 @@ def get_official_2y_data(curr, target_date):
             return None
         valid = []
         for row in records:
-            value = finite_number(row.get("value"))
-            date = pd.to_datetime(row.get("date"), errors="coerce")
-            if value is not None and -5 <= value <= 30 and pd.notna(date) and date <= end:
-                valid.append({"date": date, "value": value})
+            raw = row["value"]
+            if isinstance(raw, str) and not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw.strip()):
+                return None
+            value = finite_number(raw)
+            date = pd.to_datetime(row["date"], errors="coerce")
+            if value is None or not -5 <= value <= 30 or pd.isna(date):
+                return None
+            if date > end:
+                continue
+            if date.weekday() >= 5:
+                return None
+            valid.append({"date": date, "value": value})
         if not valid:
             return None
         frame = pd.DataFrame(valid).sort_values("date").reset_index(drop=True)
@@ -2372,7 +2396,7 @@ def get_official_2y_data(curr, target_date):
         frame = frame.drop_duplicates("date")
         frame.attrs["source"] = source
         return frame
-    except (requests.RequestException, ValueError, TypeError, KeyError, IndexError):
+    except (requests.RequestException, csv.Error, ValueError, TypeError, KeyError, IndexError, AttributeError):
         return None
 
 

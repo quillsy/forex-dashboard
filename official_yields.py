@@ -59,7 +59,8 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         observed = date(year, month, day)
         if observed > target:
             continue
-        if len(row) <= index:
+        # Missing separators can move a neighbouring tenor into the 2Y field.
+        if len(row) != len(header):
             raise ValueError("MOF_OBSERVATION_INVALID")
         raw = row[index].strip()
         if raw in {"", "-", "--"}:
@@ -262,12 +263,18 @@ def parse_treasury_2y(xml_text, target_date, now=None):
         if len(dates) != 1 or len(values) != 1:
             raise ValueError('TREASURY_2YEAR_REQUIRED')
         stamp, node = dates[0], values[0]
+        # ElementTree .text stops at a nested element. A prefix such as
+        # "4" in a damaged 4.37 field must never become a valid rate.
+        null_attr = '{'+ns['m']+'}null'
+        if any(len(field) or field.get(null_attr) not in (None, 'false', '0')
+               for field in (stamp, node)):
+            raise ValueError('TREASURY_OBSERVATION_UNAVAILABLE')
         if stamp.get('{'+ns['m']+'}type') != 'Edm.DateTime' or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T00:00:00', stamp.text or ''):
             raise ValueError('TREASURY_DATE_INVALID')
         observed = date.fromisoformat(stamp.text[:10])
         if observed > today or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
-        if node.get('{'+ns['m']+'}null') in ('true', '1') or node.get('{'+ns['m']+'}type') != 'Edm.Double':
+        if node.get('{'+ns['m']+'}type') != 'Edm.Double':
             raise ValueError('TREASURY_OBSERVATION_UNAVAILABLE')
         observations[observed] = _treasury_value(node.text)
     eligible = {day: value for day,value in observations.items() if day <= target}

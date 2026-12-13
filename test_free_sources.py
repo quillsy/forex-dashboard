@@ -295,6 +295,39 @@ class FreeSources(unittest.TestCase):
         self.assertIsNone(self.bbk(series='BBSSY.D.REN.EUR.A620.000000WT0505.A'))
         self.assertIsNone(self.bbk(extra='2025-09-03,3.1,\n'))
 
+    def test_bundesbank_validates_flags_column_units_and_csv_width_before_conversion(self):
+        series = 'BBSSY.D.REN.EUR.A610.000000WT0202.A'
+        header = f'"",{series},{series}_FLAGS'
+        text = f'{header}\nunit,PROZENT,\nunit multiplier,One,\n2025-09-03,2.1,\n2025-09-05,2.18,\n'
+        for bad in (text.replace(series + '_FLAGS', 'OTHER_FLAGS'),
+                    text.replace('unit,PROZENT,', 'unit,INDEX,\nunit,PROZENT,'),
+                    text.replace('unit multiplier,One,', 'unit multiplier,Ten,\nunit multiplier,One,'),
+                    text.replace('2.18,', '2.18'), text.replace('2.18,', '2.18,,'),
+                    text.replace('2025-09-05', '2025-09-31'), text.replace('2025-09-05', '2025/09/05'),
+                    text.replace('2.18,', '"2.18,')):
+            with self.subTest(text=bad):
+                self.n['requests'].get = Mock(return_value=SimpleNamespace(text=bad, raise_for_status=lambda: None))
+                self.assertIsNone(self.n['get_genuine_2y_yield_historical']('EUR', '2025-09-05')[0])
+
+    def test_bundesbank_only_plain_decimal_values_or_explicit_missing(self):
+        for bad in ('2.1_8', '1e1', '２.１８', '2.18%', 'nan', 'inf', '31', '-6'):
+            with self.subTest(value=bad):
+                self.assertIsNone(self.bbk(extra=f'2025-09-05,{bad},\n'))
+        self.assertEqual(self.bbk(extra='2025-09-05,.,\n')['value'].tolist(), [-0.2])
+
+    @patch("source_contracts.publication_hold", return_value=None)
+    def test_canada_valet_rejects_weekend_and_preserves_business_day_zero(self, _mock_hold):
+        series = 'BD.CDN.2YR.DQ.YLD'
+        row = {'d': '2025-09-05', series: {'v': '0.00'}}
+        payload = {'seriesDetail': {series: {'label': 'Benchmark bond yield, 2-year'}}, 'observations': [row]}
+        self.n['requests'].get = Mock(return_value=SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None))
+        read = self.n['get_official_2y_data']
+        self.assertEqual(read('CAD', '2025-09-07')['value'].tolist(), [0.0])
+        for day, raw in [('2025-09-06', '0'), ('2025-09-07', '3.2'), ('2025-09-04', '1_2')]:
+            with self.subTest(day=day):
+                payload['observations'] = [row, {'d': day, series: {'v': raw}}]
+                self.assertIsNone(read('CAD', '2025-09-07'))
+
     def test_bundesbank_flagged_observation_not_used(self):
         frame=self.bbk(extra='2025-09-05,2.5,Estimated\n')
         self.assertEqual(len(frame),1)

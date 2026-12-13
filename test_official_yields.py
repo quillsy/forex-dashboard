@@ -59,6 +59,12 @@ class JapanMofYieldTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 self.parse(FIXTURE + f"2026/9/4,1.546,{value},1.955\n")
 
+    def test_shifted_maturity_cannot_be_read_as_two_year_yield(self):
+        for row in ("1.546,1.955", "1.546,1.62,1.83,1.955", "1.546,1.83"):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                self.parse(FIXTURE.replace("1.546,1.83,1.955", row))
+        self.assertEqual(self.parse(FIXTURE.replace("1.546,1.83,1.955", ",1.83,"))["value"], 1.83)
+
     def test_missing_observation_is_not_zero(self):
         self.assertEqual(self.parse(FIXTURE.replace(",1.83,", ",-,"))["observation_date"], "2026-09-03")
 
@@ -247,6 +253,21 @@ class TreasuryYieldTests(unittest.TestCase):
                     with self.assertRaises(requests.HTTPError):
                         fetch_treasury_2y('2026-09-23', client=client, now=now)
                     client.get.assert_called_once()
+
+    def test_xml_date_and_rate_must_be_non_null_scalars(self):
+        feed = treasury_fixture()
+        for field in ("NEW_DATE", "BC_2YEAR"):
+            for flag in ("true", "1", "unknown", ""):
+                invalid = feed.replace(f"<d:{field} ", f'<d:{field} m:null="{flag}" ')
+                with self.subTest(field=field, flag=flag), self.assertRaises(ValueError):
+                    parse_treasury_2y(invalid, "2026-09-07", now=NOW)
+            for flag in ("false", "0"):
+                valid = feed.replace(f"<d:{field} ", f'<d:{field} m:null="{flag}" ')
+                self.assertEqual(parse_treasury_2y(valid, "2026-09-07", now=NOW)["value"], 4.37)
+        for malformed in (feed.replace("4.37", "4<d:part/>.37"),
+                          feed.replace("</d:NEW_DATE>", "<d:part/></d:NEW_DATE>")):
+            with self.assertRaises(ValueError):
+                parse_treasury_2y(malformed, "2026-09-07", now=NOW)
 
     def test_xml_semantic_failure_never_tries_textview(self):
         client = Mock()
