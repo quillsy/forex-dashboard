@@ -411,6 +411,69 @@ class PolicyProofTests(unittest.TestCase):
             self.assertFalse(live.eligible(row, NOW, "Geldpolitik", "EUR")[0])
 
 
+class YieldDateTests(unittest.TestCase):
+    def collect(self, path, day, currency='EUR', text=False):
+        from official_yields import JAPAN_MOF_CURRENT_URL, TREASURY_SOURCE, TREASURY_TEXTVIEW_URL, TREASURY_XML_URL
+        obs = dict(eur_bond_fixture(NOW), date=day)
+        if currency == "USD":
+            obs.update(source=TREASURY_SOURCE + (" (TextView)" if text else ""),
+                       series_id="BC_2YEAR (FRED equivalent DGS2)",
+                       source_url=(TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve" if text else
+                                   TREASURY_XML_URL + "?data=daily_treasury_yield_curve"))
+        if currency == "JPY":
+            obs.update(source="Japan MOF 2Y constant maturity", source_url=JAPAN_MOF_CURRENT_URL)
+        app = Mock()
+        app.compute_currency_details.return_value = {
+            "Geldpolitik": -30. if day else None,
+            "_observations": {"Geldpolitik": obs if day else {}},
+            "_freshness": {"Geldpolitik": "FRESH" if day else "UNAVAILABLE"}}
+        app.get_verified_policy_rate.return_value = {"verification_timestamp": NOW.isoformat()}
+        with patch.object(live, "CURRENCIES", (currency,)), patch.object(live, "FACTORS", {"Geldpolitik": 35}), \
+                patch.object(live, "now_utc", return_value=NOW):
+            live.collect(app, path)
+        return live.load(path)["currencies"][currency]["Geldpolitik"]
+
+    def test_older_yield_cannot_replace_known_day_even_after_failed_run(self):
+        for currency in ("EUR", "USD", "JPY"):
+            with self.subTest(currency=currency), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "live.json"
+                first = self.collect(path, "2026-11-27", currency)
+                self.assertEqual(first["validation"], "VALID")
+                for day in ("2026-11-26", None, "2026-11-25"):
+                    row = self.collect(path, day, currency, text=True)
+                    self.assertIsNone(row["score"])
+                    self.assertNotEqual(row["validation"], "VALID")
+                    self.assertNotIn("checked_at", row)
+                    self.assertEqual(row["release_frontier"]["date"], "2026-11-27")
+                    self.assertFalse(live.eligible(row, NOW, "Geldpolitik", currency)[0])
+                    docs = snapshot_fixture(NOW)
+                    docs["live_core_data.json"]["currencies"][currency]["Geldpolitik"] = row
+                    shared._validate(docs, NOW)
+                for day in ("2026-11-27", "2026-11-30"):
+                    row = self.collect(path, day, currency, text=True)
+                    self.assertEqual(row["score"], -30.)
+                    self.assertNotIn("release_frontier", row)
+                self.assertIsNone(self.collect(path, "2026-11-27", currency)["score"])
+
+    def test_failed_checks_preserve_only_validated_series_dates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "live.json"
+            self.collect(path, "2026-11-27")
+            row = self.collect(path, None)
+            self.assertEqual(row["release_frontier"]["latest_date"], "2026-11-27")
+            for bad in (dict(source="different"), dict(series_id="5Y"), dict(next_due_at=NOW.isoformat()),
+                        dict(date="2026-11-26"), dict(next_due_precision="unknown"),
+                        dict(date="2026-11-28", latest_date="2026-11-28"),
+                        dict(date="2026-12-01", latest_date="2026-12-01")):
+                docs = snapshot_fixture(NOW)
+                broken = copy.deepcopy(row)
+                broken["release_frontier"].update(bad)
+                docs["live_core_data.json"]["currencies"]["EUR"]["Geldpolitik"] = broken
+                with self.subTest(change=bad), self.assertRaises(shared.Invalid):
+                    shared._validate(docs, NOW)
+            self.assertIsNone(self.collect(path, "2026-11-26")["score"])
+
+
 class MacroReadingTests(unittest.TestCase):
     def records(self):
         rows = {

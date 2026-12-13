@@ -85,6 +85,34 @@ class ProviderRetryTests(unittest.TestCase):
                 self.assertIsNone(caught.exception.response)
                 self.assertNotIn('private', json.dumps(transport.usage))
 
+    def test_timeout_diagnosis_is_fixed_and_does_not_change_counters_or_retry(self):
+        for error, phase in ((requests.exceptions.ConnectTimeout, "CONNECT"),
+                             (requests.exceptions.ReadTimeout, "READ"),
+                             (requests.exceptions.Timeout, "UNSPECIFIED")):
+            with self.subTest(phase=phase), patch("builtins.print") as output:
+                self.client.get.reset_mock()
+                self.client.get.side_effect = error("private-detail")
+                transport = self.transport(durable=True)
+                url = "https://opendata.swiss/private-path"
+                with self.assertRaises(requests.exceptions.Timeout):
+                    transport.get(url)
+                with self.assertRaises(requests.RequestException):
+                    transport.get(url)
+                output.assert_called_once_with("Provider timeout", "CH_CATALOG", phase)
+                self.client.get.assert_called_once()
+                self.assertEqual(transport.usage["opendata.swiss"]["outcomes_this_run"], {"TIMEOUT": 1})
+                self.assertNotIn("private", self.path.read_text())
+
+    def test_timeout_never_logs_unknown_hosts_or_noncollector_calls(self):
+        self.client.get.side_effect = requests.exceptions.ReadTimeout("private-detail")
+        with patch("builtins.print") as output:
+            for host, durable in (("other.example", True), ("opendata.swiss", False)):
+                with self.assertRaises(requests.exceptions.Timeout):
+                    self.transport(durable=durable).get("https://" + host + "/private")
+            output.assert_not_called()
+        with patch("builtins.print", side_effect=BrokenPipeError), self.assertRaises(requests.exceptions.Timeout):
+            self.transport(durable=True).get("https://opendata.swiss/private")
+
     def test_success_does_not_erase_prior_failure_and_dedup_does_not_count(self):
         ok = requests.Response(); ok.status_code = 200; ok._content = b'{}'
         self.client.get.side_effect = [requests.exceptions.Timeout('private-key'), ok]

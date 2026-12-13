@@ -153,6 +153,12 @@ def _frontier_day(value, completed):
 def _validate_frontier(frontier, currency, factor, completed):
     _keys(frontier, FRONTIER, FRONTIER)
     _scalars(frontier)
+    if factor == 'Geldpolitik':
+        import live_data
+        make_floor = getattr(live_data, '_yield_frontier', None)
+        if make_floor is None or frontier != make_floor(currency, frontier['date'], completed):
+            raise Invalid()
+        return
     if (frontier['source'], frontier['series_id']) != FRONTIER_SERIES.get((currency, factor)):
         raise Invalid()
     reference = _frontier_day(frontier['date'], completed)
@@ -199,6 +205,8 @@ def _validate(documents, now):
                 raise Invalid()
             _scalars(record, {'observation', 'release_frontier'})
             if 'release_frontier' in record:
+                if factor == 'Geldpolitik' and (record['validation'] == 'VALID' or record['score'] is not None):
+                    raise Invalid()
                 _validate_frontier(record['release_frontier'], currency, factor, completed)
             observation = record['observation']
             _keys(observation, live_data.OBS_FIELDS)

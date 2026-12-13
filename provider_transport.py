@@ -11,6 +11,19 @@ from urllib.parse import parse_qsl, urlparse
 import requests as http
 
 
+# Fixed public labels only. The shared snapshot retains the existing TIMEOUT
+# category, so operators can diagnose stalled sources without exporting errors.
+_TIMEOUT_LABELS = {
+    "opendata.swiss": "CH_CATALOG",
+    "dam-api.bfs.admin.ch": "CH_FILE",
+    "www150.statcan.gc.ca": "STATCAN",
+    "data.api.abs.gov.au": "ABS",
+    "home.treasury.gov": "TREASURY",
+    "api.statistiken.bundesbank.de": "BUNDESBANK",
+    "www.mof.go.jp": "JP_MOF",
+}
+
+
 COMPROMISED_PROVIDER_HOSTS = frozenset({
     "fcsapi.com", "alphavantage.co", "benzinga.com",
     "financialmodelingprep.com", "stockdata.org",
@@ -327,6 +340,13 @@ class CollectorTransport:
             if isinstance(error, http.exceptions.SSLError):
                 raise http.RequestException("PROVIDER_REQUEST_FAILED") from None
             if isinstance(error, http.exceptions.Timeout):
+                if self.durable and host in _TIMEOUT_LABELS:
+                    phase = ("CONNECT" if isinstance(error, http.exceptions.ConnectTimeout) else
+                             "READ" if isinstance(error, http.exceptions.ReadTimeout) else "UNSPECIFIED")
+                    try:
+                        print("Provider timeout", _TIMEOUT_LABELS[host], phase)
+                    except (OSError, ValueError):
+                        pass  # A closed log must not change provider failure handling.
                 raise http.exceptions.Timeout("PROVIDER_REQUEST_FAILED") from None
             if isinstance(error, http.exceptions.ConnectionError):
                 raise http.exceptions.ConnectionError("PROVIDER_REQUEST_FAILED") from None

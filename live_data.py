@@ -1156,6 +1156,63 @@ def _blocked_record(factor, reason, attempted_at):
             "reason": reason, "last_attempt_at": attempted_at, "observation": {}}
 
 
+# A failed update may retain a confirmed observation day, never a new
+# publication time. Both Treasury transports represent the same instrument.
+_YIELD_SERIES = {
+    "USD": ("US Treasury nominal 2Y constant maturity", "BC_2YEAR (FRED equivalent DGS2)"),
+    "EUR": ("Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)",
+            "BBSSY.D.REN.EUR.A610.000000WT0202.A"),
+    "JPY": ("Japan MOF 2Y constant maturity", "2Y"),
+}
+
+
+def _yield_frontier(currency, day, now):
+    if currency not in _YIELD_SERIES or not isinstance(day, str):
+        return None
+    try:
+        observed = datetime.strptime(day, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    if day != observed.isoformat() or observed > now.date() or observed.weekday() >= 5:
+        return None
+    source, series = _YIELD_SERIES[currency]
+    return dict(source=source, series_id=series, date=day, latest_date=day,
+                next_due_at=None, next_due_precision=None)
+
+
+def _protect_yield_day(currency, record, prior, checked_at):
+    """Do not certify a partial feed that lost a previously confirmed trading day."""
+    if currency not in _YIELD_SERIES or not isinstance(prior, dict):
+        return record
+    now = timestamp(checked_at)
+    old = prior.get("observation")
+    if prior.get("validation") == "VALID":
+        checked = timestamp(prior.get("checked_at"))
+        if (checked is None or checked > now or not isinstance(old, dict)
+                or not _verified_2y(currency, old) or not _monetary_score_matches(prior)
+                or not eligible(prior, checked, "Geldpolitik", currency)[0]):
+            return record
+        floor = _yield_frontier(currency, old["date"], checked)
+    else:
+        saved = prior.get("release_frontier")
+        if not isinstance(saved, dict) or prior.get("score") is not None:
+            return record
+        floor = _yield_frontier(currency, saved.get("date"), now)
+        if saved != floor:
+            return record
+    if floor is None:
+        return record
+    if record.get("validation") == "VALID":
+        current = record["observation"]
+        if (_verified_2y(currency, current) and _monetary_score_matches(record)
+                and current["date"] >= floor["date"]):
+            return record
+        record = _blocked_record("Geldpolitik", "2J-Rendite älter als der letzte bestätigte Handelstag oder ungeprüft",
+                                 checked_at)
+    record["release_frontier"] = floor
+    return record
+
+
 def collect(app, path=PATH):
     """One cold collector run; only individually qualified observations publish."""
     from source_contracts import validate_fred_metadata
@@ -1464,6 +1521,8 @@ def collect(app, path=PATH):
             record = build_record(factor, raw.get(factor), observation,
                 raw.get("_freshness", {}).get(factor, "UNAVAILABLE"), checked_at,
                 previous.get("currencies", {}).get(currency, {}).get(factor), validation, reason)
+            if factor == "Geldpolitik":
+                record = _protect_yield_day(currency, record, prior_records.get(factor), checked_at)
             data["currencies"][currency][factor] = record
     # Snapshot validation recomputes every count at completed_at. Use one
     # instant even if a source deadline falls between two factor checks.
