@@ -5036,6 +5036,8 @@ def parse_live_cot_frames(symbol_code, frames, now):
         current = int(net.iloc[-1])
         adjacent = weeks[-1] - weeks[-2] == timedelta(weeks=1)
         result.update(net_contracts=current,
+                      long_change=int(sample["long"].iloc[-1]) - int(sample["long"].iloc[-2]) if adjacent else None,
+                      short_change=int(sample["short"].iloc[-1]) - int(sample["short"].iloc[-2]) if adjacent else None,
                       weekly_change=current - int(net.iloc[-2]) if adjacent else None,
                       previous_as_of=sample["as_of"].iloc[-2].strftime("%Y-%m-%d") if adjacent else None,
                       missing_weeks=(weeks[-1] - weeks[0]).days // 7 + 1 - len(weeks),
@@ -5179,7 +5181,7 @@ def _live_cot_select(curr, frames, manual, now, context=None):
             result.update(status="UNAVAILABLE", percentile=None,
                           reason="Die wöchentliche CFTC-Datei hat die Datenprüfung nicht bestanden.")
         if result["status"] != "VALID":
-            for key in ("net_contracts", "weekly_change", "previous_as_of", "missing_weeks"):
+            for key in ("net_contracts", "weekly_change", "long_change", "short_change", "previous_as_of", "missing_weeks"):
                 result.pop(key, None)
     else:
         result = _live_cot_result(now, reason="Keine automatische COT-Kontraktzuordnung für diese Währung.")
@@ -7220,6 +7222,7 @@ if not getattr(st, "_mock_mode", False):
     # ----------------- TAB 9: OFFICIAL RELEASES AND NEWS -----------------
     with tab9, st.container():
         st.header("Wirtschaftskalender & News")
+        swing_snapshot = None
         try:
             from calendar_view import render_release_calendar
         except ModuleNotFoundError as error:
@@ -7227,7 +7230,7 @@ if not getattr(st, "_mock_mode", False):
                 raise
             st.info("Der Kalender wird aktualisiert. Bitte die Seite in Kürze neu laden.")
         else:
-            render_release_calendar(st, base_curr, quote_curr)
+            swing_snapshot = render_release_calendar(st, base_curr, quote_curr)
         st.subheader("Weitere Ereignisse prüfen")
         st.markdown("Weitere Zinsentscheidungen, Reden und kurzfristige Meldungen können fehlen. "
                     "Prüfen Sie vor einer Entscheidung die Originalquellen und den "
@@ -7283,6 +7286,15 @@ if not getattr(st, "_mock_mode", False):
                 else:
                     st.caption("Die CORE-Freigabe wurde beim Lesen neu bewertet. Bitte die Ansicht aktualisieren.")
             
+            if swing_snapshot:
+                try:
+                    from swing_review import render_swing
+                except ModuleNotFoundError as error:
+                    if error.name != "swing_review":
+                        raise
+                    st.info("Das Thesenblatt wird aktualisiert. Bitte die Seite in Kürze neu laden.")
+                else:
+                    render_swing(st, swing_snapshot, base_sel, quote_sel, cot_live_rows)
             from pair_comparison import render_pair_comparison
             render_pair_comparison(st, base_sel, quote_sel)
             col_pb1, col_pb2 = st.columns(2)

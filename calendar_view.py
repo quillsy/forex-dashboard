@@ -204,3 +204,4 @@ def render_release_calendar(ui, base, quote):
         missing = [c for c in pair if not any(event.currency == c for event in events)]
         if missing:
             ui.caption("Kein Konjunkturtermin im Datenlauf für " + " und ".join(missing) + ".")
+    return (batch, now, tuple(appointments)) if completed is not None else None

@@ -319,6 +319,63 @@ class PairComparisonTests(unittest.TestCase):
         from pair_comparison import comparison
         return comparison(self.batch,base,quote,now or self.now)[1]
 
+    def test_swing_notes_use_only_matched_values_and_selected_events(self):
+        from datetime import timedelta
+        from calendar_view import Appointment
+        from swing_review import review
+        def at(days, code="CAD"):
+            return Appointment(self.now + timedelta(days=days), code, "BIP", "StatCan")
+        snapshot = self.batch, self.now, [at(0), at(1), at(1), at(14), at(15), at(3, "EUR")]
+        result = review(snapshot, "CAD", "GBP")
+        self.assertEqual(len(result[2]), 2)
+        text = result[-1]
+        self.assertIn("-1,30 Prozentpunkte", text)
+        self.assertIn("0,00 %", text)
+        self.assertNotIn("EUR", text)
+        self.assertIn("+1,30 Prozentpunkte", review(snapshot, "GBP", "CAD")[-1])
+        self.assertIn("5 Handelstage", text)
+        self.assertIn("10 Handelstage", text)
+
+    def test_swing_notes_reject_failed_snapshot_or_unavailable_values(self):
+        from swing_review import review
+        self.assertIsNone(review(None, "CAD", "GBP"))
+        self.assertIsNone(review((self.batch, self.now, []), "CAD", "CAD"))
+        self.assertIsNone(review((self.batch, self.now, []), "CAD", "ZZZ"))
+        self.first.update(validation="UNVERIFIED", reason="private-sentinel")
+        self.first["observation"]["value"] = 99.123
+        self.batch["currencies"]["GBP"]["Inflation"]["observation"]["is_estimate"] = True
+        text = review((self.batch, self.now, []), "CAD", "GBP")[-1]
+        for forbidden in ("private-sentinel", "99,123", "99.123", "http", "Prozentpunkte"):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("vorläufig", text)
+        self.batch["status"] = "FAILED"
+        self.assertIsNone(review((self.batch, self.now, []), "CAD", "GBP"))
+
+    def test_swing_notes_warn_before_expiry_without_extending_it(self):
+        from datetime import timedelta
+        from swing_review import review
+        self.first["observation"]["needs_hourly_check"] = True
+        def after(minutes):
+            return review((self.batch, self.now + timedelta(minutes=minutes), []), "CAD", "GBP")
+        self.assertNotIn("CAD Inflation", after(44)[1])
+        self.assertIn("CAD Inflation", after(45)[1])
+        late = after(60)
+        if late is not None:
+            self.assertNotIn("CAD · 0,00 %", late[-1])
+
+    def test_swing_notes_download_has_no_backend_input(self):
+        from swing_review import render_swing
+        from unittest.mock import MagicMock
+        ui = MagicMock()
+        render_swing(ui, (self.batch, self.now, []), "CAD", "GBP")
+        button = ui.download_button.call_args.kwargs
+        self.assertEqual(button["file_name"], "FX-CAD-GBP-20261212-0031-UTC.txt")
+        self.assertEqual(button["mime"], "text/plain")
+        self.assertEqual(button["on_click"], "ignore")
+        self.assertIn("Kein Handelssignal", button["data"].decode())
+        ui.text_input.assert_not_called()
+        ui.text_area.assert_not_called()
+
     def test_symmetric_differences_including_true_zero_and_provisional_status(self):
         from decimal import Decimal
         from copy import deepcopy

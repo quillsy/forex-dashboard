@@ -177,3 +177,21 @@ expired events and index-only notices. It contains UTC point events,
 stable public identifiers and publisher names. No subscriptions, reminders,
 attendees or account details are embedded. The export makes no network
 requests and has no effect on the model.
+
+### Pair observation sheet
+
+The pair tab uses the calendar's already validated local batch and UTC cutoff.
+The next 14 calendar days include only approved timed events for the two
+selected currencies. Missing dates do not imply an empty economic calendar.
+Values and differences follow the same eligibility, period and series checks
+as the existing pair comparison. The 15-minute advisory evaluates existing
+expiry rules assuming no refresh. It changes no validity window or polling
+interval. The text file is a point-in-time worksheet for offline observations
+after five and ten trading days. It does not collect notes, forecast prices,
+derive FX rates or modify CORE, research holds or the signal history.
+
+For an eligible automatic CFTC row the sheet shows the changes in reported
+noncommercial long and short contracts separately. It checks adjacent report
+weeks and reconciles the weekly net change. The two sides describe position
+stocks, not the underlying trades. Manual inputs and stale or missing reports
+do not qualify. No synthetic USD position or FX price is created.

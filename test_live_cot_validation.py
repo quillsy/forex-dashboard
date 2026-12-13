@@ -323,7 +323,7 @@ class LiveCOTPublicationIntegrationTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 details = self.read(**changes)
                 self.assertNotEqual(details["status"], "VALID")
-                for key in ("net_contracts", "weekly_change", "previous_as_of"):
+                for key in ("net_contracts", "weekly_change", "long_change", "short_change", "previous_as_of"):
                     self.assertIsNone(details.get(key))
                 row = next(r for r in self.ns["get_live_cot_rows"](self.now) if r["currency"] == "GBP")
                 for key in ("Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"):
@@ -384,6 +384,33 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
     def weekly_row(self, values, now=NOW):
         self.ns["load_live_cot_context"].return_value = snapshot(values)
         return next(r for r in self.ns["get_live_cot_rows"](now) if r["currency"] == "GBP")
+
+    def test_long_and_short_changes_do_not_conflate_covering_and_buying(self):
+        values = frame()
+        values.loc[4, [LONG, SHORT]] = [20, 40]
+        values.loc[5, [LONG, SHORT]] = [18, 30]
+        row = self.weekly_row(values.iloc[::-1])
+        row["fetched_at"] = NOW.isoformat()  # Publication hook is mocked in this fixture.
+        self.assertEqual((row["long_change"], row["short_change"], row["weekly_change"]), (-2, -10, 8))
+        from swing_review import _positioning
+        self.assertIn("Long -2 · Short -10 · Netto +8", _positioning([row], "GBP", "USD", NOW)[0])
+        self.assertFalse(_positioning([row], "GBP", "USD", NOW + timedelta(hours=1)))
+
+    def test_positioning_omits_manual_missing_and_inconsistent_rows(self):
+        from swing_review import _positioning
+        row = self.weekly_row(frame())
+        row["fetched_at"] = NOW.isoformat()  # Publication hook is mocked in this fixture.
+        for change in (dict(status="STALE"), dict(input_mode="manual"), dict(previous_as_of=None),
+                       dict(long_change=True), dict(weekly_change=99), dict(short_change=None),
+                       dict(fetched_at=None), dict(previous_as_of=row["as_of"])):
+            self.assertFalse(_positioning([{**row, **change}], "GBP", "EUR", NOW))
+        self.assertFalse(_positioning([row], "USD", "EUR", NOW))
+        self.assertFalse(_positioning([row, row], "GBP", "EUR", NOW))
+
+    def test_cot_change_does_not_skip_week(self):
+        row = self.weekly_row(frame().drop(4))
+        for key in ("long_change", "short_change", "weekly_change"):
+            self.assertIsNone(row.get(key))
 
     def test_high_rank_can_be_net_short_and_falling(self):
         row = self.weekly_row(frame((-9, -8, -7, -6, -1, -3)).iloc[::-1])
