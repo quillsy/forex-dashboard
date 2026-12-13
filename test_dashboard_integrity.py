@@ -425,6 +425,73 @@ class PairComparisonTests(unittest.TestCase):
                 self.assertIsNotNone(row[2])
                 self.assertIsNone(row[3])
 
+    def test_source_deadline_cannot_be_extended_by_cache_or_display(self):
+        import live_data as live
+        from datetime import timedelta
+        due = self.now + timedelta(minutes=10)
+        later = due + timedelta(days=1)
+        for outer, inner in ((later, due), (due, later), (None, due)):
+            with self.subTest(outer=outer):
+                self.first["next_due_at"] = outer.isoformat() if outer else None
+                obs = self.first["observation"]
+                obs["next_due_at"] = inner.isoformat()
+                self.assertIn(due.isoformat(), live._freshness_check_label(self.first, obs, self.now))
+                self.assertIsNotNone(self.compare(now=due - timedelta(seconds=1))[0][1])
+                self.assertIsNone(self.compare(now=due)[0][1])
+                self.assertFalse(live.record_not_due(self.first, "CAD", "Inflation", due))
+                self.assertIsNone(live.details("CAD", due, self.batch)["Inflation"])
+
+    def test_nested_dates_must_not_bypass_a_missing_deadline_or_publish_early(self):
+        from datetime import timedelta
+        obs = self.first["observation"]
+        obs["next_due_at"] = (self.now + timedelta(days=2)).isoformat()
+        self.assertIsNotNone(self.compare()[0][1])
+        self.assertIsNone(self.compare(now=self.now + timedelta(hours=1))[0][1])
+        for key in ("next_due_at", "published_at"):
+            obs[key] = "unknown"
+            self.assertIsNone(self.compare()[0][1])
+            del obs[key]
+        obs["published_at"] = (self.now + timedelta(minutes=1)).isoformat()
+        self.assertIsNone(self.compare()[0][1])
+
+    def test_release_day_uses_the_publishers_local_date(self):
+        # The Canadian release date is still Friday at 00:31 UTC on Saturday.
+        for day, expected in (("2026-12-11", True), ("2026-12-12", False), ("20261211", False),
+                              ("2026-12-32", False), ("2099-12-31", False)):
+            self.first["observation"]["release_date_known"] = day
+            with self.subTest(day=day):
+                self.assertEqual(self.compare()[0][1] is not None, expected)
+
+    def test_gdp_and_labour_definitions_are_not_interchangeable(self):
+        from pair_comparison import _measure
+        cad = dict(unit="percent YoY", seasonal_adjustment="SA",
+                   transformation="100 * (current / matching prior-year quarter - 1); same-vintage real SAAR levels")
+        self.assertTrue(_measure("CAD", "GDP", cad))
+        for change in (dict(seasonal_adjustment="SCA"), dict(transformation="QoQ"),
+                       dict(transformation=None), dict(unit="real GDP YoY percent")):
+            self.assertIsNone(_measure("CAD", "GDP", dict(cad, **change)))
+        swiss = dict(unit="CLV_PCH_SM", seasonal_adjustment="SCA")
+        self.assertTrue(_measure("CHF", "GDP", swiss))
+        self.assertIsNone(_measure("CHF", "GDP", dict(swiss, seasonal_adjustment="SA")))
+        labour = dict(unit="percent labour force age 16+", seasonal_adjustment="SA")
+        self.assertTrue(_measure("GBP", "Arbeitsmarkt", labour))
+        self.assertIsNone(_measure("JPY", "Arbeitsmarkt", labour))
+
+    def test_cached_two_year_yield_must_pass_daily_source_limits(self):
+        import live_data as live
+        from official_yields import TREASURY_SOURCE, TREASURY_XML_URL
+        usd = dict(source=TREASURY_SOURCE, series_id="BC_2YEAR (FRED equivalent DGS2)",
+                   source_url=TREASURY_XML_URL + "?data=daily_treasury_yield_curve",
+                   date="2026-12-11", frequency="daily", unit="percent per annum", yield_2y=0)
+        self.assertTrue(live._verified_2y("USD", usd))
+        for change in (dict(yield_2y=-0.01), dict(yield_2y=31), dict(yield_2y=True),
+                       dict(date="2026-12-12"), dict(date="2026-12-13"), dict(date="2026-2-2")):
+            self.assertFalse(live._verified_2y("USD", dict(usd, **change)))
+        eur = dict(usd, source="Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)",
+                   series_id=None, source_url="https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A")
+        for value, expected in ((-5, True), (30, True), (-5.01, False), (30.01, False)):
+            self.assertEqual(live._verified_2y("EUR", dict(eur, yield_2y=value)), expected)
+
     def test_treasury_comparison_binds_approved_representation_to_its_url(self):
         from official_yields import TREASURY_TEXTVIEW_URL, TREASURY_XML_URL, TREASURY_SOURCE
         from datetime import timedelta

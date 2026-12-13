@@ -4,6 +4,7 @@ from datetime import date
 from decimal import Decimal
 from html import escape
 from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 import live_data as live
 from release_calendar import SERIES, BERLIN
@@ -66,26 +67,43 @@ def _period(code, factor, obs):
     return period if published_period == period else None
 
 
+# These fields are emitted by the original series parsers. Some agencies
+# publish a growth rate directly, others supply the two real GDP levels.
+_REAL_SAAR_YOY = "100 * (current / matching prior-year quarter - 1); same-vintage real SAAR levels"
+_GDP_BASIS = {
+    "USD": ("percent YoY", "SAAR", "Same-vintage real SAAR level / same quarter previous year - 1"),
+    "GBP": ("real GDP YoY percent", "SA", None),
+    "EUR": ("CLV_PCH_SM", "SCA", None),
+    "CHF": ("CLV_PCH_SM", "SCA", None),
+    "JPY": ("percent YoY", "SA", _REAL_SAAR_YOY),
+    "CAD": ("percent YoY", "SA", _REAL_SAAR_YOY),
+    "AUD": ("percent YoY", "SA", "100 * (current / matching prior-year quarter - 1)"),
+    "NZD": ("percent year-on-year", "SA", "100 * (same-vintage real SA expenditure GDP level / year-earlier level - 1)"),
+}
+_LABOUR_UNITS = {
+    "EUR": "PC_ACT", "GBP": "percent labour force age 16+", "JPY": "percent of labour force age 15+",
+    **dict.fromkeys(("USD", "CAD", "AUD", "CHF", "NZD"), "percent of labour force"),
+}
+_RELEASE_ZONES = {
+    "USD": "America/New_York", "EUR": "Europe/Luxembourg", "GBP": "Europe/London",
+    "JPY": "Asia/Tokyo", "CHF": "Europe/Zurich", "CAD": "America/Toronto",
+    "AUD": "Australia/Sydney", "NZD": "Pacific/Auckland",
+}
+
+
 def _measure(code, factor, obs):
     adjustment = obs.get("seasonal_adjustment")
     unit = obs.get("unit")
-    if factor == "Geldpolitik" and unit == "percent per annum":
+    if factor == "Geldpolitik" and live._verified_2y(code, obs):
         return {"EUR": "Bundesanleihe", "JPY": "JGB", "USD": "Treasury"}[code]
     if factor == "Inflation" and unit in ("annual percent change", "percent_yoy") and adjustment in ("NSA", "unadjusted"):
         return "HVPI" if code in ("EUR", "CHF") else "VPI"
-    if factor == "GDP" and code == "USD":
-        # BEA annualizes the real levels. The published transformation here
-        # compares Q to Q-4 and must never be replaced by annualized QoQ.
-        if (unit == "percent YoY" and adjustment == "SAAR"
-                and obs.get("transformation") ==
-                "Same-vintage real SAAR level / same quarter previous year - 1"):
+    if factor == "GDP" and (unit, adjustment, obs.get("transformation")) == _GDP_BASIS.get(code):
+        if adjustment == "SAAR":
             return "saisonbereinigt · Basis SAAR"
-        return None
-    if factor == "GDP" and unit in ("real GDP YoY percent", "percent YoY", "CLV_PCH_SM", "percent year-on-year"):
-        if adjustment in ("SA", "SCA"):
-            return "saisonbereinigt" if adjustment == "SA" else "saison- und kalenderbereinigt"
-    if factor == "Arbeitsmarkt" and adjustment == "SA" and unit in (
-            "PC_ACT", "percent labour force age 16+", "percent of labour force", "percent of labour force age 15+"):
+        return "saisonbereinigt" if adjustment == "SA" else "saison- und kalenderbereinigt"
+    if (factor == "Arbeitsmarkt" and adjustment == "SA" and unit == _LABOUR_UNITS.get(code)
+            and obs.get("transformation") in (None, "none")):
         return "saisonbereinigt"
     return None
 
@@ -135,6 +153,12 @@ def observation_reading(code, factor, obs, completed):
                 or any(not live.timestamp(obs[key]) <= completed for key in ("checked_at", "published_at")
                        if obs.get(key) is not None)):
             return None
+        # Day-only releases use the publisher's date, even across UTC midnight.
+        release = obs.get("release_date_known")
+        if release is not None:
+            day = date.fromisoformat(release)
+            if day.isoformat() != release or day > completed.astimezone(ZoneInfo(_RELEASE_ZONES[code])).date():
+                return None
         measure, period = _measure(code, factor, obs), _period(code, factor, obs)
         value = obs["yield_2y" if factor == "Geldpolitik" else "value"]
         if not measure or not period or type(value) not in (int, float) or live.number(value) is None:

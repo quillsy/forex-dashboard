@@ -743,13 +743,19 @@ def _policy_live_display(obj):
     display = dict(obj) if isinstance(obj, dict) else {}
     if display.get("verification_status") == "🔴 MANUAL OVERRIDE" and policy_rate_is_usable(display):
         return display
-    display["last_verified_rate"] = display.get("rate")
+    display["last_verified_rate"] = None
     status = display.get("verification_status", "🔴 OFFICIAL SOURCE UNAVAILABLE")
     try:
         now = _policy_now()
         verified = pd.Timestamp(display.get("verified_at"))
         if pd.isna(verified) or verified.tzinfo is None or verified > now:
             raise ValueError("INVALID_POLICY_TIME")
+        # Match the pinned CORE proof contract before presenting a rate as
+        # verified, even in the history column of the official table.
+        proof_time = live_data.timestamp(display.get("verification_timestamp") or display.get("verified_at"))
+        if not live_data._policy_evidence_matches(display.get("currency"), display, proof_time, now):
+            raise ValueError("INVALID_POLICY_EVIDENCE")
+        display["last_verified_rate"] = display.get("rate")
         deadline = verified + timedelta(hours=1)
         for proof in display.get("verification_evidence", []):
             retrieved = pd.Timestamp(proof.get("retrieved_at"))

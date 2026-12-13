@@ -425,6 +425,8 @@ class MacroReadingTests(unittest.TestCase):
                        reference_period="2026-Q3" if factor == "GDP" else "2026-09",
                        date="2026-09-30", unit=unit, frequency="quarterly" if factor == "GDP" else "monthly",
                        seasonal_adjustment=adjustment)
+            if factor == "GDP":
+                obs["transformation"] = "100 * (current / matching prior-year quarter - 1); same-vintage real SAAR levels"
             core["currencies"]["CAD"][factor] = live.build_record(factor, score, obs, "FRESH", NOW.isoformat())
         return core
 

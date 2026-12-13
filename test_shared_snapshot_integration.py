@@ -107,7 +107,9 @@ class SnapshotIntegrationTests(unittest.TestCase):
         from test_shared_snapshot import fixture, policy_fixture, eur_bond_fixture, NOW as CHECKED
         docs = fixture(CHECKED)
         verified = CHECKED - timedelta(minutes=50)
-        row = live_data.build_record('Geldpolitik', -30., eur_bond_fixture(CHECKED), 'FRESH', CHECKED.isoformat())
+        # Saturday recheck of Friday's last actual yield observation.
+        bond = eur_bond_fixture(CHECKED - timedelta(days=1))
+        row = live_data.build_record('Geldpolitik', -30., bond, 'FRESH', CHECKED.isoformat())
         docs['live_core_data.json']['currencies']['EUR']['Geldpolitik'] = row
         docs['live_core_data.json'].update(status='PARTIAL', eligible_factors=1)
         docs['.policy_rates_cache.json']['EUR'].update(policy_fixture(verified))

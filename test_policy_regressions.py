@@ -75,6 +75,39 @@ class PolicyRegressions(unittest.TestCase):
         self.assertEqual(self.p['get_country_rate']('USA', None)[0], 3.5)
         self.assertIsNone(self.p['get_country_rate']('USA', None, live_display=True)[0])
 
+    def test_live_policy_table_and_chart_reject_contradictory_evidence_without_rewriting(self):
+        source = self.valid('EUR', 2.5)
+        source['verified_at'] = NOW.isoformat()
+        source['verification_timestamp'] = NOW.astimezone(timezone(timedelta(hours=2))).isoformat()
+        wrong_instrument = deepcopy(source)
+        wrong_instrument['instrument'] = self.p['POLICY_RATE_DEFINITIONS']['JPY']['instrument']
+        repeated_source = deepcopy(source)
+        first, second = repeated_source['verification_evidence']
+        second['source_url'] = first['source_url'] + '#section'
+        repeated_endpoint = deepcopy(source)
+        first, second = repeated_endpoint['verification_evidence']
+        second['source_url'] = first['source_url'].replace('/1', ':443/1')
+        time_conflict = dict(source, verification_timestamp=(NOW - timedelta(seconds=1)).isoformat())
+        for case, obj, valid in (('matching instant', source, True),
+                                 ('instrument', wrong_instrument, False),
+                                 ('fragment', repeated_source, False),
+                                 ('duplicate endpoint', repeated_endpoint, False),
+                                 ('time conflict', time_conflict, False)):
+            with self.subTest(case=case):
+                self.p['save_policy_rates_cache']({'EUR': obj})
+                path = Path(self.p['POLICY_RATES_CACHE_FILE'])
+                original = path.read_bytes()
+                row = self.p['get_all_verified_policy_rates']()['EUR']
+                shown = self.p['_policy_live_display'](row)
+                self.assertEqual(shown['rate'], 2.5 if valid else None)
+                self.assertEqual(shown['last_verified_rate'], 2.5 if valid else None)
+                self.assertEqual(self.p['get_country_rate']('EMU', None, live_display=True)[0],
+                                 2.5 if valid else None)
+                if not valid:
+                    self.assertIsNone(shown['previous_rate'])
+                    self.assertEqual(shown['verification_status'], '🔴 OFFICIAL SOURCE UNAVAILABLE')
+                self.assertEqual(path.read_bytes(), original)
+
     def test_live_display_preserves_authorized_manual_override(self):
         self.p['operator_is_authorized'] = lambda: True
         self.p['st'].session_state['emergency_manual_rates_override'] = True

@@ -87,7 +87,7 @@ def timestamp(value):
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -351,6 +351,18 @@ def _verified_2y(currency, observation):
     if (observation.get("frequency") != "daily" or observation.get("unit") != "percent per annum"
             or observation.get("reference_period") not in (None, observation.get("date"))):
         return False
+    # Reapply the source parsers' limits when a daily observation is read
+    # from storage. A clipped score cannot establish the validity of a rate.
+    value = observation.get("yield_2y")
+    minimum = 0 if currency == "USD" else -5
+    if type(value) not in (int, float) or not minimum <= value <= 30:
+        return False
+    try:
+        day = datetime.strptime(observation["date"], "%Y-%m-%d").date()
+    except (KeyError, TypeError, ValueError):
+        return False
+    if day.isoformat() != observation["date"] or day.weekday() >= 5:
+        return False
     source = observation.get("source")
     series = observation.get("series_id")
     url = observation.get("source_url")
@@ -506,6 +518,18 @@ def _bls_budget_marker(data, kind, factor, now):
     parsed = [timestamp(value) for value in candidates]
     invalid = any(value is None or value > now for value in parsed)
     return (None if invalid else max(parsed, default=None)), invalid
+
+
+def _source_due(record, observation):
+    """Neither copy of a release deadline may extend the other one."""
+    outer = timestamp(record.get("next_due_at"))
+    inner = timestamp(observation.get("next_due_at"))
+    if ((outer is None and record.get("next_due_at") is not None)
+            or (inner is None and observation.get("next_due_at") is not None)):
+        return None
+    if outer is None:
+        return inner
+    return min(outer, inner) if inner is not None else outer
 
 
 def eligible(record, now=None, factor=None, currency=None):
@@ -706,16 +730,20 @@ def eligible(record, now=None, factor=None, currency=None):
             if now >= Q2_2026_REVISION_DUE and (not revised or checked < Q2_2026_REVISION_DUE):
                 return False, "ONS-Q2-Revision fällig; aktueller QNA-Stand nicht bestätigt"
     published = timestamp(record.get("published_at"))
-    if published and published > now:
+    source_published = timestamp(observation.get("published_at"))
+    if any(observation.get(field) is not None and timestamp(observation[field]) is None
+           for field in ("published_at", "next_due_at")):
+        return False, "Ungültige Zeitangabe der Quelle"
+    if any(stamp is not None and stamp > now for stamp in (published, source_published)):
         return False, "Veröffentlichung liegt in der Zukunft"
-    due = timestamp(record.get("next_due_at"))
+    due = _source_due(record, observation)
     expires = timestamp(record.get("expires_at"))
     if expires is None or now >= expires:
         return False, "Altersgrenze überschritten"
     if due is not None:
         if now >= due:
             return False, "Neue Veröffentlichung oder Prüfung fällig"
-    if (identity in _PERIOD_ONLY_FRONTIER_SERIES or due is None
+    if (identity in _PERIOD_ONLY_FRONTIER_SERIES or record.get("next_due_at") is None
             or observation.get("needs_hourly_check") is True) and now - checked >= timedelta(hours=1):
         return False, "Aktualität seit über einer Stunde unbestätigt"
     return True, "Geprüft" if not record.get("last_error") else "Gespeicherte Daten gültig; Quelle gestört"
@@ -1454,14 +1482,15 @@ def _freshness_check_label(record, observation, now):
     """Display the earliest existing freshness boundary, without qualifying data."""
     checked = timestamp(record.get("checked_at"))
     expires = timestamp(record.get("expires_at"))
-    due = timestamp(record.get("next_due_at"))
+    due = _source_due(record, observation)
     if (checked is None or checked > now or expires is None
-            or (record.get("next_due_at") is not None and due is None)):
+            or any(item.get("next_due_at") is not None and timestamp(item["next_due_at"]) is None
+                   for item in (record, observation))):
         return "Nicht bestätigt"
     deadlines = [(expires, "Altersgrenze; neuerer Wert erforderlich")]
     if due is not None:
         deadlines.append((due, "Quellenfrist"))
-    if due is None or observation.get("needs_hourly_check") is True:
+    if record.get("next_due_at") is None or observation.get("needs_hourly_check") is True:
         deadlines.append((checked + timedelta(hours=1), "stündliche Prüfung"))
     deadline = min(at for at, _ in deadlines)
     reasons = " / ".join(reason for at, reason in deadlines if at == deadline)
@@ -1564,7 +1593,8 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                            and observation.get("bls_release_url") else None)
             bls_api_first = (observation.get("bls_first_observed_at")
                              if observation.get("bls_proof_source") == "BLS_API_V1" else None)
-            next_source_date = record.get("next_due_at") if timestamp(record.get("next_due_at")) else "Unbekannt"
+            source_due = _source_due(record, observation)
+            next_source_date = source_due.isoformat() if source_due else "Unbekannt"
             day_start_labels = {"date_only_start_of_NZ_day": "Neuseeland", "date_only_start_of_JP_day": "Japan",
                                 "date_only_start_of_AU_day": "Australien", "date_only_start_of_CA_Eastern_day": "Kanada (Eastern Time)",
                                 "date_only_start_of_EU_day": "Luxemburg"}
