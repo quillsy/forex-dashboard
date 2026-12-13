@@ -319,6 +319,25 @@ class PairComparisonTests(unittest.TestCase):
         from pair_comparison import comparison
         return comparison(self.batch,base,quote,now or self.now)[1]
 
+    def test_pair_snapshot_does_not_depend_on_legacy_calendar_return_value(self):
+        from unittest.mock import MagicMock
+        import calendar_view
+        from calendar_panel import render_release_calendar
+        import live_data as live
+        ui = MagicMock()
+        ui.checkbox.return_value = True
+        with patch.object(calendar_view, "render_release_calendar", return_value=None) as legacy, \
+                patch.object(live, "load", return_value=self.batch) as load, \
+                patch.object(live, "now_utc", return_value=self.now):
+            batch, now, events = render_release_calendar(ui, "CAD", "GBP")
+        load.assert_called_once_with()
+        legacy.assert_not_called()
+        self.assertIs(batch, self.batch)
+        self.assertEqual(now, self.now)
+        self.assertTrue(events)
+        self.assertTrue(all(entry.currency in {"CAD", "GBP"} for entry in events))
+        self.assertIn("from calendar_panel import render_release_calendar", (ROOT / "app.py").read_text())
+
     def test_swing_notes_use_only_matched_values_and_selected_events(self):
         from datetime import timedelta
         from calendar_view import Appointment

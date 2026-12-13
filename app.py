@@ -7224,9 +7224,9 @@ if not getattr(st, "_mock_mode", False):
         st.header("Wirtschaftskalender & News")
         swing_snapshot = None
         try:
-            from calendar_view import render_release_calendar
+            from calendar_panel import render_release_calendar
         except ModuleNotFoundError as error:
-            if error.name != "calendar_view":
+            if error.name not in ("calendar_panel", "calendar_view"):
                 raise
             st.info("Der Kalender wird aktualisiert. Bitte die Seite in Kürze neu laden.")
         else:
@@ -7295,6 +7295,8 @@ if not getattr(st, "_mock_mode", False):
                     st.info("Das Thesenblatt wird aktualisiert. Bitte die Seite in Kürze neu laden.")
                 else:
                     render_swing(st, swing_snapshot, base_sel, quote_sel, cot_live_rows)
+            else:
+                st.caption("Swing-Beobachtung wartet auf einen geprüften Kalenderstand.")
             from pair_comparison import render_pair_comparison
             render_pair_comparison(st, base_sel, quote_sel)
             col_pb1, col_pb2 = st.columns(2)
