@@ -4420,8 +4420,9 @@ def compute_currency_details(curr: str, target_date=None, include_context=True, 
                 observations["Inflation"]["source_url"] = "https://fred.stlouisfed.org/series/CPIAUCNS"
             if curr == "CAD" and status == "STATCAN_CPI_LOCKED":
                 freshness["Inflation"] = "UNAVAILABLE"
+                # Older readers reject any reason containing the URL prefix "http".
                 observations["Inflation"].update(_validation="SOURCE_UNAVAILABLE",
-                    _reason="Statistics Canada meldet die Inflationstabelle als vorübergehend gesperrt (HTTP 409)")
+                    _reason="Statistics Canada meldet eine vorübergehende Sperre der Inflationstabelle (Status 409).")
             elif status == "SOURCE_UNAVAILABLE":
                 observations["Inflation"].update(_validation="SOURCE_UNAVAILABLE",
                                                   _reason="Inflationsquelle vorübergehend nicht erreichbar")

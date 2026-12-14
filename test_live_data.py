@@ -1576,7 +1576,8 @@ class CpiTransportClassificationTests(unittest.TestCase):
                 factors_to_refresh=('Inflation',))
             row = detail['_observations']['Inflation']
             self.assertEqual(row['_validation'], 'SOURCE_UNAVAILABLE')
-            self.assertIn('HTTP 409', row['_reason'])
+            self.assertEqual(live._public_reason(row['_reason']), row['_reason'])
+            self.assertIn('Status 409', row['_reason'])
             self.assertIsNone(row['value'])
             self.assertIsNone(detail['Inflation'])
             record = dict(validation=row['_validation'], reason=row['_reason'], score=None, observation={})
@@ -1591,6 +1592,11 @@ class CpiTransportClassificationTests(unittest.TestCase):
     def test_statcan_lock_message_never_relaxes_private_metadata_filter(self):
         label = 'Statistics Canada meldet die Inflationstabelle als vorübergehend gesperrt (HTTP 409)'
         self.assertIsNone(live._public_reason(label))
+        old = dict(validation='SOURCE_UNAVAILABLE', reason=label, score=None, observation={})
+        valid, reason = live.eligible(old, NOW, 'Inflation', 'CAD')
+        self.assertFalse(valid)
+        self.assertIn('Status 409', reason)
+        self.assertEqual(live._public_reason(reason), reason)
         for currency, factor, state, reason in (
                 ('CAD', 'Inflation', 'SOURCE_UNAVAILABLE', label + ' private detail'),
                 ('CAD', 'Inflation', 'FAILED', label),
