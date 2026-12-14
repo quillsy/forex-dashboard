@@ -1418,7 +1418,7 @@ class DirectMacroFailureClassificationTests(unittest.TestCase):
 
 class CpiTransportClassificationTests(unittest.TestCase):
     def test_only_temporary_http_and_network_failures_allow_cache_reuse(self):
-        for status, expected in ((503, True), (429, True), (404, False), (401, False)):
+        for status, expected in ((503, True), (429, True), (409, False), (404, False), (401, False)):
             response = requests.Response()
             response.status_code = status
             response.url = 'https://official.example'
@@ -1569,6 +1569,16 @@ class CpiTransportClassificationTests(unittest.TestCase):
                         currency, checked.date().isoformat(), include_context=False,
                         factors_to_refresh=('Inflation',))
                     self.assertEqual(detail['_observations']['Inflation']['_validation'], 'SOURCE_UNAVAILABLE')
+
+            core['get_statcan_cpi_data'].side_effect = live.StatCanCpiTableLocked()
+            detail = core['compute_currency_details'](
+                'CAD', checked.date().isoformat(), include_context=False,
+                factors_to_refresh=('Inflation',))
+            row = detail['_observations']['Inflation']
+            self.assertEqual(row['_validation'], 'SOURCE_UNAVAILABLE')
+            self.assertIn('HTTP 409', row['_reason'])
+            self.assertIsNone(row['value'])
+            self.assertIsNone(detail['Inflation'])
 
     def test_nz_release_date_and_source_reach_collector_observation(self):
         import pandas as pd

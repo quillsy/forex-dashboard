@@ -1504,7 +1504,15 @@ def get_statcan_cpi_data(*, propagate_transport=False, latest_periods=300):
         raise ValueError("STATCAN_CPI_WINDOW_INVALID")
     try:
         url = "https://www150.statcan.gc.ca/t1/wds/rest/getDataFromVectorsAndLatestNPeriods"
-        res = requests.post(url, json=[{"vectorId": 41690973, "latestN": latest_periods}], timeout=15)
+        res = requests.post(url, json=[{"vectorId": 41690973, "latestN": latest_periods}],
+                            timeout=15, allow_redirects=False)
+        # StatCan WDS documents 409 while a table is locked for updates.
+        # Only the initial live vector call qualifies. A failed metadata
+        # check after receiving observations must still revoke the score.
+        if (propagate_transport and latest_periods == 13 and type(res.status_code) is int
+                and res.status_code == 409 and res.url in (url, "https://www150.statcan.gc.ca")
+                and not res.history):
+            raise live_data.StatCanCpiTableLocked()
         if res.status_code != 200:
             if res.status_code >= 400:
                 res.raise_for_status()
@@ -3504,6 +3512,8 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
             try:
                 res_statcan = get_statcan_cpi_data(propagate_transport=collector_current,
                                                     latest_periods=13 if collector_current else 300)
+            except live_data.StatCanCpiTableLocked:
+                return None, None, metric_type, source, series_id, "STATCAN_CPI_LOCKED"
             except requests.exceptions.RequestException as error:
                 status = "SOURCE_UNAVAILABLE" if live_data.temporary_source_outage(error) else "UNAVAILABLE"
                 return None, None, metric_type, source, series_id, status
@@ -4408,7 +4418,11 @@ def compute_currency_details(curr: str, target_date=None, include_context=True, 
             observations["Inflation"] = {"value": cpi, "date": observed, "source": source, "series_id": series_id}
             if curr == "USD" and source == "FRED / BLS" and series_id == "CPIAUCNS":
                 observations["Inflation"]["source_url"] = "https://fred.stlouisfed.org/series/CPIAUCNS"
-            if status == "SOURCE_UNAVAILABLE":
+            if curr == "CAD" and status == "STATCAN_CPI_LOCKED":
+                freshness["Inflation"] = "UNAVAILABLE"
+                observations["Inflation"].update(_validation="SOURCE_UNAVAILABLE",
+                    _reason="Statistics Canada meldet die Inflationstabelle als vorübergehend gesperrt (HTTP 409)")
+            elif status == "SOURCE_UNAVAILABLE":
                 observations["Inflation"].update(_validation="SOURCE_UNAVAILABLE",
                                                   _reason="Inflationsquelle vorübergehend nicht erreichbar")
             if pd.Timestamp(dt_str).date() == datetime.now().date():

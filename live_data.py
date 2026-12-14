@@ -101,8 +101,14 @@ def number(value):
         return None
 
 
+class StatCanCpiTableLocked(http.exceptions.RequestException):
+    """WDS temporarily locked the CPI table before returning any observations."""
+
+
 def temporary_source_outage(error):
     """Only confirmed temporary transport failures permit bounded cache reuse."""
+    if isinstance(error, StatCanCpiTableLocked):
+        return True
     if isinstance(error, http.exceptions.JSONDecodeError):
         return False
     if isinstance(error, http.exceptions.HTTPError):

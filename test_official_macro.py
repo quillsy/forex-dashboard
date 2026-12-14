@@ -163,6 +163,35 @@ class StatCanCpiContractTests(unittest.TestCase):
         with patch('official_macro._utc_now', return_value=self.now):
             self.assertFalse(loader(latest_periods=13)[-1])
 
+    def test_live_cpi_table_lock_is_scoped_to_first_call(self):
+        import live_data
+        for address in ('https://www150.statcan.gc.ca',
+                        STATCAN_BASE + 'getDataFromVectorsAndLatestNPeriods'):
+            loader, client = self.loader(self.fixture())
+            locked = requests.Response()
+            locked.status_code = 409
+            locked.url = address
+            client.post.side_effect = [locked]
+            with self.assertRaises(live_data.StatCanCpiTableLocked) as caught:
+                loader(propagate_transport=True, latest_periods=13)
+            self.assertTrue(live_data.temporary_source_outage(caught.exception))
+            self.assertEqual(client.post.call_count, 1)
+            self.assertIs(client.post.call_args.kwargs['allow_redirects'], False)
+
+    def test_unrelated_conflicts_never_extend_cpi_cache(self):
+        for mode in ('archive', 'redirect', 'foreign', 'metadata', 'cube', 'other_status'):
+            with self.subTest(mode=mode):
+                loader, client = self.loader(self.fixture())
+                failed = requests.Response()
+                failed.status_code = 404 if mode == 'other_status' else 409
+                failed.url = 'https://other.invalid' if mode == 'foreign' else 'https://www150.statcan.gc.ca'
+                failed.history = [requests.Response()] if mode == 'redirect' else []
+                responses = list(client.post.side_effect)
+                pos = {'metadata': 1, 'cube': 2}.get(mode, 0)
+                client.post.side_effect = responses[:pos] + [failed]
+                self.assertFalse(loader(propagate_transport=True, latest_periods=300 if mode == 'archive' else 13)[-1])
+                self.assertEqual(client.post.call_count, pos + 1)
+
     def test_loader_retains_publication_and_symbol_annotations(self):
         import pandas as pd
         ps = self.fixture(); ps[1][0]['object']['vectorDataPoint'][0]['symbolCode'] = 1
