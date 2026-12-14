@@ -543,6 +543,13 @@ def eligible(record, now=None, factor=None, currency=None):
     if not isinstance(record, dict):
         return False, "Daten fehlen oder sind nicht validiert"
     if record.get("validation") != "VALID":
+        # The generic privacy filter rejects "http" anywhere, including the
+        # collector's fixed status label. Never echo provider text here.
+        if (currency == "CAD" and factor == "Inflation"
+                and record.get("validation") == "SOURCE_UNAVAILABLE"
+                and record.get("reason") ==
+                "Statistics Canada meldet die Inflationstabelle als vorübergehend gesperrt (HTTP 409)"):
+            return False, "Statistics Canada meldet eine vorübergehende Sperre der Inflationstabelle (Status 409)."
         return False, _public_reason(record.get("reason")) or "Daten fehlen oder Quellenprüfung offen"
     if number(record.get("score")) is None:
         return False, _public_reason(record.get("reason")) or "Daten fehlen oder sind nicht validiert"

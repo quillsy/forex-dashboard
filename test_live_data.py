@@ -1579,6 +1579,27 @@ class CpiTransportClassificationTests(unittest.TestCase):
             self.assertIn('HTTP 409', row['_reason'])
             self.assertIsNone(row['value'])
             self.assertIsNone(detail['Inflation'])
+            record = dict(validation=row['_validation'], reason=row['_reason'], score=None, observation={})
+            data = dict(completed_at=checked.isoformat(), currencies={'CAD': {'Inflation': record}})
+            with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=checked):
+                rendered = live.render_status(MagicMock())
+            cad = next(item for item in rendered if item['Währung'] == 'CAD')
+            self.assertEqual(cad['Zum Vorjahr'], '—')
+            self.assertIn('Status 409', cad['Status'])
+            self.assertIn('Status 409', live.details('CAD', checked, data)['_blocking_reasons']['Inflation'])
+
+    def test_statcan_lock_message_never_relaxes_private_metadata_filter(self):
+        label = 'Statistics Canada meldet die Inflationstabelle als vorübergehend gesperrt (HTTP 409)'
+        self.assertIsNone(live._public_reason(label))
+        for currency, factor, state, reason in (
+                ('CAD', 'Inflation', 'SOURCE_UNAVAILABLE', label + ' private detail'),
+                ('CAD', 'Inflation', 'FAILED', label),
+                ('CAD', 'GDP', 'SOURCE_UNAVAILABLE', label),
+                ('USD', 'Inflation', 'SOURCE_UNAVAILABLE', label)):
+            with self.subTest(currency=currency, factor=factor, state=state):
+                record = dict(validation=state, reason=reason, score=None, observation={})
+                self.assertEqual(live.eligible(record, NOW, factor, currency),
+                                 (False, 'Daten fehlen oder Quellenprüfung offen'))
 
     def test_nz_release_date_and_source_reach_collector_observation(self):
         import pandas as pd
