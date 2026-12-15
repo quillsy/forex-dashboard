@@ -2408,7 +2408,17 @@ def get_official_2y_data(curr, target_date):
         return None
 
 
-def get_genuine_2y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_key=EODHD_KEY):
+def get_genuine_2y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_key=EODHD_KEY, curve=None):
+    def selected(observation):
+        if curve is not None:
+            for year in (5, 10):
+                field = f"yield_{year}y"
+                if field in observation:
+                    curve[field] = observation[field]
+                    curve["curve_date"] = observation["observation_date"]
+                    curve[field + "_id"] = f"BC_{year}YEAR" if curr == "USD" else f"{year}Y"
+        return observation["value"], observation["observation_date"], observation["source"]
+
     from source_contracts import publication_hold
     if publication_hold(curr, "Geldpolitik"):
         return None, None, "UNAVAILABLE"
@@ -2427,13 +2437,13 @@ def get_genuine_2y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_
         from official_yields import fetch_japan_mof_2y
         observation = fetch_japan_mof_2y(target_date, client=requests)
         if observation and observation_freshness(observation["observation_date"], target_date, 5, 15) in {"FRESH", "AGING"}:
-            return observation["value"], observation["observation_date"], observation["source"]
+            return selected(observation)
     if curr == "USD" and pd.Timestamp(target_date).date() == datetime.now().date():
         from official_yields import fetch_treasury_2y
         try:
             observation = fetch_treasury_2y(target_date, client=requests)
             if observation and observation_freshness(observation["observation_date"], target_date, 5, 15) in {"FRESH", "AGING"}:
-                return observation["value"], observation["observation_date"], observation["source"]
+                return selected(observation)
         except requests.exceptions.RequestException as error:
             return (None, None, "US Treasury: SOURCE_UNAVAILABLE" if live_data.temporary_source_outage(error)
                     else "US Treasury: SOURCE_CONFLICT")
@@ -4360,7 +4370,7 @@ def live_core_observation_for_display(details, factor):
     raw = details.get("_observations", {}).get(factor, {})
     observation = dict(raw) if isinstance(raw, dict) else {}
     if details.get(factor) is None:
-        for key in ("value", "policy_rate", "yield_2y"):
+        for key in ("value", "policy_rate", "yield_2y", "yield_5y", "yield_10y"):
             observation[key] = None
         reason = details.get("_blocking_reasons", {}).get(factor) or "CORE-Faktor nicht freigegeben"
         observation["_display_status"] = f"Gesperrt: {reason}"
@@ -4383,10 +4393,11 @@ def compute_currency_details(curr: str, target_date=None, include_context=True, 
         try:
             policy = get_verified_policy_rate(curr)
             policy_rate = finite_number(policy.get("rate")) if policy_rate_is_usable(policy) else None
-            yield_2y, observed, source = get_genuine_2y_yield_historical(curr, dt_str, FRED_KEY, EODHD_KEY)
+            curve = {}
+            yield_2y, observed, source = get_genuine_2y_yield_historical(curr, dt_str, FRED_KEY, EODHD_KEY, curve)
             yield_2y = finite_number(yield_2y)
             freshness["Geldpolitik"] = observation_freshness(observed, dt_str, 5, 15) if policy_rate is not None and yield_2y is not None else "UNAVAILABLE"
-            observations["Geldpolitik"] = {"policy_rate": policy_rate, "yield_2y": yield_2y, "date": str(observed) if observed is not None else None, "source": source}
+            observations["Geldpolitik"] = {**curve, "policy_rate": policy_rate, "yield_2y": yield_2y, "date": str(observed) if observed is not None else None, "source": source}
             if source in {"US Treasury nominal 2Y constant maturity",
                           "US Treasury nominal 2Y constant maturity (TextView)"}:
                 observations["Geldpolitik"].update(series_id="BC_2YEAR (FRED equivalent DGS2)",
@@ -7087,12 +7098,17 @@ if not getattr(st, "_mock_mode", False):
                 st.success('Alle CORE-Faktoren vollständig und innerhalb ihrer Aktualitätsgrenzen.')
     
             st.subheader("Ergänzender Kontext")
-            y5_det = get_yield_details(sel_curr_fund, YIELD_5Y_SERIES, FRED_KEY)
-            y5_val = y5_det.get("value") if y5_det else None
+            if use_live_core_cache():
+                for label in ("5Y Rendite", "10Y Rendite", "10Y minus 2Y"):
+                    st.write(f"- **{label}** · `{current_bond.get(label, 'N/A')}`")
+                st.caption("Beobachtungstag " + current_bond.get("Beobachtungstag", "—") + " · Ohne Einfluss auf CORE")
+            else:
+                y5_det = get_yield_details(sel_curr_fund, YIELD_5Y_SERIES, FRED_KEY)
+                y5_val = y5_det.get("value") if y5_det else None
+                st.write(f"- **5Y Rendite** · `{y5_val:.3f}%`" if y5_val is not None else "- **5Y Rendite** · `N/A`")
             oecd_exp = get_inflation_expectations_data(sel_curr_fund)
             oecd_val = oecd_exp.get("oecd_expectation") if oecd_exp else None
             
-            st.write(f"- **5Y Sovereign Bond Yield:** `{y5_val:.3f}%`" if y5_val is not None else "- **5Y Sovereign Bond Yield:** `5Y YIELD UNAVAILABLE`")
             st.write(f"- **OECD Inflation Expectations:** `{oecd_val:.2f}%`" if oecd_val is not None else "- **OECD Inflation Expectations:** `OECD Expectations unavailable`")
     
     # ----------------- TAB 3: INTEREST RATES & 2Y YIELDS -----------------
@@ -7100,7 +7116,7 @@ if not getattr(st, "_mock_mode", False):
         st.header("Zinsen & Staatsanleihen")
         st.caption("Vergleichende Analyse von Zentralbank-Leitzinsen, 2Y-Benchmark-Renditen und Zinskurven für alle 8 G8-Währungen.")
         if use_live_core_cache():
-            st.caption("5Y/10Y und historische Renditeänderungen sind derzeit nicht zentral geprüft und erscheinen als N/A.")
+            st.caption("Für USD und JPY zeigen wir zusätzlich fünf- und zehnjährige Renditen, wenn sie aus derselben amtlichen Tageszeile wie die Zweijahresrendite stammen. Nur die Zweijahresrendite zählt zusammen mit dem Leitzins für CORE.")
         
         rates_data = {}
         for curr, info in CURRENCIES.items():
@@ -7154,8 +7170,9 @@ if not getattr(st, "_mock_mode", False):
                    "Verglichen wird mit dem Stand genau sieben Tage oder einen Kalendermonat zuvor, "
                    "bei kürzeren Monaten mit dem Monatsende. Fehlt für den Vergleichstag ein geprüfter Archivwert, "
                    "bleibt die Änderung offen. Die Vergleiche fließen nicht in den CORE-Score ein.")
+        st.caption("Die Zinskurve zeigt 10 Jahre minus 2 Jahre in BP. Ein negativer Abstand bedeutet, dass die kurze Rendite höher ist. N/A steht für fehlende oder ungeprüfte Daten.")
         render_table(st, bond_rows, title="Renditen & Laufzeiten",
-                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 7, 13, 8, 14, 10))
+                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 4, 5, 6, 7, 13, 8, 14, 10))
         with st.expander("Zweijahresrenditen bei den Herausgebern prüfen"):
             st.caption("Die Links öffnen externe Quellen. Für den Geldpolitik-Score sind Leitzins und "
                        "passende nominale Zweijahresrendite erforderlich. Die Links lösen keinen Import aus.")
@@ -7177,6 +7194,8 @@ if not getattr(st, "_mock_mode", False):
                    "Verbraucherpreisindex (HVPI), die übrigen Länder den nationalen Index (VPI). "
                    "Neuseeland veröffentlicht Quartalswerte. Die Bezugszeiträume können abweichen.")
         render_table(st, live_data.inflation_table(factor_rows), title='Inflation', key="fx_table_inflation")
+        from ppi_us import render_us_ppi
+        render_us_ppi(st, live_data.now_utc())
 
     # ----------------- TAB 5: LABOUR MARKET -----------------
     with tab5, st.container():

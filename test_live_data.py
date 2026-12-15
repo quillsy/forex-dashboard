@@ -2420,6 +2420,40 @@ class TreasuryCollectorIntegrationTests(unittest.TestCase):
         self.assertEqual(row['checked_at'], self.now.isoformat())
         self.assertTrue(live.eligible(row, self.now, factor='Geldpolitik', currency='USD')[0])
 
+    def test_curve_context_survives_projection_without_affecting_score(self):
+        quote = {'value': 4.37, 'observation_date': '2026-09-04',
+                 'source': 'US Treasury nominal 2Y constant maturity',
+                 'yield_5y': 4.11, 'yield_10y': 4.07}
+        _, row = self.collect_case(observation=quote)
+        obs = row['observation']
+        self.assertTrue(live.eligible(row, self.now, 'Geldpolitik', 'USD')[0])
+        self.assertEqual(obs['yield_5y_id'], 'BC_5YEAR')
+        self.assertEqual(obs['yield_10y_id'], 'BC_10YEAR')
+        self.assertEqual(obs['curve_date'], obs['date'])
+        self.assertEqual(obs['yield_10y'], 4.07)
+        self.assertEqual(obs['yield_5y'], 4.11)
+        self.assertAlmostEqual(row['score'], ((4.0 - 3) + (4.37 - 3)) / 3 * 50)
+        for changes in (dict(yield_10y=True), dict(yield_10y=-1), dict(yield_10y=31),
+                        dict(yield_10y=float('nan')), dict(yield_10y_id='BC_5YEAR'),
+                        dict(yield_10y='private'), dict(yield_10y_id='private')):
+            projection = live.public_observation(dict(obs, **changes))
+            self.assertNotIn('yield_10y', projection)
+            self.assertNotIn('yield_10y_id', projection)
+            self.assertEqual(projection['yield_5y'], 4.11)
+        for changes in (dict(curve_date='2026-09-03'), dict(source='wrong'), dict(unit='bp')):
+            self.assertNotIn('curve_date', live.public_observation(dict(obs, **changes)))
+
+    def test_cross_format_curve_conflict_blocks_only_conflicting_tenor(self):
+        quote = {'value': 4.37, 'observation_date': '2026-09-04',
+                 'source': 'US Treasury nominal 2Y constant maturity',
+                 'yield_5y': 4.11, 'yield_10y': 4.07}
+        _, previous = self.collect_case(observation=quote)
+        quote.update(source=quote['source'] + ' (TextView)', yield_10y=4.21)
+        _, row = self.collect_case(observation=quote, previous=previous)
+        self.assertEqual(row['score'], previous['score'])
+        self.assertEqual(row['observation']['yield_5y'], 4.11)
+        self.assertNotIn('yield_10y', row['observation'])
+
     def test_treasury_transport_failure_preserves_only_original_deadlines(self):
         previous, row = self.collect_case(requests.exceptions.Timeout('offline'))
         for field in ('score', 'checked_at', 'expires_at', 'next_due_at', 'observation'):

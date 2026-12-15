@@ -195,3 +195,37 @@ noncommercial long and short contracts separately. It checks adjacent report
 weeks and reconciles the weekly net change. The two sides describe position
 stocks, not the underlying trades. Manual inputs and stale or missing reports
 do not qualify. No synthetic USD position or FX price is created.
+
+### Same-day US and Japanese government yields
+
+The official Treasury and Japanese Ministry of Finance 2Y readers also
+extract 5Y and 10Y when available on the selected row. This adds no request.
+The [Treasury nominal par curve](https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve)
+uses BC_5YEAR and BC_10YEAR (or the matching 5 Yr and 10 Yr table columns).
+The [MOF coupon curve](https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv)
+uses 5Y and 10Y. These percentages share the source and observation day of
+the corresponding two-year instrument. A missing or unconfirmed tenor stays
+blank. The slope in basis points is 100 × (10Y − 2Y). These columns have no
+effect on monetary policy weights, scores or pair eligibility.
+
+### US producer prices
+
+The research panel follows the [BLS PPI schedule](https://www.bls.gov/schedule/news_release/ppi.htm)
+checked on 15 December 2026, at 08:30 New York time. The calendar indicates
+when to check for a new observation. It cannot establish actual publication.
+The [official series catalogue](https://download.bls.gov/pub/time.series/wp/wp.series)
+identifies WPSFD4 and WPUFD4 as final demand, WPSFD49104 and WPUFD49104 as
+final demand less foods and energy. The latter includes trade services.
+Monthly changes use seasonally adjusted indexes. Annual changes use
+unadjusted indexes. Both use exact calendar comparisons, with rounding to
+one decimal place. Revisions and small differences from published changes
+are possible.
+
+The offline reader accepts a [BLS v1 response](https://www.bls.gov/developers/api_signature.htm).
+The app only reads the derived, separately reviewed research snapshot. There
+is no scheduled PPI fetch. The rates disappear at the next scheduled release
+and outside the verified calendar. Missing series, missing comparison months
+and mismatched periods cannot contribute values to the panel. No PPI data
+enter CORE. [BLS API terms](https://www.bls.gov/developers/termsOfService.htm)
+apply. BLS.gov cannot vouch for the data or analyses derived from these data
+after the data have been retrieved from BLS.gov.

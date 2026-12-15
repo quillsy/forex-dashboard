@@ -1,4 +1,9 @@
-"""Keyless official coupon-government yield readers; no estimated spot proxies."""
+"""Keyless official coupon-government yield readers.
+
+The required two-year observation selects the date. Optional yield_5y and
+yield_10y are percent per annum from that same row and inherit its source.
+A missing or invalid optional field is omitted independently.
+"""
 
 import csv
 from datetime import date, datetime, timezone
@@ -14,6 +19,8 @@ JAPAN_MOF_CURRENT_URL = (
     "https://www.mof.go.jp/english/policy/jgbs/reference/interest_rate/jgbcme.csv"
 )
 
+_CURVE_TENORS = (5, 10)
+
 
 def _date(value):
     if isinstance(value, datetime):
@@ -21,6 +28,35 @@ def _date(value):
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value)[:10])
+
+
+def _mof_value(raw):
+    raw = raw.strip()
+    if raw in {"", "-", "--"}:
+        return None
+    if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw):
+        raise ValueError("MOF_OBSERVATION_INVALID")
+    value = float(raw)
+    if not math.isfinite(value) or not -5 <= value <= 30:
+        raise ValueError("MOF_OBSERVATION_INVALID")
+    return value
+
+
+def _mof_curve(header, rows):
+    """Same-day duplicate rows must agree for each optional tenor."""
+    fields = {}
+    for years in _CURVE_TENORS:
+        label = f"{years}Y"
+        if header.count(label) != 1:
+            continue
+        index = header.index(label)
+        try:
+            values = {_mof_value(row[index]) for row in rows}
+        except ValueError:
+            continue
+        if len(values) == 1 and None not in values:
+            fields[f"yield_{years}y"] = values.pop()
+    return fields
 
 
 def parse_japan_mof_2y(csv_text, target_date, now=None):
@@ -46,6 +82,7 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         raise ValueError("MOF_SERIES_INVALID")
     index = header.index("2Y")
     observations = {}
+    curve_rows = {}
     for row in rows[2:]:
         if not row or not any(cell.strip() for cell in row):
             continue
@@ -62,18 +99,11 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         # Missing separators can move a neighbouring tenor into the 2Y field.
         if len(row) != len(header):
             raise ValueError("MOF_OBSERVATION_INVALID")
-        raw = row[index].strip()
-        if raw in {"", "-", "--"}:
-            value = None
-        else:
-            if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw):
-                raise ValueError("MOF_OBSERVATION_INVALID")
-            value = float(raw)
-            if not math.isfinite(value) or not -5 <= value <= 30:
-                raise ValueError("MOF_OBSERVATION_INVALID")
+        value = _mof_value(row[index])
         if observed in observations and observations[observed] != value:
             raise ValueError("MOF_CONFLICTING_OBSERVATION")
         observations[observed] = value
+        curve_rows.setdefault(observed, []).append(row)
     eligible = {day: value for day, value in observations.items() if value is not None}
     if not eligible:
         return None
@@ -85,6 +115,7 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         "series_id": "2Y",
         "unit": "percent_per_annum",
         "source_url": JAPAN_MOF_CURRENT_URL,
+        **_mof_curve(header, curve_rows[observed]),
     }
 
 
@@ -149,8 +180,24 @@ def _treasury_sortable_header(table, requested_month):
     return labels
 
 
+def _textview_curve(labels, cells):
+    fields = {}
+    for years in _CURVE_TENORS:
+        label = f"{years} Yr"
+        if labels.count(label) != 1:
+            continue
+        cell = cells[labels.index(label)]
+        if cell.find(True) is not None or len(cell.contents) != 1:
+            continue
+        try:
+            fields[f"yield_{years}y"] = _treasury_value(cell.get_text(strip=True))
+        except ValueError:
+            continue
+    return fields
+
+
 def parse_treasury_textview_2y(html_text, target_date, month, now=None):
-    """Read only the official nominal par-CMT table and its exact 2 Yr column.
+    """Anchor on the official nominal par-CMT table's exact 2 Yr column.
 
     This is a second representation of Treasury's daily yield-curve data, not a
     different bond, maturity, or estimator. HTML structure/identity drift fails
@@ -187,6 +234,9 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
         raise ValueError('TREASURY_2YEAR_REQUIRED')
     index = labels.index('2 Yr')
     observations = {}
+    curve_rows = {}
+    # Merged cells make optional tenor positions ambiguous.
+    simple_layout = not any(row.select_one('[colspan], [rowspan]') for row in rows[header_at:])
     for row in rows[header_at + 1:]:
         cells = row.find_all(['th', 'td'], recursive=False)
         if not cells:
@@ -203,15 +253,17 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
         raw_value = cells[index].get_text(' ', strip=True)
         observations[observed] = _treasury_value(raw_value)
+        curve_rows[observed] = cells
     eligible = {day: value for day, value in observations.items() if day <= target}
     if not eligible:
         return None
     observed = max(eligible)
+    curve = _textview_curve(labels, curve_rows[observed]) if simple_layout else {}
     return {'value': eligible[observed], 'observation_date': observed.isoformat(),
             'source': TREASURY_SOURCE + ' (TextView)', 'series_id': 'BC_2YEAR',
             'equivalent_series_id': 'DGS2', 'unit': 'percent_per_annum',
             'source_url': TREASURY_TEXTVIEW_URL + '?type=daily_treasury_yield_curve',
-            'published_at': None}
+            'published_at': None, **curve}
 
 
 def _treasury_transport_failure(exc):
@@ -229,6 +281,23 @@ def _fetch_treasury_textview_2y(target, month, client, now, timeout):
         timeout=timeout)
     response.raise_for_status()
     return parse_treasury_textview_2y(response.text, target, month.strftime('%Y%m'), now=now)
+
+
+def _xml_curve(properties, ns):
+    fields = {}
+    for years in _CURVE_TENORS:
+        nodes = properties.findall(f'd:BC_{years}YEAR', ns)
+        if len(nodes) != 1:
+            continue
+        node = nodes[0]
+        if (len(node) or node.get('{'+ns['m']+'}null') not in (None, 'false', '0')
+                or node.get('{'+ns['m']+'}type') != 'Edm.Double'):
+            continue
+        try:
+            fields[f"yield_{years}y"] = _treasury_value(node.text)
+        except ValueError:
+            continue
+    return fields
 
 
 def parse_treasury_2y(xml_text, target_date, now=None):
@@ -252,6 +321,7 @@ def parse_treasury_2y(xml_text, target_date, now=None):
         raise ValueError('TREASURY_INCOMPLETE_PAGINATED_FEED')
     today, target = _date(now or datetime.now(timezone.utc)), _date(target_date)
     observations = {}
+    curve_rows = {}
     for entry in root.findall('a:entry', ns):
         categories = entry.findall('a:category', ns)
         if len(categories) != 1 or categories[0].get('term') != 'TreasuryDataWarehouseModel.DailyTreasuryYieldCurveRateDatum':
@@ -277,6 +347,7 @@ def parse_treasury_2y(xml_text, target_date, now=None):
         if node.get('{'+ns['m']+'}type') != 'Edm.Double':
             raise ValueError('TREASURY_OBSERVATION_UNAVAILABLE')
         observations[observed] = _treasury_value(node.text)
+        curve_rows[observed] = properties[0]
     eligible = {day: value for day,value in observations.items() if day <= target}
     if not eligible:
         return None
@@ -285,7 +356,7 @@ def parse_treasury_2y(xml_text, target_date, now=None):
             'source': 'US Treasury nominal 2Y constant maturity', 'series_id': 'BC_2YEAR',
             'equivalent_series_id': 'DGS2', 'unit': 'percent_per_annum',
             'source_url': TREASURY_XML_URL + '?data=daily_treasury_yield_curve',
-            'published_at': None}
+            'published_at': None, **_xml_curve(curve_rows[observed], ns)}
 
 
 def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):

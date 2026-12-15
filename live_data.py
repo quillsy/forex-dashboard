@@ -73,7 +73,7 @@ STATCAN_PRODUCTS = {
     "Arbeitsmarkt": ("Labour force characteristics, monthly, seasonally adjusted and trend-cycle", "1410028701"),
     "GDP": ("Gross domestic product, expenditure-based, Canada, quarterly", "3610010401"),
 }
-OBS_FIELDS = {"value", "policy_rate", "yield_2y", "date", "source", "series_id", "frequency",
+OBS_FIELDS = {"yield_5y", "yield_10y", "yield_5y_id", "yield_10y_id", "curve_date", "value", "policy_rate", "yield_2y", "date", "source", "series_id", "frequency",
               "unit", "seasonal_adjustment", "reference_period", "published_at", "checked_at", "policy_verified_at",
               "next_due_at", "freshness", "m_last", "s_last", "m_ref", "s_ref", "m_src", "s_src"}
 OBS_FIELDS.update({"comparison_period_status", "provider_status", "release_date_known", "reference_start", "reference_end", "period_label", "is_estimate", "source_url", "next_due_precision", "needs_hourly_check", "transformation", "publication_basis", "geography", "release_stage", "license", "redistribution_status", "source_title", "bls_release_period", "bls_release_url", "bls_embargo_ends_at", "bls_proof_source", "bls_first_observed_at", "bls_api_raw_value", "bls_fred_raw_value"})
@@ -821,11 +821,35 @@ def _public_reason(value):
     return None
 
 
+def _curve_projection(currency, observation):
+    """Only numeric, same-date fields from a verified nominal 2Y source."""
+    if (currency not in ("USD", "JPY") or not observation.get("curve_date")
+            or observation["curve_date"] != observation.get("date")
+            or not _verified_2y(currency, observation)):
+        return {}
+    result = {}
+    for year in (5, 10):
+        key = f"yield_{year}y"
+        value = observation.get(key)
+        expected = f"BC_{year}YEAR" if currency == "USD" else f"{year}Y"
+        if (observation.get(key + "_id") == expected and type(value) in (float, int)
+                and (0 if currency == "USD" else -5) <= value <= 30):
+            result[key] = value
+            result[key + "_id"] = expected
+            result["curve_date"] = observation["date"]
+    return result
+
+
 def public_observation(observation):
     """Strict field projection; only allowlisted public source URLs persist."""
     result = {}
+    for currency in ("USD", "JPY"):
+        result.update(_curve_projection(currency, observation))
     for key in OBS_FIELDS:
         value = observation.get(key)
+        if key in ("yield_5y", "yield_10y", "yield_5y_id", "yield_10y_id", "curve_date"):
+            # Never expand the public string projection for optional curve fields.
+            continue
         if key == "bls_release_url":
             if isinstance(value, str) and (re.fullmatch(
                     r"https://www\.dol\.gov/newsroom/economicdata/(?:empsit|cpi)_\d{8}\.pdf", value)
@@ -1491,9 +1515,15 @@ def collect(app, path=PATH):
                             and old_obs.get("source_url") != observation.get("source_url")
                             and old_obs.get("date") == observation.get("date")
                             and number(old_obs.get("yield_2y")) is not None
-                            and number(observation.get("yield_2y")) is not None
-                            and number(old_obs["yield_2y"]) != number(observation["yield_2y"])):
-                        validation, reason = "UNVERIFIED", "Amtliche Treasury-Ausgaben widersprechen sich für denselben Tag"
+                            and number(observation.get("yield_2y")) is not None):
+                        if number(old_obs["yield_2y"]) != number(observation["yield_2y"]):
+                            validation, reason = "UNVERIFIED", "Amtliche Treasury-Ausgaben widersprechen sich für denselben Tag"
+                        else:
+                            prior_curve = _curve_projection("USD", old_obs)
+                            for key in ("yield_5y", "yield_10y"):
+                                if key in prior_curve and observation.get(key) != prior_curve[key]:
+                                    observation.pop(key, None)
+                                    observation.pop(key + "_id", None)
                 # The cached policy proof keeps its own clock; a yield refresh cannot extend it.
                 policy = app.get_verified_policy_rate(currency)
                 proofs = policy.get("verification_evidence", [])
@@ -1673,7 +1703,16 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
             if next_source_date != "Unbekannt" and observation.get("next_due_precision") in day_start_labels:
                 day_label = day_start_labels[observation["next_due_precision"]]
                 next_source_date += f" (Prüffrist ab Tagesbeginn in {day_label}, keine Uhrzeit im Datensatz)"
+            curve = (_curve_projection(currency, observation)
+                     if valid and not rights_hold and factor == "Geldpolitik" and not record.get("last_error") else {})
+            if factor == "Geldpolitik" and reason == "Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar":
+                reason = {
+                    "GBP": "Auswahl und Wechsel der zweijährigen Referenzanleihe ungeklärt",
+                    "CHF": "Die SNB-Spotkurve belegt keine zweijährige Schlussrendite",
+                    "AUD": "F2 erscheint wöchentlich. Berechnung der Zweijahresreihe ungeklärt",
+                }.get(currency, reason)
             rows.append({"Währung": currency, "Faktor": factor,
+                         "5Y (%)": curve.get("yield_5y"), "10Y (%)": curve.get("yield_10y"),
                          "Status": "Verfügbar" if valid else "Gesperrt", "Grund": reason,
                          "Aktualität": current_freshness(record, now, factor) if valid else "UNAVAILABLE",
                          "Letzter Abruf": ("Abruf gesperrt" if rights_hold else
@@ -1974,14 +2013,29 @@ def bond_table(rows, points=None):
         value, status = _display_value(row)
         precision = 3 if row["Währung"] == "JPY" else 2
         weekly, monthly, week_date, month_date = _bond_changes(row, value, points)
+        from decimal import Decimal
+        def tenor(year):
+            rate = row.get(f"{year}Y (%)")
+            if (value is not None and row["Währung"] in ("USD", "JPY")
+                    and type(rate) in (float, int) and (0 if row["Währung"] == "USD" else -5) <= rate <= 30):
+                return rate
+        five, ten = tenor(5), tenor(10)
+        slope = "N/A"
+        if ten is not None:
+            bp = (Decimal(str(ten)) - Decimal(str(value))) * 100
+            slope = (format(bp.normalize(), "+f").replace(".", ",") if bp else "0") + " BP"
+        issuer = {"USD": "US Treasury", "JPY": "Japan MOF"}.get(row["Währung"])
         result.append({
-            "Währung": row["Währung"], "Status (2Y)": status, "Status (5Y)": "Nicht verfügbar",
+            "Währung": row["Währung"], "Status (2Y)": status, "Status (5Y)": "Geprüft" if five is not None else "Nicht verfügbar",
             "2Y Rendite": f"{value:.{precision}f} %".replace(".", ",") if value is not None else "N/A",
-            "5Y Rendite": "N/A", "10Y Rendite": "N/A", "2Y-10Y Spread": "N/A",
+            "5Y Rendite": f"{five:.{precision}f} %".replace(".", ",") if five is not None else "N/A",
+            "10Y Rendite": f"{ten:.{precision}f} %".replace(".", ",") if ten is not None else "N/A",
+            "10Y minus 2Y": slope,
             "Veränderung 1W (2Y)": weekly, "Veränderung 1M (2Y)": monthly, "Trend (2Y)": "N/A",
-            "Quelle 2Y": row["Quelle"] or "—", "Quelle 5Y": "N/A",
+            "Quelle 2Y": row["Quelle"] or "—", "Quelle 5Y": issuer if five is not None else "N/A",
             "Beobachtungstag": row["Referenzperiode"] if value is not None else "—",
             "Vergleichstag 1W": week_date, "Vergleichstag 1M": month_date,
+            "Quelle 10Y": issuer if ten is not None else "N/A",
         })
     return result
 

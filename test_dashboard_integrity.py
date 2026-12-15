@@ -77,7 +77,20 @@ class DashboardIntegrity(unittest.TestCase):
         self.assertEqual(result["2Y Rendite"],"1,237 %")
         self.assertEqual(other["2Y Rendite"],"4,50 %")
         self.assertEqual(result["Beobachtungstag"],"2026-09-10")
-        self.assertTrue(all(result[field]=="N/A" for field in ("Trend (2Y)","2Y-10Y Spread","5Y Rendite")))
+        self.assertTrue(all(result[field]=="N/A" for field in ("Trend (2Y)","10Y minus 2Y","5Y Rendite")))
+
+    def test_curve_spread_in_basis_points_and_blocked_rows(self):
+        from live_data import bond_table
+        row = {"Währung":"JPY","Faktor":"Geldpolitik","Wert":1.237,"Status":"Verfügbar",
+               "Referenzperiode":"2026-09-10","Quelle":"test", "5Y (%)":0.0, "10Y (%)":1.102,
+               "Veröffentlichungsstatus":"","Letzter Abruf":"Siehe Prüfzeit"}
+        active, blocked, other = bond_table([row,dict(row,Status="Gesperrt"), dict(row,Währung="EUR")])
+        self.assertEqual(active["5Y Rendite"], "0,000 %")
+        self.assertEqual(active["10Y Rendite"], "1,102 %")
+        self.assertEqual(active["10Y minus 2Y"], "-13,5 BP")
+        for missing in (blocked, other):
+            for col in ("5Y Rendite", "10Y Rendite", "10Y minus 2Y"):
+                self.assertEqual(missing[col], "N/A")
 
     def test_no_unverified_legacy_surprise_events_or_benzinga_requests(self):
         source = (ROOT / "app.py").read_text()

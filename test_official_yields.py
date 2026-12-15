@@ -322,4 +322,91 @@ class TreasuryYieldTests(unittest.TestCase):
         with self.assertRaises(requests.HTTPError):fetch_treasury_2y('2026-09-07',client=client,now=NOW)
 
 
+class SameRowCurveTests(unittest.TestCase):
+    """Optional columns must never change the selected two-year observation."""
+
+    # Synthetic rows exercise reordered columns and wider maturity ranges.
+    MOF = """Interest Rate (September 2026),,,,(Unit : %)
+Date,10Y,2Y,20Y,5Y
+2026/9/3,1.3,1.2,2.2,0.3
+2026/9/4,1.5,1.1,2.4,-0.2
+2026/9/7,1.7,-,2.5,0.2
+"""
+
+    def test_japan_uses_one_response_and_the_eligible_two_year_date(self):
+        client = Mock()
+        client.get.return_value.text = self.MOF
+        result = fetch_japan_mof_2y(NOW, client=client, now=NOW)
+        client.get.assert_called_once()
+        self.assertEqual(result["observation_date"], "2026-09-04")
+        self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
+                         (1.1, -0.2, 1.5))
+        earlier = parse_japan_mof_2y(self.MOF, "2026-09-03", now=NOW)
+        self.assertEqual((earlier["yield_5y"], earlier["yield_10y"]), (0.3, 1.3))
+
+    def test_japan_missing_or_conflicting_tenor_cannot_borrow_older_value(self):
+        for raw in ("", "-", "--", "-5.01", "30.1", "inf", "1_2", "1e2", "２"):
+            result = parse_japan_mof_2y(self.MOF.replace("-0.2", raw), NOW, now=NOW)
+            self.assertNotIn("yield_5y", result)
+            self.assertEqual((result["value"], result["yield_10y"]), (1.1, 1.5))
+        for text in (self.MOF.replace("20Y", "10Y"),
+                     self.MOF + "2026/9/4,1.6,1.1,2.4,-0.2\n",
+                     self.MOF + "2026/9/4,-,1.1,2.4,-0.2\n"):
+            result = parse_japan_mof_2y(text, NOW, now=NOW)
+            self.assertNotIn("yield_10y", result)
+            self.assertEqual((result["value"], result["yield_5y"]), (1.1, -0.2))
+
+    def test_xml_reads_only_typed_nominal_fields_in_selected_entry(self):
+        client = Mock()
+        xml = treasury_fixture().replace(
+            "4.37</d:BC_2YEAR>", '4.37</d:BC_2YEAR><d:BC_5YEAR m:type="Edm.Double">0</d:BC_5YEAR>'
+            '<d:BC_10YEAR m:type="Edm.Double">4.67</d:BC_10YEAR>')
+        client.get.return_value.text = xml
+        result = fetch_treasury_2y(NOW, client=client, now=NOW)
+        client.get.assert_called_once()
+        self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
+                         (4.37, 0.0, 4.67))
+        earlier = parse_treasury_2y(xml, "2026-09-03", now=NOW)
+        self.assertNotIn("yield_5y", earlier)
+        self.assertNotIn("yield_10y", earlier)
+
+    def test_bad_optional_xml_cannot_affect_two_year_or_other_tenor(self):
+        good = '<d:BC_5YEAR m:type="Edm.Double">4.76</d:BC_5YEAR>'
+        xml = treasury_fixture().replace(
+            "</m:properties>", good + '<d:BC_10YEAR m:type="Edm.Double">4.97</d:BC_10YEAR></m:properties>')
+        for bad in (good * 2, good.replace('5YEAR', '15YEAR'), good.replace('Double', 'String'),
+                    good.replace("m:type", 'm:null="true" m:type'),
+                    *(good.replace("4.76", v) for v in ("-1", "31", "NaN", "4<d:part/>.76"))):
+            prefix, match, suffix = xml.rpartition(good)
+            self.assertTrue(match)
+            payload = prefix + bad + suffix
+            result = parse_treasury_2y(payload, NOW, now=NOW)
+            self.assertEqual((result["value"], result["yield_10y"]), (4.37, 4.97))
+            self.assertNotIn("yield_5y", result)
+
+    def test_treasury_textview_uses_exact_legacy_columns_and_one_fallback(self):
+        client = Mock()
+        client.get.side_effect = [requests.Timeout(), Mock(text=treasury_textview_fixture())]
+        result = fetch_treasury_2y("2026-09-23", client=client, now="2026-09-23")
+        self.assertEqual(client.get.call_count, 2)
+        self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
+                         (4.71, 4.83, 4.96))
+        for text in (treasury_textview_fixture().replace(">1 Yr<", ">10 Yr<"),
+                     treasury_textview_fixture().replace(">4.96<", ">N/A<")):
+            result = parse_treasury_textview_2y(text, "2026-09-23", "202609", now="2026-09-23")
+            self.assertNotIn("yield_10y", result)
+            self.assertEqual((result["value"], result["yield_5y"]), (4.71, 4.83))
+
+    def test_sortable_textview_requires_unambiguous_table_positions(self):
+        html = sortable_treasury_table().replace("1 Yr", "5 Yr").replace("20 Yr", "10 Yr")
+        result = parse_treasury_textview_2y(html, NOW, "202609", now=NOW)
+        self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
+                         (4.37, 4.20, 5.11))
+        merged = html.replace("<td>4.20", '<td colspan="2">4.20')
+        result = parse_treasury_textview_2y(merged, NOW, "202609", now=NOW)
+        self.assertNotIn("yield_5y", result)
+        self.assertNotIn("yield_10y", result)
+        self.assertEqual(result["value"], 4.37)
+
+
 if __name__ == '__main__':unittest.main()
