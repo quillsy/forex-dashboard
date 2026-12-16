@@ -61,6 +61,48 @@ class SnapshotReaderTests(unittest.TestCase):
         session.assert_not_called()
         get.assert_not_called()
 
+    def test_hot_update_refreshes_weekly_parser_once_before_reading(self):
+        import cot_context
+        import cot_freshness
+        import cot_reader
+        from concurrent.futures import ThreadPoolExecutor
+
+        parser = cot_freshness.parse_cftc_release_calendar
+        calendar = cot_freshness.ReleaseCalendar
+        refreshed = []
+
+        def refresh(module):
+            refreshed.append(module.__name__)
+            if module is cot_freshness:
+                module.ReleaseCalendar = calendar
+                module.parse_cftc_release_calendar = parser
+            else:
+                self.assertIs(module, cot_context)
+                module.parse_cftc_release_calendar = cot_freshness.parse_cftc_release_calendar
+            return module
+
+        weekly_only = Mock(side_effect=ValueError("old calendar"))
+        with patch.object(cot_freshness, "ReleaseCalendar", object), \
+                patch.object(cot_freshness, "parse_cftc_release_calendar", weekly_only), \
+                patch.object(cot_context, "parse_cftc_release_calendar", weekly_only), \
+                patch.object(cot_reader, "reload", side_effect=refresh):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(self.ns["load_live_cot_context"], ["bundled"] * 8))
+            self.assertEqual(refreshed, ["cot_freshness", "cot_context"])
+            self.assertTrue(all(r["weekly_as_of"] == "2026-12-01" for r in results))
+            weekly_only.assert_not_called()
+
+    def test_mixed_reader_is_rejected_if_update_is_incomplete(self):
+        import cot_context
+        import cot_reader
+        with patch.object(cot_context, "parse_cftc_release_calendar", Mock()), \
+                patch.object(cot_reader, "reload") as refresh, \
+                patch.object(cot_context, "read_context") as read:
+            with self.assertRaisesRegex(RuntimeError, "COT_READER_INCOMPATIBLE"):
+                self.ns["load_live_cot_context"]("bundled")
+            refresh.assert_called_once_with(cot_context)
+            read.assert_not_called()
+
     def test_bundled_artifact_is_validated_without_network(self):
         with patch.object(requests, "Session") as session:
             self.assertEqual(self.ns["load_live_cot_context"]("bundled")["weekly_as_of"], "2026-12-01")

@@ -5116,10 +5116,11 @@ from shared_snapshot import display_context
 @display_context
 def load_live_cot_context(revision):
     """Read a collector artifact; never contact CFTC from a UI instance."""
-    from cot_context import decode_context, read_context
+    from cot_reader import snapshot_reader
+    reader = snapshot_reader()
     checked = _live_cot_now().to_pydatetime()
     if revision == "bundled":
-        return read_context(Path(__file__).with_name("cot_context.json"), now=checked)
+        return reader.read_context(Path(__file__).with_name("cot_context.json"), now=checked)
     if not isinstance(revision, str) or re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         return None
     import requests as github_http
@@ -5141,7 +5142,7 @@ def load_live_cot_context(revision):
     try:
         raw = _get(client, context_url(client, revision, "cot_context.json"), checked,
                    time.monotonic() + 20)
-        return decode_context(raw, now=checked)
+        return reader.decode_context(raw, now=checked)
     except Limited as error:
         try:
             cooldown.parent.mkdir(parents=True, exist_ok=True)
