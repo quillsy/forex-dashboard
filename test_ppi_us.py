@@ -195,7 +195,7 @@ class NationalPpiTests(unittest.TestCase):
     def test_contact_uses_only_public_numeric_project_link(self):
         import re
         from unittest.mock import Mock
-        from ppi_international import render_contact
+        from ppi_contact import render_contact
         ui = Mock()
         render_contact(ui)
         body = " ".join(call.args[0] for call in ui.mock_calls)
