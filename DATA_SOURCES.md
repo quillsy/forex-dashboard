@@ -273,3 +273,20 @@ attempt fails or is interrupted, investigate the reserved period before
 considering another attempt. The previous snapshot remains untouched and
 expires on schedule. No provider response bodies enter the repository.
 The access dates are recorded in each snapshot and displayed in Berlin time.
+
+### Yield curves
+
+USD and JPY use three points from the same US Treasury or Japanese Ministry
+of Finance observation. EUR represents German Federal securities only.
+[Source: Deutsche Bundesbank](https://www.bundesbank.de/en/statistics/overview-of-the-statistical-series/-/3-yields-of-current-federal-securities-914558).
+The German 2Y Federal Treasury note, 5Y Federal note and 10Y Federal bond
+are the current issues in BBSSY (A610 WT0202, A620 WT0505 and A630 WT1010).
+They can roll to new issues. Remaining maturities vary. Instrument changes
+are not identified in these files. All spreads are our calculations.
+
+The existing collector checks the 5Y and 10Y series at most once per Berlin
+trading date from 14:15 after a verified same-day German 2Y observation.
+A persistent reservation precedes both keyless requests. The display requires
+the same observation date across all three German series. The seed contains
+the 15 December 2026 quotes verified after midnight. Missing supplemental
+quotes leave the original monetary score unchanged.

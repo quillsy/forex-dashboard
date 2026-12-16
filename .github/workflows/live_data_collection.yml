@@ -170,3 +170,20 @@ jobs:
             git push
           fi
           exit "$status"
+
+      - name: Check German Federal securities after a confirmed new trading day
+        if: steps.provider_reservation.outcome == 'success'
+        run: |
+          due=$(python -B euro_curve.py reserve)
+          if [ -z "$due" ]; then exit 0; fi
+          test "$due" = EUR
+          git diff --cached --quiet || exit 1
+          python -B publication_guard.py research_data/de_curve_attempt.json
+          git add -- research_data/de_curve_attempt.json
+          git commit -m "Reserve daily German curve check [skip ci]"
+          git push
+          python -B euro_curve.py refresh
+          python -B publication_guard.py research_data/de_curve.json
+          git add -- research_data/de_curve.json
+          git commit -m "Update German Federal securities [skip ci]"
+          git push

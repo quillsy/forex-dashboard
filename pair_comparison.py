@@ -19,8 +19,8 @@ CONTRACTS.update({
     ("CHF", "GDP"): ("Eurostat", "namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.CH"),
     ("JPY", "GDP"): ("Cabinet Office ESRI", "ESRI:GDP:Expenditure:Real:SA:2020:YoY"),
     ("USD", "Geldpolitik"): (TREASURY_SOURCE, "BC_2YEAR (FRED equivalent DGS2)"),
-    ("EUR", "Geldpolitik"): ("Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)", None),
-    ("JPY", "Geldpolitik"): ("Japan MOF 2Y constant maturity", None),
+    ("EUR", "Geldpolitik"): ("Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)", (None, "BBSSY.D.REN.EUR.A610.000000WT0202.A")),
+    ("JPY", "Geldpolitik"): ("Japan MOF 2Y constant maturity", (None, "2Y")),
 })
 LABELS = {
     "Inflation": "Inflation zum Vorjahr",
@@ -95,7 +95,7 @@ def _measure(code, factor, obs):
     adjustment = obs.get("seasonal_adjustment")
     unit = obs.get("unit")
     if factor == "Geldpolitik" and live._verified_2y(code, obs):
-        return {"EUR": "Bundesanleihe", "JPY": "JGB", "USD": "Treasury"}[code]
+        return {"EUR": "Bundesschatzanweisung", "JPY": "JGB", "USD": "Treasury"}[code]
     if factor == "Inflation" and unit in ("annual percent change", "percent_yoy") and adjustment in ("NSA", "unadjusted"):
         return "HVPI" if code in ("EUR", "CHF") else "VPI"
     if factor == "GDP" and (unit, adjustment, obs.get("transformation")) == _GDP_BASIS.get(code):

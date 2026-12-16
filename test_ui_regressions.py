@@ -99,7 +99,14 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(len(app.dataframe), 0)
                     import json
                     charts = app.get('plotly_chart')
-                    self.assertEqual(len(charts), 2)
+                    self.assertIn(len(charts), (2, 3))
+                    if len(charts) == 3:
+                        curves = json.loads(charts[2].proto.spec)["data"]
+                        self.assertTrue(curves)
+                        for trace in curves:
+                            self.assertIn(trace["name"], ("USD", "EUR", "JPY"))
+                            self.assertEqual(trace["x"], [2, 5, 10])
+                            self.assertEqual(len(trace["y"]), 3)
                     for chart in charts:
                         configuration = json.loads(chart.proto.config)
                         specification = json.loads(chart.proto.spec)
@@ -134,8 +141,9 @@ class UIRegressions(unittest.TestCase):
                     unavailable = bond_table[bond_table['2Y Rendite'] == 'N/A']
                     self.assertGreater(len(unavailable), 0)
                     for horizon in ('1W', '1M'):
-                        self.assertEqual(set(unavailable[f'Veränderung {horizon} (2Y)']), {'N/A'})
-                        self.assertEqual(set(unavailable[f'Vergleichstag {horizon}']), {'—'})
+                        for field in (f'Veränderung {horizon} (2Y)', f'Vergleichstag {horizon}'):
+                            self.assertTrue(field not in unavailable or unavailable[field].isna().all())
+                    self.assertTrue(unavailable["Datenhinweis"].str.contains("Keine bestätigte").all())
                     self.assertEqual(Path('live_signals.json').read_bytes(), original_history)
                     self.assertNotIn('API-Konfiguration', [e.label for e in app.sidebar.get('expander')])
                     self.assertNotIn('Zugangsdaten sicher hinterlegen', [e.label for e in app.sidebar.get('expander')])

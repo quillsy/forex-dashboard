@@ -164,7 +164,8 @@ def _record_markup(shown, columns, displayed, aliases, title):
             primary = ('<div class="fx-record-primary"><span>' + escape(aliases.get(str(columns[index]), str(columns[index])))
                        + '</span>' + field(index, row[index], 'strong') + '</div>')
         facts = ''.join('<div><dt>' + escape(aliases.get(str(columns[index]), str(columns[index]))) + '</dt>'
-                        + field(index, row[index], 'dd') + '</div>' for index in displayed[2:])
+                        + field(index, row[index], 'dd') + '</div>' for index in displayed[2:]
+                        if title != 'Renditen & Laufzeiten' or str(row[index]) not in ('N/A', '—'))
         records.append('<article class="fx-record"><header>' + heading + primary + '</header>'
                        + ('<dl class="fx-record-facts">' + facts + '</dl>' if facts else '') + '</article>')
     return ('<section class="fx-record-list" aria-label="' + escape(title, quote=True) + '">'

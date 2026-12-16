@@ -610,3 +610,156 @@ class PairComparisonTests(unittest.TestCase):
         final = text.split("- name: Commit and push changes",1)[1]
         self.assertLess(final.index("validate_public_status_files()"),final.index("git add --"))
         self.assertNotIn("secrets.",final)
+
+
+class GermanCurveTests(unittest.TestCase):
+    def setUp(self):
+        import euro_curve
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from unittest.mock import patch
+        self.c = euro_curve
+        self.now = datetime.fromisoformat("2026-12-16T13:15:00+00:00")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        data = patch.object(euro_curve, "DATA", Path(temp.name))
+        data.start()
+        self.addCleanup(data.stop)
+        self.day = "2026-12-16"
+        self.old = {"date":"2026-12-15", "retrieved_at":"2026-12-15T13:30:00+00:00",
+                    **{str(y):{"series":v[0], "rate":0.0} for y,v in self.c.SERIES.items()}}
+        self.c.save(self.c.DATA / self.c.FILE, self.old)
+        self.c.save(self.c.DATA / self.c.ATTEMPT, {"date":self.old["date"], "started_at":self.old["retrieved_at"]})
+
+    def sample(self, y):
+        code, name = self.c.SERIES[y]
+        return (f",{code},{code}_FLAGS\n,{name},\nComment (in english),,\nDecimals,2,\nTime format code,P1D,\n"
+                "category,ZRWR,\nunit,PROZENT,\nunit multiplier,One,\nlast update,2026-12-16 13:15:00,\n"
+                "2026-12-16,-0.01,\n").encode()
+
+    def test_calendar_and_verified_anchor(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        self.assertIsNone(self.c._eligible_day(self.now - timedelta(seconds=1)))
+        self.assertIsNone(self.c._eligible_day(self.now + timedelta(days=3)))
+        with patch("live_data.load", return_value={"status":"FAILED"}):
+            self.assertFalse(self.c.reserve(self.now))
+        with patch("live_data.load", return_value={"status":"PARTIAL", "completed_at":self.now.isoformat(),
+                   "currencies":{"EUR":{"Geldpolitik":{"observation":{"date":self.day}}}}}):
+            self.assertFalse(self.c.reserve(self.now))
+
+    def test_rejects_bad_metadata_and_flags(self):
+        blob = self.sample(5)
+        for before, after in ((b"PROZENT",b"EUR"),(b"P1D",b"P1M"),(b"One",b"Ten"),
+                              (b"-0.01,",b"-0.01,N/A"),(b"-0.01",b"NaN"),(b"-0.01",b"31.01"),
+                              (b"2026-12-16",b"2026-12-15"),(b"A620",b"A630"),(b"Decimals,2",b"Decimals,3")):
+            with self.assertRaises(ValueError):
+                self.c._parse(blob.replace(before,after),5,self.day)
+        with self.assertRaises(ValueError):
+            self.c._parse(blob + blob,5,self.day)
+
+    def test_one_reservation_and_two_requests(self):
+        from datetime import timedelta
+        from unittest.mock import patch, Mock
+        c = self.c
+        fetch = Mock(side_effect=[self.sample(5), self.sample(10)])
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            self.assertTrue(c.reserve(self.now))
+            self.assertFalse(c.reserve(self.now))
+            with self.assertRaises(ValueError):
+                c.refresh(self.now + timedelta(minutes=15), fetch)
+            fetch.assert_not_called()
+            c.refresh(self.now, fetch)
+            self.assertEqual(fetch.call_count, 2)
+            for call in fetch.call_args_list:
+                self.assertTrue(call.args[0].endswith("startPeriod=2026-12-16&endPeriod=2026-12-16"))
+            self.assertEqual(c.rates_for(self.day,self.now), {5:-0.01,10:-0.01})
+            self.assertEqual(c.rates_for(self.old["date"],self.now), {})
+            self.assertEqual(c.rates_for(self.day,self.now-timedelta(seconds=1)), {})
+            with self.assertRaises(ValueError):
+                c.refresh(self.now, fetch)
+
+    def test_invalid_second_response_and_bad_snapshot(self):
+        from unittest.mock import patch, Mock
+        c = self.c
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            self.assertTrue(c.reserve(self.now))
+            with self.assertRaises(ValueError):
+                c.refresh(self.now,Mock(side_effect=[self.sample(5),self.sample(5)]))
+            self.assertFalse(c.reserve(self.now))
+        self.assertEqual(c.read(c.DATA / c.FILE), self.old)
+        self.assertEqual(c.rates_for(self.day,self.now), {})
+        self.assertEqual(c.rates_for(self.old["date"],self.now), {5:0.0,10:0.0})
+        self.assertEqual(c.rates_for(self.old["date"],self.now.replace(tzinfo=None)), {})
+        self.old["5"]["rate"]=True
+        c.save(c.DATA / c.FILE,self.old)
+        self.assertEqual(c.rates_for(self.old["date"],self.now), {})
+        (c.DATA / c.FILE).unlink()
+        self.assertEqual(c.rates_for(self.old["date"],self.now), {})
+
+
+class CurveDisplayTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime
+        self.now = datetime.fromisoformat("2026-12-16T13:15:00+00:00")
+        self.base = {"Faktor":"Geldpolitik", "Währung":"USD", "Status":"Verfügbar",
+                     "Letzter Abruf":"Siehe Prüfzeit", "Veröffentlichungsstatus":"Geprüft",
+                     "Quelle":"US Treasury", "Wert":3.0, "5Y (%)":2.99, "10Y (%)":3.12,
+                     "Referenzperiode":"2026-12-15"}
+
+    def test_partial_inversion_and_missing_weekend_are_visible(self):
+        from yield_panel import prepare, figure
+        from live_data import bond_table
+        rows = [self.base]
+        bonds = bond_table(rows)
+        curves = prepare(bonds,rows,self.now)
+        self.assertEqual(curves,{"USD": ("2026-12-15",(3.,2.99,3.12))})
+        self.assertEqual(bonds[0]["5Y minus 2Y"], "-1 BP")
+        self.assertEqual(bonds[0]["10Y minus 5Y"], "+13 BP")
+        self.assertEqual(bonds[0]["10Y minus 2Y"], "+12 BP")
+        self.assertIn("15.11.2026 (Wochenende)", bonds[0]["Datenhinweis"])
+        for light in (True,False):
+            plot = figure(curves,light)
+            self.assertEqual(list(plot.data[0].x),[2,5,10])
+            self.assertEqual(list(plot.data[0].y),[3,2.99,3.12])
+
+    def test_curves_absent_on_missing_invalid_or_expired_inputs(self):
+        from yield_panel import prepare
+        from live_data import bond_table
+        for key,bad in (("5Y (%)",None), ("10Y (%)",False), ("5Y (%)",float("nan")),
+                        ("Währung","GBP"), ("Referenzperiode","2026-12-17"), ("Status","Gesperrt"),
+                        ("Letzter Abruf","Fehlgeschlagen; letzter geprüfter Wert")):
+            rows = [{**self.base, key:bad}]
+            self.assertFalse(prepare(bond_table(rows),rows,self.now))
+
+    def test_german_curve_requires_source_and_matching_date(self):
+        from yield_panel import prepare, DE
+        from live_data import bond_table
+        rows = [dict(self.base, Währung="EUR", Quelle=DE)]
+        reader = Mock(return_value={5:3.0,10:3.2})
+        bonds = bond_table(rows)
+        self.assertIn("EUR",prepare(bonds,rows,self.now,reader))
+        reader.assert_called_once_with("2026-12-15",self.now)
+        self.assertEqual(bonds[0]["5Y minus 2Y"], "0 BP")
+        self.assertEqual(bonds[0]["10Y minus 2Y"], "+20 BP")
+        self.assertEqual(bonds[0]["Quelle 5Y"], "Source: Deutsche Bundesbank")
+        for field,value in (("Quelle","other"), ("Status","Gesperrt"), ("Wert",None)):
+            invalid = [{**rows[0],field:value}]
+            self.assertFalse(prepare(bond_table(invalid), invalid,self.now,reader))
+        self.assertEqual(reader.call_count,1)
+        self.assertFalse(prepare(bond_table(rows),rows,self.now,lambda day,now:{}))
+
+    def test_eur_and_jpy_allow_only_matching_optional_identifiers(self):
+        from pair_comparison import observation_reading
+        from official_yields import JAPAN_MOF_CURRENT_URL
+        from yield_panel import DE
+        for code,source,series,url in (
+            ("JPY","Japan MOF 2Y constant maturity","2Y",JAPAN_MOF_CURRENT_URL),
+            ("EUR",DE,"BBSSY.D.REN.EUR.A610.000000WT0202.A",
+             "https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A")):
+            for sid in (None,series,"5Y"):
+                obs = dict(source=source, source_url=url, series_id=sid, frequency="daily",
+                           date="2026-12-15", yield_2y=3., unit="percent per annum")
+                reading = observation_reading(code,"Geldpolitik",obs,self.now)
+                self.assertEqual(reading is not None, sid!="5Y")

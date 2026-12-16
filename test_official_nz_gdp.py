@@ -106,4 +106,45 @@ class ProposalTests(unittest.TestCase):
         self.assertIn('keine Uhrzeit im Datensatz',target['Nächster Quellentermin'])
         self.assertNotIn('10:45',target['Nächster Quellentermin'])
 
+class NewZealandGdpDueTests(unittest.TestCase):
+    def test_due_reason_reaches_blocked_live_factor_only_for_exact_nz_error(self):
+        import ast
+        from datetime import datetime
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import numpy as np
+        import pandas as pd
+        import requests
+        import live_data as live
+
+        names = {"compute_currency_details", "get_macro_observation_details", "finite_number"}
+        tree = ast.parse(Path(__file__).with_name("app.py").read_text())
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        scope = dict(np=np, pd=pd, datetime=datetime, requests=requests, live_data=live,
+                     use_live_core_cache=lambda *args: False, CORE_FACTOR_WEIGHTS={"GDP": 5})
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<nz-gdp>", "exec"), scope)
+        app = SimpleNamespace(compute_currency_details=scope["compute_currency_details"])
+        due = "NZ_GDP_NEW_RELEASE_DUE"
+        default = "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt"
+        waiting = "Bisherige BIP-Ausgabe abgelaufen. Neue Veröffentlichung noch nicht geprüft."
+        for code, error, expected in (
+                ("NZD", ValueError(due), waiting),
+                ("NZD", ValueError(due, "extra"), default),
+                ("NZD", ValueError(due + " extra"), default),
+                ("NZD", RuntimeError(due), default),
+                ("NZD", requests.exceptions.Timeout(), "Amtliche Quelle vorübergehend nicht erreichbar"),
+                ("AUD", ValueError(due), default)):
+            target = "fetch_nz_gdp" if code == "NZD" else "fetch_abs_observation"
+            with self.subTest(code=code, error=error), patch("official_macro." + target, side_effect=error), \
+                    patch.object(live, "CURRENCIES", (code,)), patch.object(live, "FACTORS", {"GDP": 5}), \
+                    patch.object(live, "load", return_value={}), patch.object(live, "save") as save:
+                self.assertEqual(live.collect(app)["eligible_factors"], 0)
+                data = save.call_args.args[0]
+                details = live.details(code, data=data)
+                self.assertIsNone(details["GDP"])
+                self.assertEqual(details["_blocking_reasons"]["GDP"], expected)
+                self.assertNotIn(due, str(data))
+
+
 if __name__=='__main__': unittest.main()

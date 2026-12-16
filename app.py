@@ -3034,21 +3034,6 @@ def get_historical_imf_value(curr, indicator, target_date):
         pass
     return None
 
-def get_yield_spread(target_date=None):
-    try:
-        fred_key = FRED_KEY
-        if target_date is None:
-            dt_str = datetime.now().strftime("%Y-%m-%d")
-        else:
-            dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
-            
-        val, _, _ = get_fred_data_historical("T10Y2Y", dt_str, fred_key)
-        if val is None:
-            return 0.0
-        return float(np.clip(val / 2.0 * 5.0, -5.0, 5.0))
-    except Exception:
-        return 0.0
-
 def get_ciss_index(target_date=None):
     try:
         if target_date is None:
@@ -3889,6 +3874,7 @@ def get_macro_observation_details(curr, category, target_date=None):
         from official_macro import fetch_abs_observation, fetch_statcan_labour, fetch_statcan_gdp, fetch_japan_gdp, fetch_bea_gdp, fetch_nz_gdp
         from official_quarterly_labour import fetch_japan_labour
         validation = "UNVERIFIED"
+        reason = "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt"
         try:
             result = (fetch_abs_observation(category, session=requests) if curr == "AUD"
                       else (fetch_statcan_labour if category == "Arbeitsmarkt" else fetch_statcan_gdp)(session=requests) if curr == "CAD"
@@ -3907,12 +3893,14 @@ def get_macro_observation_details(curr, category, target_date=None):
             validation = "UNVERIFIED"
         except requests.exceptions.RequestException as error:
             validation = "SOURCE_UNAVAILABLE" if live_data.temporary_source_outage(error) else "UNVERIFIED"
-        except Exception:
-            validation = "UNVERIFIED"
+        except Exception as error:
+            if (curr == "NZD" and category == "GDP" and type(error) is ValueError
+                    and error.args == ("NZ_GDP_NEW_RELEASE_DUE",)):
+                reason = "Bisherige BIP-Ausgabe abgelaufen. Neue Veröffentlichung noch nicht geprüft."
         return {"value": None, "date": None, "source": {"NZD": "Stats NZ GDP expenditure", "USD": "BEA", "AUD": "ABS", "CAD": "Statistics Canada", "JPY": "Cabinet Office ESRI" if category == "GDP" else "Statistics Bureau of Japan"}[curr],
                 "series_id": None, "frequency": "monthly" if category == "Arbeitsmarkt" else "quarterly",
                 "freshness": "UNAVAILABLE", "_validation": validation,
-                "_reason": "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt" if validation == "UNVERIFIED" else "Amtliche Quelle vorübergehend nicht erreichbar"}
+                "_reason": reason if validation == "UNVERIFIED" else "Amtliche Quelle vorübergehend nicht erreichbar"}
     if curr == "GBP" and (target_date is None or pd.Timestamp(target_date).date() == datetime.now().date()):
         from official_ons import fetch_ons_gdp, fetch_ons_labour
         validation = "UNVERIFIED"
@@ -6961,8 +6949,12 @@ if not getattr(st, "_mock_mode", False):
                 "Datenqualität": status_dq
             })
             
+        st.caption("N/A bedeutet, dass ein Wert fehlt oder die Prüfung noch offen ist. "
+                   "Ein CORE-Score benötigt mindestens 50 % des Faktorengewichts. "
+                   "Für ein Paarsignal müssen beide Währungen vollständig geprüft sein. "
+                   "Beim PMI fehlen die Nutzungsrechte für die benötigten Originalreihen.")
         df_curr_summary = pd.DataFrame(table_rows)
-        render_table(st, df_curr_summary, hide_index=True, use_container_width=True, title='Währungsrangliste', key="fx_table_ranking", layout="records", display_columns=(1, 2, 3, 5, 6, 7, 8, 9, 10))
+        render_table(st, df_curr_summary, hide_index=True, use_container_width=True, title='Währungsrangliste', key="fx_table_ranking", layout="records", display_columns=(1, 2, 3, 5, 13, 6, 7, 8, 9, 10))
         
         st.write("")
         st.markdown("---")
@@ -6985,6 +6977,8 @@ if not getattr(st, "_mock_mode", False):
         bond.setdefault("Vergleichstag 1W", "—")
         bond.setdefault("Vergleichstag 1M", "—")
 
+    import yield_panel
+    active_curves = yield_panel.prepare(bond_rows, factor_rows)
     with tab2, st.container():
         st.header("CORE-Details")
         st.caption("Detaillierte Aufschlüsselung der makroökonomischen Faktoren, Berechnungsformeln und Zeitreihen für jede der 8 G8-Währungen.")
@@ -7045,6 +7039,16 @@ if not getattr(st, "_mock_mode", False):
             # that source/date to the independently verified policy rate.
             raw_metrics[0]["Quelle"] = "Verified Policy Rate Center"
             raw_metrics[0]["Bezugsdatum"] = "Siehe Policy Rate Center"
+            if use_live_core_cache():
+                if rate_val is None:
+                    policy_view = _policy_live_display(get_verified_policy_rate(sel_curr_fund))
+                    if (policy_rate_is_usable(policy_view) and policy_view.get("last_verified_rate") is not None
+                            and "MANUAL" not in str(policy_view.get("verification_status", ""))):
+                        raw_metrics[0].update({"Wert": f"{policy_view['last_verified_rate']:.2f}%",
+                                               "Status": "Leitzins einzeln geprüft. Geldpolitik noch gesperrt.",
+                                               "Modell-Score": "Kein Einzel-Score"})
+                if pmi_val is None:
+                    raw_metrics[4].update({"Quelle": "Originalreihen gesperrt", "Bezugsdatum": "—"})
             render_table(st, pd.DataFrame(raw_metrics)[["Kategorie", "Wert", "Status", "Modell-Score", "Quelle", "Bezugsdatum"]],
                          hide_index=True, use_container_width=True, title='Rohdaten & Indikatoren', key="fx_table_raw_core", layout="records")
     
@@ -7052,28 +7056,32 @@ if not getattr(st, "_mock_mode", False):
             if use_live_core_cache():
                 st.caption("Die Änderungen der Zweijahresrendite stehen in Basispunkten (BP). "
                            "Die Vergleichstage findest du unter Renditen & Laufzeiten. Fehlende Werte bleiben offen.")
-            y_trends = get_yield_trends(sel_curr_fund)
-            cpi_trend_pts = get_series_trend_points(CPI_SERIES.get(sel_curr_fund, "CPIAUCSL"), datetime.now().strftime("%Y-%m-%d"))
-            unemp_trend_pts = get_series_trend_points(UNEMP_SERIES.get(sel_curr_fund, "UNRATE"), datetime.now().strftime("%Y-%m-%d"), reverse=True)
-            # Employment and business survey proxies cannot substantiate a PMI trend.
-            pmi_trend_pts = None
-            gdp_trend_pts = get_series_trend_points(GDP_SERIES.get(sel_curr_fund, "GDPC1"), datetime.now().strftime("%Y-%m-%d"))
-    
-            trend_metrics = [
-                {"Faktor": "2Y Sovereign Yield (1W Change)", "Wert": f"{y_trends.get('chg_1w', 0.0):+.3f}%" if y_trends.get('chg_1w') is not None else "N/A"},
-                {"Faktor": "2Y Sovereign Yield (1M Change)", "Wert": f"{y_trends.get('chg_1m', 0.0):+.3f}%" if y_trends.get('chg_1m') is not None else "N/A"},
-                {"Faktor": "2Y Sovereign Yield (3M Change)", "Wert": f"{y_trends.get('chg_3m', 0.0):+.3f}%" if y_trends.get('chg_3m') is not None else "N/A"},
-                {"Faktor": "Inflation (CPI Trend Points)", "Wert": f"{cpi_trend_pts:+.1f} pts" if cpi_trend_pts is not None else "N/A"},
-                {"Faktor": "Arbeitsmarkt (Unemp Trend Points)", "Wert": f"{unemp_trend_pts:+.1f} pts" if unemp_trend_pts is not None else "N/A"},
-                {"Faktor": "PMI Trend Points", "Wert": f"{pmi_trend_pts:+.1f} pts" if pmi_trend_pts is not None else "N/A"},
-                {"Faktor": "GDP Trend Points", "Wert": f"{gdp_trend_pts:+.1f} pts" if gdp_trend_pts is not None else "N/A"},
-                {"Faktor": "Gesamte Trend-Korrektur (Trend Score)", "Wert": f"{details_f['_trend_score']:+.2f}" if details_f.get('_trend_score') is not None and details_f.get('_context_status') != "NOT_COLLECTED" else "N/A"}
-            ]
-            if use_live_core_cache():
                 current_bond = next((r for r in bond_rows if r["Währung"] == sel_curr_fund), {})
-                for index, horizon in enumerate(("1W", "1M")):
+                trend_metrics = []
+                for horizon in ("1W", "1M"):
                     label = f"Veränderung {horizon} (2Y)"
-                    trend_metrics[index] = {"Faktor": label, "Wert": current_bond.get(label, "N/A")}
+                    trend_metrics.append({"Faktor": label, "Wert": current_bond.get(label, "N/A"),
+                                          "Vergleichstag": current_bond.get("Vergleichstag " + horizon, "—")})
+                st.caption(current_bond.get("Datenhinweis", ""))
+                st.caption("Weitere Trendpunkte und die Modellkorrektur werden im Live-Betrieb nicht berechnet.")
+            else:
+                y_trends = get_yield_trends(sel_curr_fund)
+                cpi_trend_pts = get_series_trend_points(CPI_SERIES.get(sel_curr_fund, "CPIAUCSL"), datetime.now().strftime("%Y-%m-%d"))
+                unemp_trend_pts = get_series_trend_points(UNEMP_SERIES.get(sel_curr_fund, "UNRATE"), datetime.now().strftime("%Y-%m-%d"), reverse=True)
+                # Employment and business survey proxies cannot substantiate a PMI trend.
+                pmi_trend_pts = None
+                gdp_trend_pts = get_series_trend_points(GDP_SERIES.get(sel_curr_fund, "GDPC1"), datetime.now().strftime("%Y-%m-%d"))
+
+                trend_metrics = [
+                    {"Faktor": "2Y Sovereign Yield (1W Change)", "Wert": f"{y_trends.get('chg_1w', 0.0):+.3f}%" if y_trends.get('chg_1w') is not None else "N/A"},
+                    {"Faktor": "2Y Sovereign Yield (1M Change)", "Wert": f"{y_trends.get('chg_1m', 0.0):+.3f}%" if y_trends.get('chg_1m') is not None else "N/A"},
+                    {"Faktor": "2Y Sovereign Yield (3M Change)", "Wert": f"{y_trends.get('chg_3m', 0.0):+.3f}%" if y_trends.get('chg_3m') is not None else "N/A"},
+                    {"Faktor": "Inflation (CPI Trend Points)", "Wert": f"{cpi_trend_pts:+.1f} pts" if cpi_trend_pts is not None else "N/A"},
+                    {"Faktor": "Arbeitsmarkt (Unemp Trend Points)", "Wert": f"{unemp_trend_pts:+.1f} pts" if unemp_trend_pts is not None else "N/A"},
+                    {"Faktor": "PMI Trend Points", "Wert": f"{pmi_trend_pts:+.1f} pts" if pmi_trend_pts is not None else "N/A"},
+                    {"Faktor": "GDP Trend Points", "Wert": f"{gdp_trend_pts:+.1f} pts" if gdp_trend_pts is not None else "N/A"},
+                    {"Faktor": "Gesamte Trend-Korrektur (Trend Score)", "Wert": f"{details_f['_trend_score']:+.2f}" if details_f.get('_trend_score') is not None and details_f.get('_context_status') != "NOT_COLLECTED" else "N/A"}
+                ]
             render_table(st, pd.DataFrame(trend_metrics), hide_index=True, use_container_width=True, title='Trend & Momentum', key="fx_table_trends", layout="records")
             
         with col_deep2, st.expander("Modell, Gewichtung & Kontext", expanded=False):
@@ -7106,8 +7114,10 @@ if not getattr(st, "_mock_mode", False):
     
             st.subheader("Ergänzender Kontext")
             if use_live_core_cache():
-                for label in ("5Y Rendite", "10Y Rendite", "10Y minus 2Y"):
+                for label in ("5Y Rendite", "10Y Rendite", "5Y minus 2Y", "10Y minus 5Y", "10Y minus 2Y"):
                     st.write(f"- **{label}** · `{current_bond.get(label, 'N/A')}`")
+                if sel_curr_fund == "EUR" and "EUR" in active_curves:
+                    st.caption("Source: Deutsche Bundesbank. Deutsche Referenzpapiere. Abstände selbst berechnet.")
                 st.caption("Beobachtungstag " + current_bond.get("Beobachtungstag", "—") + " · Ohne Einfluss auf CORE")
             else:
                 y5_det = get_yield_details(sel_curr_fund, YIELD_5Y_SERIES, FRED_KEY)
@@ -7121,9 +7131,9 @@ if not getattr(st, "_mock_mode", False):
     # ----------------- TAB 3: INTEREST RATES & 2Y YIELDS -----------------
     with tab3, st.container():
         st.header("Zinsen & Staatsanleihen")
-        st.caption("Vergleichende Analyse von Zentralbank-Leitzinsen, 2Y-Benchmark-Renditen und Zinskurven für alle 8 G8-Währungen.")
+        st.caption("Leitzinsen und Staatsanleihen der acht Währungen. Ein bestätigter Leitzins bleibt auch bei fehlender Zweijahresrendite sichtbar.")
         if use_live_core_cache():
-            st.caption("Für USD und JPY zeigen wir zusätzlich fünf- und zehnjährige Renditen, wenn sie aus derselben amtlichen Tageszeile wie die Zweijahresrendite stammen. Nur die Zweijahresrendite zählt zusammen mit dem Leitzins für CORE.")
+            st.caption("Für CORE zählen der Leitzins und die Zweijahresrendite. Längere Laufzeiten dienen der Einordnung.")
         
         rates_data = {}
         for curr, info in CURRENCIES.items():
@@ -7171,15 +7181,15 @@ if not getattr(st, "_mock_mode", False):
         if df_rates_plot["Zinssatz"].isna().any():
             st.caption("Für nicht bestätigte Leitzinsen wird kein Balken angezeigt. Details stehen im Policy Rate Center.")
         
-        # Bond Market & Yield Curve
         st.subheader("Renditen & Laufzeiten")
+        yield_panel.render(st, active_curves)
         st.caption("Änderung der Zweijahresrendite in Basispunkten (BP). 100 BP entsprechen einem Prozentpunkt. "
                    "Verglichen wird mit dem Stand genau sieben Tage oder einen Kalendermonat zuvor, "
                    "bei kürzeren Monaten mit dem Monatsende. Fehlt für den Vergleichstag ein geprüfter Archivwert, "
                    "bleibt die Änderung offen. Die Vergleiche fließen nicht in den CORE-Score ein.")
-        st.caption("Die Zinskurve zeigt 10 Jahre minus 2 Jahre in BP. Ein negativer Abstand bedeutet, dass die kurze Rendite höher ist. N/A steht für fehlende oder ungeprüfte Daten.")
+        st.caption("Bei N/A nennt die jeweilige Karte den Grund. Die Differenzen vergleichen Laufzeiten desselben Marktes und Stichtags.")
         render_table(st, bond_rows, title="Renditen & Laufzeiten",
-                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 4, 5, 6, 7, 13, 8, 14, 10))
+                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 4, 5, 16, 17, 6, 7, 13, 8, 14, 18, 10))
         with st.expander("Zweijahresrenditen bei den Herausgebern prüfen"):
             st.caption("Die Links öffnen externe Quellen. Für den Geldpolitik-Score sind Leitzins und "
                        "passende nominale Zweijahresrendite erforderlich. Die Links lösen keinen Import aus.")
