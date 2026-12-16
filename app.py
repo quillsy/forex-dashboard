@@ -5073,8 +5073,18 @@ def parse_live_cot_frames(symbol_code, frames, now):
                 result.update(status="INVALID", reason="Widersprüchliche COT-Berichte für denselben Kontrakt und Berichtstag.")
                 return result
         sample = selected.dropna(subset=["long", "short"]).drop_duplicates("as_of").tail(156)
+        # From the first Monday of the twice-weekly schedule, Monday and
+        # Wednesday are distinct series. Never roll Tuesday history into them.
+        switch = pd.Timestamp("2026-12-14", tz="UTC")
+        twice_weekly = latest >= switch
+        if twice_weekly:
+            if latest.weekday() not in (0, 2):
+                result.update(status="INVALID", reason="COT-Stichtag passt nicht zum neuen Berichtsrhythmus.")
+                return result
+            sample = sample[(sample["as_of"] >= switch) &
+                            (sample["as_of"].dt.weekday == latest.weekday())]
         result["sample_size"] = len(sample)
-        if len(sample) < 5:
+        if not twice_weekly and len(sample) < 5:
             result["reason"] = "Weniger als fünf gültige eindeutige COT-Berichte verfügbar."
             return result
         # Reports may shift by a day on holidays. Compare calendar weeks,
@@ -5085,14 +5095,14 @@ def parse_live_cot_frames(symbol_code, frames, now):
             return result
         net = sample["long"] - sample["short"]
         current = int(net.iloc[-1])
-        adjacent = weeks[-1] - weeks[-2] == timedelta(weeks=1)
+        adjacent = len(weeks) > 1 and weeks[-1] - weeks[-2] == timedelta(weeks=1)
         result.update(net_contracts=current,
                       long_change=int(sample["long"].iloc[-1]) - int(sample["long"].iloc[-2]) if adjacent else None,
                       short_change=int(sample["short"].iloc[-1]) - int(sample["short"].iloc[-2]) if adjacent else None,
                       weekly_change=current - int(net.iloc[-2]) if adjacent else None,
                       previous_as_of=sample["as_of"].iloc[-2].strftime("%Y-%m-%d") if adjacent else None,
                       missing_weeks=(weeks[-1] - weeks[0]).days // 7 + 1 - len(weeks),
-                      percentile=float((net <= net.iloc[-1]).sum() / len(net) * 100.0),
+                      percentile=float((net <= current).sum() / len(net) * 100.0) if len(net) >= 5 else None,
                       status="VALID", reason="Berichtsdatum zulässig; Veröffentlichungszeit nicht geprüft.")
         return result
     except Exception:
@@ -5188,6 +5198,8 @@ def _live_cot_publication(result, context, now):
             raise ValueError("COT_RECEIPT_UNAVAILABLE")
         result["fetched_at"] = context.get("fetched_at")
         calendar = parse_cftc_release_calendar(context["calendar_html"])
+        if not calendar.covers_cadence(now.to_pydatetime()):
+            raise ValueError("COT_CALENDAR_CADENCE_UNCONFIRMED")
         if result.get("contract_code") not in context["weekly_codes"]:
             raise ValueError("COT_CONTRACT_NOT_IN_CURRENT_REPORT")
         if result["as_of"] != context["weekly_as_of"]:
@@ -5205,7 +5217,9 @@ def _live_cot_publication(result, context, now):
                                   if check["status"] == "STALE" else
                                   "CFTC-Kalender, Berichtsdatum oder Abrufzeit nicht gültig bestätigt."))
         else:
-            result["reason"] = "Mit erwartetem planmäßigem CFTC-Bericht abgeglichen; tatsächliche Veröffentlichungszeit unbekannt."
+            result["reason"] = "Mit erwartetem planmäßigem CFTC-Bericht abgeglichen. Tatsächliche Veröffentlichungszeit unbekannt."
+            if result["percentile"] is None:
+                result["reason"] += " Für ein Perzentil fehlen noch vergleichbare Stichtage am selben Wochentag."
     except Exception:
         result.update(percentile=None, status="UNAVAILABLE",
                       reason="Aktueller amtlicher COT-Bericht oder Veröffentlichungskalender nicht geprüft.")
@@ -5228,6 +5242,12 @@ def _live_cot_select(curr, frames, manual, now, context=None):
     code = LIVE_COT_SYMBOLS.get(curr)
     if code:
         result = _live_cot_publication(parse_live_cot_frames(code, frames, now), context, now)
+        if isinstance(context, dict) and context.get("last_error") == "COT_CALENDAR_INVALID":
+            result.update(status="UNAVAILABLE", percentile=None,
+                          reason="Der CFTC-Terminplan ist noch nicht bestätigt. Alte Positionen bleiben gesperrt.")
+        if isinstance(context, dict) and context.get("last_error") == "COT_WEEKLY_NOT_CURRENT":
+            result.update(status="UNAVAILABLE", percentile=None,
+                          reason="Der Stichtag der CFTC-Datei passt noch nicht zum angekündigten Bericht.")
         if isinstance(context, dict) and context.get("last_error") == "COT_WEEKLY_INVALID":
             result.update(status="UNAVAILABLE", percentile=None,
                           reason="Die wöchentliche CFTC-Datei hat die Datenprüfung nicht bestanden.")
@@ -5275,7 +5295,7 @@ def get_live_cot_rows(now=None):
         if details.get("missing_weeks"):
             reason += f" Fehlende Wochen in der Stichprobe: {details['missing_weeks']}."
         if net is not None and change is None:
-            reason += " Kein gültiger Bericht für die Vorwoche."
+            reason += " Kein gültiger Bericht für die Vorwoche am vergleichbaren Stichtag."
         rows.append(dict(details, currency=curr, **{
             "Währung": curr, "Perzentil": f"{percentile:.1f}%" if percentile is not None else "N/A",
             "Bericht (As-of)": details["as_of"] or "N/A",
@@ -5792,7 +5812,7 @@ if not getattr(st, "_mock_mode", False):
             cot_live_rows = get_live_cot_rows()
             usable_count = sum(row["status"] == "VALID" for row in cot_live_rows)
             st.write(f"**Berichtsdatum zulässig:** {usable_count}/8 Währungen")
-            st.caption("As-of ist der Positionsstichtag. Automatische Werte werden mit dem planmäßigen CFTC-Bericht abgeglichen; tatsächliche Veröffentlichungszeit unbekannt. Abruf und Plantermin stehen in den Details.")
+            st.caption("As-of ist der Positionsstichtag. Die CFTC nennt den planmäßigen Termin. Die tatsächliche Veröffentlichungszeit ist unbekannt. Netto und Abruf stehen in den Details. Ein Perzentil erfordert mindestens fünf vergleichbare Berichte.")
             render_table(st, pd.DataFrame(cot_live_rows)[[
                 "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
                 "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", defer_download=operator_is_authorized(), display_columns=(0, 1))
@@ -7183,6 +7203,9 @@ if not getattr(st, "_mock_mode", False):
         
         st.subheader("Renditen & Laufzeiten")
         yield_panel.render(st, active_curves)
+        # Keep older card templates readable during a rolling release.
+        st.markdown('<style>section[aria-label="Renditen & Laufzeiten"] .fx-record-facts > div:has(.fx-unavailable)'
+                    '{display:none}</style>', unsafe_allow_html=True)
         st.caption("Änderung der Zweijahresrendite in Basispunkten (BP). 100 BP entsprechen einem Prozentpunkt. "
                    "Verglichen wird mit dem Stand genau sieben Tage oder einen Kalendermonat zuvor, "
                    "bei kürzeren Monaten mit dem Monatsende. Fehlt für den Vergleichstag ein geprüfter Archivwert, "
@@ -7455,7 +7478,9 @@ if not getattr(st, "_mock_mode", False):
 
     with tab11, st.container():
         st.header("Positionierung · COT")
-        st.caption("COT-Kontext: bis zu 156 eindeutige Wochenberichte, mindestens fünf. As-of ist der Positionsstichtag. Der Datenstatus wird mit dem erwarteten planmäßigen CFTC-Bericht abgeglichen; die tatsächliche Veröffentlichungszeit bleibt unbekannt.")
+        st.caption("COT-Kontext: As-of ist der Positionsstichtag. Der Datenstatus wird mit dem erwarteten planmäßigen CFTC-Bericht abgeglichen. Die tatsächliche Veröffentlichungszeit bleibt unbekannt.")
+        st.caption("Ab dem 14. Dezember 2026 vergleichen wir Montage nur mit Montagen und Mittwoche nur mit Mittwochen. "
+                   "Die Wochenänderung setzt den Stichtag genau sieben Tage zuvor voraus. Ein Perzentil erfordert mindestens fünf vergleichbare Berichte.")
         
         st.write("**Netto** ist die Zahl der Long- minus Short-Kontrakte der nichtkommerziellen Händler. "
                  "Die **Wochenänderung** zeigt die Differenz zur Vorwoche in Kontrakten.")

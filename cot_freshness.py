@@ -35,6 +35,36 @@ def _previous_tuesday(day):
     return day - timedelta(days=(day.weekday() - 1) % 7 or 7)
 
 
+# CFTC ReleaseSchedule/index.htm, verified 16 December 2026. Preserve each
+# explicit date and holiday marker, including the shortened transition table.
+# A changed table needs review before it can establish a fresh expectation.
+_DUAL_TEXT = (
+    "The Commitments of Traders reports are released at 3:30 p.m. Eastern time. "
+    "The Futures Only reports and Futures and Options Combined reports are now released on Wednesday and Friday. "
+    "The Wednesday report will include data from the previous Monday and the Friday report will include data "
+    "from the previous Wednesday. The following is a tentative schedule of releases through 2027. "
+    "Federal holidays may delay release by one or two days.")
+_DUAL_NOTE = "*Delayed release date due to a Federal holiday."
+_DUAL_MONTHS = (
+    (2026, 12, "04 11 16 18 23 30"),
+    (2027, 1, "04* 06 08 13 15 20 22 27 29"),
+    (2027, 2, "03 05 10 12 17 19 24 26"),
+    (2027, 3, "03 05 10 12 17 19 24 26 31"),
+    (2027, 4, "02 07 09 14 16 21 23 28 30"),
+    (2027, 5, "05 07 12 14 19 21 26 28"),
+    (2027, 6, "02 04 09 11 16 21* 23 25 30"),
+    (2027, 7, "02 07 09 14 16 21 23 28 30"),
+    (2027, 8, "04 06 11 13 18 20 25 27"),
+    (2027, 9, "01 03 08 10 15 17 22 24 29"),
+    (2027, 10, "01 06 08 13 15 20 22 27 29"),
+    (2027, 11, "03 05 10 15* 17 19 24 29*"),
+    (2027, 12, "01 03 08 10 15 17 22 27* 29"),
+)
+_DUAL_DATES = tuple(datetime(year, month, int(day.rstrip("*")), 15, 30, tzinfo=NEW_YORK)
+                    for year, month, days in _DUAL_MONTHS for day in days.split())
+_DUAL_START = _DUAL_DATES[2]
+
+
 @dataclass(frozen=True)
 class ReleaseCalendar:
     """Annual calendar tables and their planned NY 15:30 release instants.
@@ -44,6 +74,40 @@ class ReleaseCalendar:
     """
     years: tuple[int, ...]
     releases: tuple[datetime, ...]
+    dual: bool = False
+
+    def covers_cadence(self, now):
+        return self.dual or _aware(now) < _DUAL_START
+
+    def report_day(self, release):
+        if isinstance(release, datetime):
+            if release not in self.releases:
+                return None
+            release = release.astimezone(NEW_YORK).date()
+        if type(release) is not date or not any(r.date() == release for r in self.releases):
+            return None
+        if not self.dual or release < _DUAL_START.date():
+            return _previous_tuesday(release)
+        if release.weekday() not in (2, 4):
+            return None
+        # Only the published Monday / Wednesday mapping qualifies. A holiday
+        # reschedule on another weekday cannot imply an as-of date.
+        return release - timedelta(days=2)
+
+    def public_html(self):
+        """Canonical dual schedule built entirely from reviewed public constants."""
+        if not self.dual:
+            raise ValueError("Expected dual schedule")
+        parts = [f"<p>{_DUAL_TEXT}</p>"]
+        for year in self.years:
+            parts.append(f"<h3>{year} Release Schedule</h3><table><tr><th>Month</th><th>Dates</th></tr>")
+            for y, m, days in _DUAL_MONTHS:
+                if y == year:
+                    name = tuple(_MONTHS)[m-1].title()
+                    parts.append(f"<tr><th>{name}</th><td>{days}</td></tr>")
+            parts.append("</table>")
+        parts.append(f"<p>{_DUAL_NOTE}</p>")
+        return "".join(parts)
 
     def __post_init__(self):
         if (not self.years or tuple(sorted(set(self.years))) != self.years
@@ -56,6 +120,13 @@ class ReleaseCalendar:
         if any(value.year not in self.years or value.time() != time(15, 30)
                or value.weekday() > 4 for value in normalized):
             raise ValueError("Invalid scheduled release")
+        if type(self.dual) is not bool:
+            raise ValueError("Invalid calendar type")
+        if self.dual:
+            if self.years != (2026, 2027) or normalized != _DUAL_DATES:
+                raise ValueError("Unknown dual calendar")
+            object.__setattr__(self, "releases", normalized)
+            return
         for year in self.years:
             entries = [value for value in normalized if value.year == year]
             if (not 50 <= len(entries) <= 54
@@ -170,6 +241,22 @@ def parse_cftc_release_calendar(html: str) -> ReleaseCalendar:
             or "eastern" not in text
             or not re.search(r"\b3:30\s*p\.?\s*m\.?", text)):
         raise ValueError("Unknown CFTC calendar format or release time")
+    if "wednesday" in text or "friday report" in text:
+        if (text.count(_DUAL_TEXT.lower()) != 1 or text.count(_DUAL_NOTE.lower()) != 1
+                or text.count("3:30") != 1 or text.count("wednesday") != 3
+                or text.count("friday") != 2 or text.count("monday") != 1
+                or len(parser.tables) != 2):
+            raise ValueError("Changed dual schedule declaration")
+        for (year, rows), expected in zip(parser.tables, (2026, 2027)):
+            months = [(m, days) for y, m, days in _DUAL_MONTHS if y == expected]
+            if (year != expected or len(rows) != len(months) + 1
+                    or rows[0] != ["Month", "Dates"]):
+                raise ValueError("Incomplete dual schedule")
+            for row, (month, days) in zip(rows[1:], months):
+                if (len(row) < 2 or _MONTHS.get(row[0].lower()) != month
+                        or " ".join(row[1:]).split() != days.split()):
+                    raise ValueError("Changed dual release row")
+        return ReleaseCalendar((2026, 2027), _DUAL_DATES, dual=True)
     years, releases = [], []
     for year, rows in parser.tables:
         if not rows or [value.lower() for value in rows[0]] != ["month", "dates"]:
@@ -204,7 +291,7 @@ def parse_cftc_release_calendar(html: str) -> ReleaseCalendar:
 
 
 def expected_cot_report(calendar: ReleaseCalendar, *, now: datetime) -> ReleaseExpectation:
-    """Return a due planned Tuesday bracketed by explicit release entries.
+    """Return a due planned report bracketed by explicit release entries.
 
     Never extrapolate after the last listed release, even within its calendar
     year. A following annual table can provide the next explicit anchor.
@@ -224,8 +311,12 @@ def expected_cot_report(calendar: ReleaseCalendar, *, now: datetime) -> ReleaseE
         if upcoming is None:
             return ReleaseExpectation("UNVERIFIED", "No following scheduled release anchor in calendar")
         release = due[-1]
+        report = calendar.report_day(release)
+        if report is None:
+            return ReleaseExpectation("UNVERIFIED", "No unambiguous scheduled as-of date",
+                                      scheduled_release_at=release, next_scheduled_release_at=upcoming)
         return ReleaseExpectation("EXPECTED", "Expected from tentative CFTC schedule only",
-                                  _previous_tuesday(release.date()), release, upcoming)
+                                  report, release, upcoming)
     except (ValueError, TypeError, OverflowError):
         return ReleaseExpectation("UNVERIFIED", "Invalid time or expired/unknown release calendar")
 
@@ -252,13 +343,14 @@ def check_cot_freshness(report_as_of: date | str, calendar: ReleaseCalendar, *,
     try:
         if type(report_as_of) is str and re.fullmatch(r"\d{4}-\d{2}-\d{2}", report_as_of):
             report_as_of = date.fromisoformat(report_as_of)
-        if type(report_as_of) is not date or report_as_of.weekday() != 1:
-            raise ValueError("Invalid Tuesday as-of")
+        if (type(report_as_of) is not date or report_as_of.weekday() not in
+                ((0, 2) if calendar.dual and report_as_of >= date(2026, 12, 14) else (1,))):
+            raise ValueError("Invalid report day")
         checked = _aware(now)
         if report_as_of > expectation.expected_as_of:
             raise ValueError("As-of later than due scheduled report")
         if report_as_of < expectation.expected_as_of:
-            result.update(status="STALE", reason="Report is older than the latest due scheduled Tuesday")
+            result.update(status="STALE", reason="Report is older than the latest due scheduled report")
             return result
         if fetched_at is None:
             return result

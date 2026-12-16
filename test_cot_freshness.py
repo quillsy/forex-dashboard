@@ -265,5 +265,57 @@ class OfflineTests(unittest.TestCase):
             self.assertEqual(result['status'], 'INVALID')
 
 
+class DualScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.html = cot.ReleaseCalendar((2026, 2027), cot._DUAL_DATES, dual=True).public_html()
+        self.plan = cot.parse_cftc_release_calendar(self.html)
+
+    def test_explicit_transition_and_both_reports(self):
+        self.assertTrue(self.plan.dual)
+        self.assertEqual(len(self.plan.releases), 110)
+        self.assertEqual(cot.parse_cftc_release_calendar(self.plan.public_html()), self.plan)
+        old = cot.parse_cftc_release_calendar(page())
+        self.assertTrue(old.covers_cadence(utc("2026-12-16T20:29:59Z")))
+        self.assertFalse(old.covers_cadence(utc("2026-12-16T20:30:00Z")))
+        for stamp, day in (("2026-12-16T20:29:59Z", "2026-12-08"),
+                           ("2026-12-16T20:30:00Z", "2026-12-14"),
+                           ("2026-12-18T20:30:00Z", "2026-12-16"),
+                           ("2027-03-17T19:30:00Z", "2027-03-15")):
+            now = utc(stamp)
+            result = cot.check_cot_freshness(day, self.plan, now=now, fetched_at=now)
+            self.assertEqual(result["status"], "MATCHES_SCHEDULE")
+            self.assertFalse(result["publication_time_verified"])
+        now = utc("2026-12-16T20:31:00Z")
+        for day in ("2026-12-08", "2026-12-15", "2026-12-16"):
+            self.assertNotEqual(cot.check_cot_freshness(day, self.plan, now=now, fetched_at=now)["status"],
+                                "MATCHES_SCHEDULE")
+
+    def test_no_invented_holiday_date_or_missing_anchor(self):
+        for day in ("2027-01-04", "2027-06-21", "2027-11-15"):
+            self.assertIsNone(self.plan.report_day(date.fromisoformat(day)))
+            self.assertEqual(cot.expected_cot_report(self.plan, now=utc(day+"T21:00:00Z")).status,
+                             "UNVERIFIED")
+        for day in ("2026-12-23", "2026-12-30", "2027-01-20"):
+            release = date.fromisoformat(day)
+            self.assertEqual(self.plan.report_day(release), release - timedelta(days=2))
+        self.assertEqual(cot.expected_cot_report(self.plan, now=utc("2027-12-29T21:00:00Z")).status,
+                         "UNVERIFIED")
+        self.assertIsNone(self.plan.report_day(date(2026, 12, 17)))
+
+    def test_dual_schedule_rejects_drift_and_strips_unrelated_text(self):
+        for source, replacement in (("previous Monday", "previous Tuesday"),
+                                    ("previous Wednesday", "previous Thursday"),
+                                    ("04 11 16 18", "04 11 18"), ("04*", "04"),
+                                    ("03 05 10 12", "03 05 10 13"), ("3:30", "4:30"),
+                                    ("2027 Release", "2028 Release"), ("November", "December"),
+                                    ("*Delayed release", "Delayed release")):
+            changed = self.html.replace(source, replacement, 1)
+            self.assertNotEqual(changed, self.html)
+            with self.assertRaises(ValueError):
+                cot.parse_cftc_release_calendar(changed)
+        extra = cot.parse_cftc_release_calendar("<div>unrelated</div>" + self.html)
+        self.assertNotIn("unrelated", extra.public_html())
+
+
 if __name__ == '__main__':
     unittest.main()

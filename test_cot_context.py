@@ -157,15 +157,36 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(third.calls, [])
 
     def test_january_bootstrap_uses_validated_weekly_year_not_unpublished_new_year(self):
-        # Explicit synthetic next-year calendar fixture, not a live schedule.
-        self.client = Client("2026-12-22")
-        self.client.responses[cot.CALENDAR_URL] = page(annual_table(2026), annual_table(2027)).encode()
-        january = datetime(2027, 1, 1, 20, 45, tzinfo=timezone.utc)
+        # The last weekly-only year boundary precedes the December 2026 transition.
+        self.client = Client("2025-12-23")
+        self.client.responses[cot.CALENDAR_URL] = page(annual_table(2025), annual_table(2026)).encode()
+        self.client.responses[cot.HISTORY_URL.format(year=2022)] = archive(csv_body([[CODE, "2022-10-18", 1, 0]]))
+        january = datetime(2026, 1, 1, 20, 45, tzinfo=timezone.utc)
         self.assertEqual(self.collect(january)["status"], "UPDATED")
         self.assertEqual(self.client.calls, [cot.CALENDAR_URL, cot.WEEKLY_URL] +
-                         [cot.HISTORY_URL.format(year=y) for y in range(2026, 2022, -1)])
-        self.assertNotIn(cot.HISTORY_URL.format(year=2027), self.client.calls)
-        self.assertEqual(self.snapshot(january)["weekly_as_of"], "2026-12-22")
+                         [cot.HISTORY_URL.format(year=y) for y in range(2025, 2021, -1)])
+        self.assertNotIn(cot.HISTORY_URL.format(year=2026), self.client.calls)
+        self.assertEqual(self.snapshot(january)["weekly_as_of"], "2025-12-23")
+
+    def test_new_schedule_preserves_two_distinct_days_and_blocks_old_cadence(self):
+        import cot_freshness as cf
+        cal = cf.ReleaseCalendar((2026,2027), cf._DUAL_DATES, dual=True)
+        self.seed()
+        start = datetime(2026,12,16,20,30,tzinfo=timezone.utc)
+        old = Client("2026-12-08")
+        self.assertEqual(self.collect(start, old)["reason"],"COT_CALENDAR_INVALID")
+        self.assertEqual(old.calls,[cot.CALENDAR_URL])
+        for offset,day in ((0,"2026-12-14"),(2,"2026-12-16")):
+            at = start + timedelta(days=offset, hours=1)
+            client = Client(day)
+            client.responses[cot.CALENDAR_URL] = ("<p>unrelated</p>"+cal.public_html()).encode()
+            self.assertEqual(self.collect(at,client)["status"],"UPDATED")
+            self.assertEqual(client.calls,[cot.CALENDAR_URL, cot.WEEKLY_URL])
+            raw = self.snapshot(at)
+            self.assertEqual(raw["weekly_as_of"], day)
+            self.assertNotIn("unrelated",raw["calendar_html"])
+        self.assertEqual([r["as_of"] for r in raw["records"]][-2:],["2026-12-14","2026-12-16"])
+
 
     def test_failed_attempt_preserves_old_data_and_success_timestamps_but_is_visible(self):
         before = self.seed()

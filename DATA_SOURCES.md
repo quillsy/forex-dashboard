@@ -290,3 +290,19 @@ A persistent reservation precedes both keyless requests. The display requires
 the same observation date across all three German series. The seed contains
 the 15 December 2026 quotes verified after midnight. Missing supplemental
 quotes leave the original monetary score unchanged.
+
+### CFTC schedule transition
+
+The [CFTC release calendar](https://www.cftc.gov/MarketReports/CommitmentsofTraders/ReleaseSchedule/index.htm)
+observed on 16 December 2026 lists Wednesday and Friday releases at 15:30
+New York time, with Monday and Wednesday positions respectively. The calendar
+is tentative. We require the current file to agree with the exact reference day,
+a fresh receipt and a subsequent explicit calendar entry. Delayed releases
+without a verified reference day remain unavailable. A missing or changed
+calendar requires review. The previous calendar is retained for reading older
+snapshots only after the schedule changes.
+
+Up to 156 distinct observations are retained per market. After the change
+each rank uses only post-transition observations from the same weekday,
+with at least five such observations. Weekly changes require exactly seven
+days between comparable positions. Positioning remains outside CORE.

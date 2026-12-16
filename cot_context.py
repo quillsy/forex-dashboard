@@ -119,6 +119,11 @@ def _json(raw):
 
 def _public_calendar(calendar):
     """Keep the existing reader format, encoding only verified release dates."""
+    if calendar.dual:
+        html = calendar.public_html()
+        if parse_cftc_release_calendar(html) != calendar:
+            raise ValueError("COT_CALENDAR_INVALID")
+        return html
     months = ('January February March April May June July August September '
               'October November December').split()
     parts = ['<p>Commitments of Traders schedule, 3:30 p.m. Eastern</p>']
@@ -470,7 +475,7 @@ def collect_context(client, now=None, path="cot_context.json"):
         html = _get(client, CALENDAR_URL, MAX_CALENDAR_BYTES).decode("utf-8-sig")
         error = "COT_CALENDAR_INVALID"
         calendar = parse_cftc_release_calendar(html)
-        if expected_cot_report(calendar, now=checked).status != "EXPECTED":
+        if not calendar.covers_cadence(checked) or expected_cot_report(calendar, now=checked).status != "EXPECTED":
             raise ValueError("COT_CALENDAR_UNVERIFIED")
         error = "COT_WEEKLY_UNAVAILABLE"
         body = _get(client, WEEKLY_URL, MAX_FILE_BYTES)

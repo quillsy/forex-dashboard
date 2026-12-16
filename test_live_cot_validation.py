@@ -1045,5 +1045,66 @@ class ActualLiveCOTUITests(unittest.TestCase):
                               for call in ast.walk(branch.test)) for branch in branches))
 
 
+class TwiceWeeklyPositionTests(unittest.TestCase):
+    """Use the real UI selection with isolated calendar and receipt checks."""
+
+    def read(self, points, *, cadence=True, status="MATCHES_SCHEDULE"):
+        ns = functions_namespace(real_publication=True)
+        end = max(day for day, net in points)
+        values = frame([net for day, net in points], end=end)
+        values[DATE] = [day for day, net in points]
+        context = snapshot(values)
+        now = pd.Timestamp(end, tz="UTC") + timedelta(days=2, hours=21)
+        context.update(calendar_html="fixture", fetched_at=now.isoformat(),
+                       calendar_checked_at=now.isoformat())
+        ns["load_live_cot_context"].return_value = context
+        calendar = Mock()
+        calendar.covers_cadence.return_value = cadence
+        with patch("cot_freshness.parse_cftc_release_calendar", return_value=calendar), \
+                patch("cot_freshness.check_cot_freshness", return_value={"status": status}) as verify:
+            row = next(r for r in ns["get_live_cot_rows"](now) if r["currency"] == "GBP")
+            if not cadence:
+                verify.assert_not_called()
+        return row
+
+    def test_transition_has_net_but_no_mixed_rank_or_prior_week(self):
+        points = [(d, 40) for d in frame(end="2026-12-08")[DATE]]
+        for day in ("2026-12-14", "2026-12-16"):
+            points.append((day, 0))
+            row = self.read(points)
+            self.assertEqual((row["status"], row["sample_size"], row["net_contracts"]), ("VALID", 1, 0))
+            self.assertIsNone(row["percentile"])
+            self.assertIn("Perzentil", row["Status / Warnung"])
+            self.assertIsNone(row["previous_as_of"])
+            self.assertIsNone(row["weekly_change"])
+
+    def test_exact_weekday_net_and_gross_change_and_no_gap_bridging(self):
+        points = [("2026-12-14", 8), ("2026-12-16", -40), ("2026-12-21", -2)]
+        row = self.read(points[::-1])
+        self.assertEqual((row["previous_as_of"], row["weekly_change"]), ("2026-12-14", -10))
+        self.assertEqual((row["long_change"], row["short_change"]), (-8, 2))
+        self.assertIsNone(row["percentile"])
+        row = self.read(points + [("2026-12-30", 5)])
+        self.assertEqual(row["sample_size"], 2)
+        self.assertIsNone(row["weekly_change"])
+        self.assertIsNone(row["previous_as_of"])
+
+    def test_rank_only_after_five_matching_observations(self):
+        days = pd.date_range("2026-12-14", periods=5, freq="7D")
+        points = [(d.date().isoformat(), n) for d, n in zip(days, (8, 3, 10, 5, 6))]
+        mixed = [("2026-12-16", -1), ("2026-12-30", -8)]
+        self.assertIsNone(self.read(points[:4] + mixed)["percentile"])
+        row = self.read(points + mixed)
+        self.assertEqual((row["sample_size"], row["percentile"]), (5, 60.0))
+
+    def test_unknown_stale_or_old_calendar_withholds_all_counts(self):
+        for day, kwargs in (("2026-12-15", {}), ("2026-12-14", {"cadence": False}),
+                            ("2026-12-16", {"status": "STALE"})):
+            row = self.read([(day, 4)], **kwargs)
+            self.assertNotEqual(row["status"], "VALID")
+            for key in ("net_contracts", "weekly_change", "percentile", "previous_as_of"):
+                self.assertIsNone(row.get(key))
+
+
 if __name__ == "__main__":
     unittest.main()
