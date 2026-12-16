@@ -262,6 +262,10 @@ class NationalPpiTests(unittest.TestCase):
         doc = openpyxl.Workbook()
         desc = doc.active
         desc.title = "Description"
+        from datetime import datetime
+        cover = doc.create_sheet("Cover sheet")
+        cover.append(["Released:",datetime(2026,11,18)])
+        cover.append(["Next release:",datetime(2026,12,16)])
         table = doc.create_sheet("Index")
         table.append(["Bulletin Period","Data Period","CDID","Index Value","Inflation Rate (1-month)",
                       "Inflation Rate (12-month)","Provisional Marker","Revision Marker","Publication Marker"])
@@ -280,6 +284,10 @@ class NationalPpiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 parse()
             table[cell].value = original
+        cover["B2"] = datetime(2026,12,17)
+        with self.assertRaises(ValueError):
+            parse()
+        cover["B2"] = datetime(2026,12,16)
         desc["D2"]="Headline - Input"
         with self.assertRaises(ValueError):
             parse()
@@ -293,7 +301,8 @@ class NationalPpiTests(unittest.TestCase):
             folder = Path(d)
             for code in ("USD","CHF"):
                 c.save(folder/c.FILES[code],dict(period="2026-11"))
-            c.save(folder/c.ATTEMPTS,{k:dict(period="2026-11",started_at=self.now.isoformat()) for k in ("USD","CHF")})
+            c.save(folder/c.FILES["GBP"],dict(period="2026-11"))
+            c.save(folder/c.ATTEMPTS,{k:dict(period="2026-11",started_at=self.now.replace(hour=9).isoformat()) for k in c.FILES})
             at = datetime.fromisoformat("2027-01-14T13:45:00+00:00")
             self.assertFalse(c.reserve(folder,at-timedelta(seconds=1)))
             self.assertEqual(c.reserve(folder,at),["USD"])
@@ -306,6 +315,70 @@ class NationalPpiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.refresh(folder,"USD",at+timedelta(days=1),fail)
             self.assertEqual(c.reserve(folder,at+timedelta(days=5)),["CHF"])
+
+    def test_ons_listing_requires_dates_licence_and_unique_fixed_path(self):
+        c = self.c
+        now = self.now.replace(hour=9)
+        path = ("/file?uri=" + c.ONS.removeprefix("https://www.ons.gov.uk")
+                + "/december2008tonovember2026/ppistatisticsnov2026.xlsx")
+        anchor = f'<a href="{path}">Workbook</a>'
+        html = ('<p><b class="meta__term">Release date:</b> 16 December 2026</p>'
+                '<p><b class="meta__term">Next release:</b> 20 January 2027</p>'
+                f'<a href="{c.OGL}">Open Government Licence v3.0</a>' + anchor)
+        self.assertEqual(c.uk_asset(html, now), "https://www.ons.gov.uk" + path)
+        for bad in (html+anchor, html.replace(path, "//example.org"+path),
+                    html.replace("nov2026","oct2026"), html.replace("16 December","15 December"),
+                    html.replace("20 January","21 January"), html.replace("v3.0","v4.0"),
+                    html.replace(c.OGL, "https://example.org/")):
+            calls = []
+            def fetch(url, **kw):
+                calls.append(url)
+                return bad
+            with self.assertRaises(ValueError):
+                c.collect("GBP", now, fetch)
+            self.assertEqual(calls, [c.ONS])
+
+    def test_ons_transport_identifies_project_without_credentials_or_redirects(self):
+        from unittest.mock import patch
+        from urllib.parse import urlparse
+        c = self.c
+        with patch("requests.Session") as session:
+            client = session.return_value.__enter__.return_value
+            client.headers = {"Authorization": "discard", "Cookie": "discard"}
+            reply = client.request.return_value.__enter__.return_value
+            for status in (301, 403, 429, 503):
+                reply.status_code = status
+                with self.assertRaises(ValueError):
+                    c.request(c.ONS)
+            self.assertEqual(client.request.call_count,4)
+            self.assertIs(client.trust_env,False)
+            self.assertEqual(client.headers, {"User-Agent": f"FXMacroResearch/1.0 (FX Dashboard +{c.CONTACT})"})
+            self.assertNotIn("@",c.CONTACT)
+            self.assertEqual(urlparse(c.CONTACT).query,"embed=true&fx_contact=ppi")
+            self.assertFalse(client.request.call_args.kwargs["allow_redirects"])
+            reply.status_code = 200
+            reply.iter_content.return_value = [b"a", b"b"]
+            with self.assertRaises(ValueError):
+                c.request(c.ONS, limit=1)
+
+    def test_gbp_reservation_waits_for_buffer_and_blocks_duplicate_after_failure(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from datetime import timedelta
+        c = self.c
+        start = self.now.replace(hour=7,minute=15)
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            old = self.snapshot("GBP")
+            c.save(folder/c.FILES["GBP"],old)
+            c.save(folder/c.ATTEMPTS,{k:dict(period="2026-10" if k=="GBP" else "2026-11",
+                   started_at=self.now.isoformat()) for k in c.FILES})
+            self.assertFalse(c.reserve(folder,start-timedelta(seconds=1)))
+            self.assertEqual(c.reserve(folder,start),["GBP"])
+            with self.assertRaises(ValueError):
+                c.refresh(folder,"GBP",start,lambda *a, **k:b"stale")
+            self.assertEqual(c.read(folder/c.FILES["GBP"]),old)
+            self.assertFalse(c.reserve(folder,start+timedelta(days=1)))
 
     def test_bls_report_conflict_blocks_entire_pair(self):
         from datetime import datetime

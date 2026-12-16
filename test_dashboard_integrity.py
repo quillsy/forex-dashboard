@@ -519,7 +519,7 @@ class PairComparisonTests(unittest.TestCase):
             obs = dict(source=source, series_id="BC_2YEAR (FRED equivalent DGS2)",
                        source_url=url, policy_rate=1.5, yield_2y=1.75, frequency="daily",
                        date="2026-12-11",unit="percent per annum")
-            row = live.build_record("Geldpolitik",0,obs,"FRESH",self.now.isoformat())
+            row = live.build_record("Geldpolitik",-2.75 / 3 * 50,obs,"FRESH",self.now.isoformat())
             self.batch["currencies"]["USD"]["Geldpolitik"] = row
             reading = self.compare("USD","CAD")[3][1]
             self.assertEqual(reading is not None,valid)

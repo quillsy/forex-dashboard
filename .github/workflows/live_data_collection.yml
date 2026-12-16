@@ -163,8 +163,8 @@ jobs:
           git push
           status=0
           python -B collect_ppi.py refresh $due || status=1
-          python -B publication_guard.py research_data/us_ppi.json research_data/ch_ppi.json
-          git add -- research_data/us_ppi.json research_data/ch_ppi.json
+          python -B publication_guard.py research_data/us_ppi.json research_data/ch_ppi.json research_data/uk_ppi.json
+          git add -- research_data/us_ppi.json research_data/ch_ppi.json research_data/uk_ppi.json
           if ! git diff --cached --quiet; then
             git commit -m "Refresh verified producer price changes [skip ci]"
             git push

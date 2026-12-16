@@ -879,8 +879,33 @@ class LiveDataTests(unittest.TestCase):
             self.assertEqual(result['_completeness'],0)
             self.assertIsNone(result['GDP'])
 
+    def test_memory_batch_rejects_foreign_yields_and_changed_scores(self):
+        from official_yields import JAPAN_MOF_CURRENT_URL, TREASURY_TEXTVIEW_URL, TREASURY_SOURCE
+        for code, source, series, url in (
+            ("USD", TREASURY_SOURCE + " (TextView)", "BC_2YEAR (FRED equivalent DGS2)",
+             TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve"),
+            ("JPY", "Japan MOF 2Y constant maturity", "2Y", JAPAN_MOF_CURRENT_URL),
+            ("EUR", "Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)",
+             "BBSSY.D.REN.EUR.A610.000000WT0202.A",
+             "https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A"),
+        ):
+            row = live.build_record("Geldpolitik", 20, dict(
+                policy_rate=3.6, yield_2y=3.6, date="2026-09-04", frequency="daily",
+                unit="percent per annum", source=source, source_url=url, series_id=series),
+                "FRESH", NOW.isoformat())
+            for target in ("USD","JPY","EUR","GBP","CHF","AUD","NZD","CAD"):
+                data = {"completed_at": NOW.isoformat(), "currencies": {target: {"Geldpolitik": row}}}
+                with self.subTest(code=code, target=target):
+                    self.assertEqual(live.eligible(row, NOW, "Geldpolitik", target)[0], target == code)
+                    self.assertEqual(live.details(target, NOW, data)["Geldpolitik"], 20 if target == code else None)
+            self.assertFalse(live.eligible(dict(row, score=21), NOW, "Geldpolitik", code)[0])
+
     def test_40_factor_gate_uses_values_not_reported_coverage(self):
         records={factor:live.build_record(factor,20,{'value':1.8,'policy_rate':3.6,'yield_2y':3.6,'date':'2026-09-04'},'FRESH',NOW.isoformat()) for factor in live.FACTORS}
+        records["Geldpolitik"]["observation"].update(
+            frequency="daily", unit="percent per annum",
+            source="Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)",
+            source_url="https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A")
         # September HICP is not published at this fixture's September 7 clock.
         records['Inflation'] = live.build_record('Inflation', 20,
             {'value': 1.8, 'date': '2026-08-31'}, 'FRESH', NOW.isoformat())
@@ -2579,12 +2604,14 @@ class PolicyDeadlineCollectorTests(unittest.TestCase):
 
     def collect_policy(self, existing_due=None):
         from types import SimpleNamespace
-        observation = {'policy_rate': 2.25, 'yield_2y': 2.0, 'date': '2026-09-15', 'source': 'ECB'}
+        observation = {'policy_rate': 2.25, 'yield_2y': 2.0, 'date': '2026-09-15',
+            'source': 'Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)',
+            'source_url': 'https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A'}
         if existing_due:
             observation['next_due_at'] = existing_due
         app = SimpleNamespace(get_verified_policy_rate=lambda c: self.policy,
             policy_rate_is_usable=self.p['policy_rate_is_usable'], FRED_KEY=None,
-            compute_currency_details=lambda *a, **k: {'Geldpolitik': 20,
+            compute_currency_details=lambda *a, **k: {'Geldpolitik': -1.75 / 3 * 50,
                 '_observations': {'Geldpolitik': observation}, '_freshness': {'Geldpolitik': 'FRESH'}})
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'live.json'
@@ -2672,7 +2699,7 @@ class PolicyProofAgeCollectorTests(unittest.TestCase):
         self.assertEqual(record['validation'], 'VALID')
         self.assertEqual(record['next_due_at'], due.isoformat())
         self.assertEqual(record['observation']['policy_verified_at'], self.verified.isoformat())
-        self.assertEqual(record['score'], 20)
+        self.assertEqual(record['score'], -1.75 / 3 * 50)
         self.assertEqual(record['observation']['yield_2y'], 2.0)
         self.assertTrue(record['observation']['needs_hourly_check'])
         for minutes, expected in [(59, True), (60, False), (61, False)]:

@@ -563,6 +563,14 @@ def eligible(record, now=None, factor=None, currency=None):
     rights_hold = publication_hold(currency, factor)
     if rights_hold:
         return False, rights_hold
+    # Recheck identified daily contracts in direct batches, including cross-currency copies.
+    if (factor == "Geldpolitik" and currency is not None
+            and (observation.get("frequency") == "daily" or observation.get("source_url")
+                 or any(observation.get("series_id") == code for _, code in _YIELD_SERIES.values()))):
+        if not _verified_2y(currency, observation):
+            return False, "Zweijahresrendite passt nicht zum belegten Währungsvertrag"
+        if not _monetary_score_matches(record):
+            return False, "Geldpolitik-Score widerspricht Leitzins und Zweijahresrendite"
     values = ("policy_rate", "yield_2y") if factor == "Geldpolitik" else ("value",)
     if any(number(observation.get(key)) is None for key in values):
         return False, "Ungültiger Beobachtungswert"

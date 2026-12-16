@@ -247,10 +247,14 @@ can revise both the data and the schedule.
   and annual changes because the rounded indices can give different results.
   Contains public sector information licensed under the
   [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
-  The offline importer checks a supplied ONS workbook, its release month,
-  product identifiers, disclosure markers and rounding bounds. There are no
-  automatic UK PPI downloads. [ONS bot rules](https://www.ons.gov.uk/help/fair-use-policy)
-  require an appropriate non-personal contact before enabling those.
+  The collector verifies both release dates in the listing and workbook,
+  the licence, file path, series identifiers, provisional status and
+  rounding bounds. Two fixed-origin GETs at most per monthly check.
+  The [ONS contact policy](https://www.ons.gov.uk/help/fair-use-policy)
+  is addressed through a public project page and the existing GitHub
+  Issues channel. The request sends a fixed application identifier with
+  the page URL. It uses no account name, email, cookies or API credentials.
+  Stop collection if that contact route becomes unavailable.
   [Calendar](https://www.ons.gov.uk/releasecalendar?keywords=producer&release-type=type-upcoming&page=1&limit=50).
 - Switzerland. Bundesamt für Statistik (BFS), Produzenten- und Importpreisindex,
   Produzentenpreisindex (PPI), Detailergebnisse. [November 2026](https://statistik.admin.ch/de/asset/37092251),
@@ -262,7 +266,7 @@ can revise both the data and the schedule.
   the German press table. Changed definitions require review.
   [Calendar](https://statistik.admin.ch/de/aktuell/agenda?title=Produzenten-+und+Importpreisindex).
 
-US and Swiss PPI checks use the existing collection workflow. A reservation
+US, UK and Swiss PPI checks use the existing collection workflow. A reservation
 must be pushed before the first network call. There is one attempt per new
 month, no earlier than 15 minutes after the scheduled publication. If the
 attempt fails or is interrupted, investigate the reserved period before

@@ -12,7 +12,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from zipfile import ZipFile
 
-from ppi_international import BFS, CH_PACKAGES, DATA, FILES, SERIES, read, rows_for, window
+from ppi_international import ONS, OGL, BFS, CH_PACKAGES, DATA, FILES, SERIES, read, rows_for, window
 from ppi_us import BLS_API, BLS_SERIES_IDS, research_snapshot
 
 REPORT = "https://www.bls.gov/news.release/ppi.htm"
@@ -22,6 +22,8 @@ CH_EXCLUSION = ("2) Total ohne Rohstoffe sowie rohstoffnahe und schwankungsinten
 MONTHS = "Jan. Feb. März April Mai Juni Juli Aug. Sept. Okt. Nov. Dez.".split()
 MONTH_NAMES = "Januar Februar März April Mai Juni Juli August September Oktober November Dezember".split()
 ATTEMPTS = "ppi_attempts.json"
+CONTACT = "https://forex-dashboard-kmqlvrxygvgvsvygpzqed6.streamlit.app/?embed=true&fx_contact=ppi"
+UK_MONTHS = "January February March April May June July August September October November December".split()
 
 
 def require(condition):
@@ -70,12 +72,38 @@ def us_prices(payload, report, stamp):
     return snapshot
 
 
+def uk_asset(page, stamp):
+    """Match the ONS licence, dated listing and exact path. Never follow a supplied URL."""
+    from bs4 import BeautifulSoup
+    period, start, end = window("GBP", stamp)
+    year, m = map(int, period.split("-"))
+    month = UK_MONTHS[m-1].lower()
+    soup = BeautifulSoup(page, "html.parser")
+    meta = [node.parent.get_text(" ", strip=True) for node in soup.select(".meta__term")]
+    for title, day in (("Release date:", start), ("Next release:", end)):
+        value = one(x for x in meta if x.startswith(title))
+        require(value == f"{title} {day.day} {UK_MONTHS[day.month-1]} {day.year}")
+    links = soup.select("a[href]")
+    require(any(a["href"] in (OGL, OGL.replace("https:", "http:"))
+                and a.get_text(" ", strip=True) == "Open Government Licence v3.0" for a in links))
+    origin = "https://www.ons.gov.uk"
+    path = ("/file?uri=" + ONS.removeprefix(origin) + f"/december2008to{month}{year}/"
+            f"ppistatistics{month[:3]}{year}.xlsx")
+    listings = [a["href"] for a in links if a["href"].startswith("/file?uri=" + ONS.removeprefix(origin) + "/")]
+    require(listings and listings[0] == path and listings.count(path) == 1)
+    return origin + path
+
+
 def uk_prices(blob, stamp):
-    """Offline import of an operator-supplied ONS bulletin. No ONS network requests."""
-    period, _, _ = window("GBP", stamp)
+    """Verify both national series in the same ONS bulletin."""
+    period, start, end = window("GBP", stamp)
     result = dict(period=period, retrieved_at=stamp.isoformat(), license="OGL-3.0")
     doc = workbook(blob)
     try:
+        cover = list(doc["Cover sheet"].values)
+        for label, day in (("Released:", start), ("Next release:", end)):
+            date = one(r[1] for r in cover if r[0] == label)
+            require(isinstance(date, datetime) and date.date() == day.date())
         labels = list(doc["Description"].values)
         rows = list(doc["Index"].values)
         require(rows[0][:9] == ("Bulletin Period", "Data Period", "CDID", "Index Value",
@@ -184,7 +212,12 @@ def request(url, *, post=False, limit=4_000_000):
     import requests
     with requests.Session() as session:
         session.trust_env = False
-        session.headers["User-Agent"] = "FXMacroResearch/1.0"
+        session.headers.clear()
+        agent = "FXMacroResearch/1.0"
+        if url.startswith("https://www.ons.gov.uk/"):
+            require(not post)
+            agent += f" (FX Dashboard +{CONTACT})"
+        session.headers["User-Agent"] = agent
         with session.request("POST" if post else "GET", url, stream=True,
                              json={"seriesid": list(BLS_SERIES_IDS)} if post else None,
                              timeout=(5, 15), allow_redirects=False) as response:
@@ -200,6 +233,9 @@ def collect(currency, stamp, fetch=request):
     if currency == "USD":
         payload = json.loads(fetch(BLS_API, post=True))
         return us_prices(payload, fetch(REPORT), stamp)
+    if currency == "GBP":
+        url = uk_asset(fetch(ONS, limit=1_000_000), stamp)
+        return uk_prices(fetch(url, limit=8_000_000), stamp)
     require(currency == "CHF")
     _, start, _ = window("CHF", stamp)
     url = BFS + "packages/" + CH_PACKAGES[start.date().isoformat()] + "/assets/de"
@@ -227,7 +263,7 @@ def save(path, obj):
 
 def ledger(folder):
     attempts = read(folder / ATTEMPTS)
-    require(type(attempts) is dict and set(attempts) == {"USD", "CHF"})
+    require(type(attempts) is dict and set(attempts) == set(FILES))
     for key, entry in attempts.items():
         require(set(entry) == {"period", "started_at"})
         start = datetime.fromisoformat(entry["started_at"])
@@ -277,7 +313,7 @@ def main():
         return
     require(len(sys.argv) >= 3 and sys.argv[1] == "refresh")
     currencies = sys.argv[2:]
-    require(len(set(currencies)) == len(currencies) and set(currencies) <= {"USD", "CHF"})
+    require(len(set(currencies)) == len(currencies) and set(currencies) <= set(FILES))
     success = True
     for currency in currencies:
         try:
