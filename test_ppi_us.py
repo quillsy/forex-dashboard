@@ -174,5 +174,143 @@ class ResearchDisplayTests(unittest.TestCase):
             research_snapshot(payload, datetime.fromisoformat("2026-12-16T13:30:00+00:00"))
 
 
+
+class NationalPpiTests(unittest.TestCase):
+    def setUp(self):
+        import collect_ppi as collect
+        from datetime import datetime
+        self.c = collect
+        self.now = datetime.fromisoformat("2026-12-16T01:00:00+00:00")
+
+    def snapshot(self, currency):
+        swiss = currency == "CHF"
+        snap = dict(period="2026-11" if swiss else "2026-10", retrieved_at=self.now.isoformat(),
+                    license="OPEN-BY" if swiss else "OGL-3.0")
+        if swiss:
+            snap["package"] = "2026-0258"
+        for k, sid in zip(("headline", "core"), self.c.SERIES[currency]):
+            snap[k] = dict(series=sid, preliminary=not swiss, mom_pct=0.1, yoy_pct=-1.2)
+        return snap
+
+    def test_expiry_including_daylight_saving(self):
+        from datetime import datetime, timedelta
+        for code, date in (("GBP", "2026-12-16T07:00:00+00:00"), ("CHF", "2027-01-19T07:30:00+00:00")):
+            due = datetime.fromisoformat(date)
+            rows = self.c.rows_for(code, self.snapshot(code), due - timedelta(seconds=1))
+            self.assertEqual(len(rows), 2)
+            self.assertIn("Lizenz", rows[1])
+            self.assertFalse(self.c.rows_for(code, self.snapshot(code), due))
+        now = datetime.fromisoformat("2027-05-01T10:00:00+00:00")
+        self.assertEqual(self.c.window("GBP", now)[1].utcoffset(), timedelta(hours=1))
+        self.assertEqual(self.c.window("CHF", now)[1].utcoffset(), timedelta(hours=2))
+        self.assertIsNone(self.c.window("CHF", now.replace(year=2028)))
+
+    def test_series_licence_and_dates(self):
+        for code in ("GBP", "CHF"):
+            snap = self.snapshot(code)
+            self.assertEqual(len(self.c.rows_for(code, snap, self.now)), 2)
+            for k, v in (("license", ""), ("retrieved_at", None), ("retrieved_at", "2027-01-01T00:00:00Z"),
+                         ("period", "2026-09"), ("core", snap["headline"]), ("headline", {})):
+                self.assertFalse(self.c.rows_for(code, dict(snap, **{k:v}), self.now))
+            for k,v in (("series","9303_2"), ("preliminary",1), ("mom_pct",True), ("yoy_pct",float("nan")),
+                        ("mom_pct",1.01), ("yoy_pct",101)):
+                bad = dict(snap, core=dict(snap["core"], **{k:v}))
+                self.assertFalse(self.c.rows_for(code, bad, self.now))
+        self.assertFalse(self.c.rows_for("CHF", dict(snap, package="other"), self.now))
+
+    def test_wrong_licence_or_link_stops_before_asset_download(self):
+        import json
+        items = []
+        for is_sheet, ext in ((True, "xlsx"), (False, "pdf")):
+            a = len(items)+1
+            items.append(dict(ids=dict(gnp="2026-0258", damId=a),
+                description=dict(titles=dict(main=self.c.CH_TITLE if is_sheet else "Produzenten- und Importpreisindex Bericht"),
+                    bibliography=dict(period=("1.5.2003" if is_sheet else "1.11.2026")+"-30.11.2026"),
+                    categorization=dict(termsOfUse=[dict(id=900004, code="OPEN-BY")], copyrights=[dict(level=1, code="BFS")])),
+                bfs=dict(embargo="2026-12-15T07:30:00Z", provisional=False, lifecycleGroup="CURRENT",
+                         articleModel=dict(code="TABL" if is_sheet else "MM")),
+                links=[dict(rel="master", format=ext, href=self.c.BFS+f"assets/{a}/master")]))
+        doc = json.dumps(dict(total=2,data=items))
+        self.assertEqual(len(self.c.swiss_assets(json.loads(doc),self.now)),2)
+        for old,new in (("OPEN-BY","restricted"),("900004","900005"),("2026-0258","2026-0257"),
+                        ("CURRENT","NON_CURRENT"),("assets/2","assets/3"),("07:30","08:30")):
+            calls = []
+            def fake(url):
+                calls.append(url)
+                return doc.replace(old,new).encode()
+            with self.assertRaises(ValueError):
+                self.c.collect("CHF",self.now,fake)
+            self.assertEqual(len(calls),1)
+
+    def test_ons_workbook_uses_published_rates_and_rejects_conflicts(self):
+        import io
+        import openpyxl
+        doc = openpyxl.Workbook()
+        desc = doc.active
+        desc.title = "Description"
+        table = doc.create_sheet("Index")
+        table.append(["Bulletin Period","Data Period","CDID","Index Value","Inflation Rate (1-month)",
+                      "Inflation Rate (12-month)","Provisional Marker","Revision Marker","Publication Marker"])
+        for sid,cd,sector in (("GB7S",6150333333,"C"), ("GBBV",6150333390,"C_XC10TC12_XC19")):
+            desc.append([sid,cd,sector,"Headline - Output"])
+            for p,x in (("2025-10",100),("2026-09",100),("2026-10",100.5)):
+                table.append(["2026-10",p,sid,x,0.4,0.5,"P",None,None])
+        def parse():
+            buffer = io.BytesIO()
+            doc.save(buffer)
+            return self.c.uk_prices(buffer.getvalue(),self.now)
+        self.assertEqual(parse()["core"]["mom_pct"],0.4)
+        for cell, value in (("E7",0.9),("I7","C"),("G7",None),("A7","2026-09"),("B6","2026-10")):
+            original = table[cell].value
+            table[cell].value = value
+            with self.assertRaises(ValueError):
+                parse()
+            table[cell].value = original
+        desc["D2"]="Headline - Input"
+        with self.assertRaises(ValueError):
+            parse()
+
+    def test_monthly_attempt_is_reserved_once_and_failure_preserves_rates(self):
+        from tempfile import TemporaryDirectory
+        from datetime import datetime, timedelta
+        from pathlib import Path
+        c = self.c
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            for code in ("USD","CHF"):
+                c.save(folder/c.FILES[code],dict(period="2026-11"))
+            c.save(folder/c.ATTEMPTS,{k:dict(period="2026-11",started_at=self.now.isoformat()) for k in ("USD","CHF")})
+            at = datetime.fromisoformat("2027-01-14T13:45:00+00:00")
+            self.assertFalse(c.reserve(folder,at-timedelta(seconds=1)))
+            self.assertEqual(c.reserve(folder,at),["USD"])
+            def fail(*args,**kw):
+                raise TimeoutError
+            with self.assertRaises(TimeoutError):
+                c.refresh(folder,"USD",at,fail)
+            self.assertEqual(c.read(folder/c.FILES["USD"]),dict(period="2026-11"))
+            self.assertFalse(c.reserve(folder,at+timedelta(days=1)))
+            with self.assertRaises(ValueError):
+                c.refresh(folder,"USD",at+timedelta(days=1),fail)
+            self.assertEqual(c.reserve(folder,at+timedelta(days=5)),["CHF"])
+
+    def test_bls_report_conflict_blocks_entire_pair(self):
+        from datetime import datetime
+        now = datetime.fromisoformat("2027-02-13T14:00:00+00:00")
+        payload = _payload()
+        for series in payload["Results"]["series"]:
+            for row in series["data"]:
+                row["year"] = str(int(row["year"])+1)
+        html = ('<table><caption>Table 1. Prices [January 2027]</caption>'
+                '<tr><th>Unadjusted 12-month percent change</th><th>Seasonally adjusted 1-month percent change</th></tr>')
+        for code, annual, monthly in (("4","5.7","0.5"),("49104","-1.3","-0.2")):
+            cells = ("Title","FD",code,"",annual,"","","","",monthly)
+            html += "<tr>"+"".join("<td>"+x+"</td>" for x in cells)+"</tr>"
+        html += "</table>"
+        self.assertEqual(self.c.us_prices(payload,html,now)["core"]["mom_pct"],-0.2)
+        for k,v in (("49104","49116"),("5.7","5.6"),("January","February"),("Unadjusted","Other")):
+            with self.assertRaises(ValueError):
+                self.c.us_prices(payload,html.replace(k,v),now)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -150,3 +150,23 @@ jobs:
             git commit -m "Auto-update: G8 live data [skip ci]"
             git push
           fi
+
+      - name: Refresh licensed producer prices after a new scheduled release
+        if: steps.provider_reservation.outcome == 'success'
+        run: |
+          due=$(python -B collect_ppi.py reserve)
+          if [ -z "$due" ]; then exit 0; fi
+          git diff --cached --quiet || exit 1
+          python -B publication_guard.py research_data/ppi_attempts.json
+          git add -- research_data/ppi_attempts.json
+          git commit -m "Reserve monthly PPI check [skip ci]"
+          git push
+          status=0
+          python -B collect_ppi.py refresh $due || status=1
+          python -B publication_guard.py research_data/us_ppi.json research_data/ch_ppi.json
+          git add -- research_data/us_ppi.json research_data/ch_ppi.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Refresh verified producer price changes [skip ci]"
+            git push
+          fi
+          exit "$status"

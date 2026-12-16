@@ -7195,7 +7195,10 @@ if not getattr(st, "_mock_mode", False):
                    "Neuseeland veröffentlicht Quartalswerte. Die Bezugszeiträume können abweichen.")
         render_table(st, live_data.inflation_table(factor_rows), title='Inflation', key="fx_table_inflation")
         from ppi_us import render_us_ppi
-        render_us_ppi(st, live_data.now_utc())
+        from ppi_international import render_national_ppi
+        ppi_now = live_data.now_utc()
+        render_us_ppi(st, ppi_now)
+        render_national_ppi(st, ppi_now)
 
     # ----------------- TAB 5: LABOUR MARKET -----------------
     with tab5, st.container():

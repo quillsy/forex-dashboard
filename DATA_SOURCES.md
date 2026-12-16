@@ -221,11 +221,51 @@ unadjusted indexes. Both use exact calendar comparisons, with rounding to
 one decimal place. Revisions and small differences from published changes
 are possible.
 
-The offline reader accepts a [BLS v1 response](https://www.bls.gov/developers/api_signature.htm).
-The app only reads the derived, separately reviewed research snapshot. There
-is no scheduled PPI fetch. The rates disappear at the next scheduled release
+The existing collector requests the four series in one [BLS v1 call](https://www.bls.gov/developers/api_signature.htm)
+when a new month is due. It checks all four derived changes against FD 4 and
+FD 49104 in [Table 1](https://www.bls.gov/news.release/ppi.htm) for the same
+month before publication. The app reads only the resulting changes, series
+identifiers, preliminary status, retrieval time and public source.
+The rates disappear at the next scheduled release
 and outside the verified calendar. Missing series, missing comparison months
 and mismatched periods cannot contribute values to the panel. No PPI data
 enter CORE. [BLS API terms](https://www.bls.gov/developers/termsOfService.htm)
 apply. BLS.gov cannot vouch for the data or analyses derived from these data
 after the data have been retrieved from BLS.gov.
+
+
+### National producer price measures
+
+The Inflation tab includes separate UK and Swiss panels. These series are for
+context only. Each panel requires two complete observations from the same
+release. The checked calendars end at the last confirmed boundary. Sources
+can revise both the data and the schedule.
+
+- UK. [Office for National Statistics, Producer price inflation statistics](https://www.ons.gov.uk/economy/inflationandpriceindices/datasets/producerpriceinflationstatistics).
+  GB7S and GBBV are domestic manufacturing output prices. GBBV excludes
+  food, beverages, tobacco and petroleum products. Use the published monthly
+  and annual changes because the rounded indices can give different results.
+  Contains public sector information licensed under the
+  [Open Government Licence v3.0](https://www.nationalarchives.gov.uk/doc/open-government-licence/version/3/).
+  The offline importer checks a supplied ONS workbook, its release month,
+  product identifiers, disclosure markers and rounding bounds. There are no
+  automatic UK PPI downloads. [ONS bot rules](https://www.ons.gov.uk/help/fair-use-policy)
+  require an appropriate non-personal contact before enabling those.
+  [Calendar](https://www.ons.gov.uk/releasecalendar?keywords=producer&release-type=type-upcoming&page=1&limit=50).
+- Switzerland. Bundesamt für Statistik (BFS), Produzenten- und Importpreisindex,
+  Produzentenpreisindex (PPI), Detailergebnisse. [November 2026](https://statistik.admin.ch/de/asset/37092251),
+  [OPEN-BY](https://opendata.swiss/de/terms-of-use#terms_by).
+  The national core series 9301_2 excludes raw materials and certain volatile
+  products. It retains some food and energy. The collector verifies OPEN-BY
+  on both the workbook and release, the dated package, 2025 base, weight,
+  precise exclusion note and both monthly and annual calculations against
+  the German press table. Changed definitions require review.
+  [Calendar](https://statistik.admin.ch/de/aktuell/agenda?title=Produzenten-+und+Importpreisindex).
+
+US and Swiss PPI checks use the existing collection workflow. A reservation
+must be pushed before the first network call. There is one attempt per new
+month, no earlier than 15 minutes after the scheduled publication. If the
+attempt fails or is interrupted, investigate the reserved period before
+considering another attempt. The previous snapshot remains untouched and
+expires on schedule. No provider response bodies enter the repository.
+The access dates are recorded in each snapshot and displayed in Berlin time.
