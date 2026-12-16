@@ -192,6 +192,20 @@ class NationalPpiTests(unittest.TestCase):
             snap[k] = dict(series=sid, preliminary=not swiss, mom_pct=0.1, yoy_pct=-1.2)
         return snap
 
+    def test_contact_uses_only_public_numeric_project_link(self):
+        import re
+        from unittest.mock import Mock
+        from ppi_international import render_contact
+        ui = Mock()
+        render_contact(ui)
+        body = " ".join(call.args[0] for call in ui.mock_calls)
+        self.assertIn("FXMacroResearch/1.0", body)
+        self.assertIn("New issue", body)
+        self.assertIn("Issues are public", body)
+        self.assertNotIn("@", body)
+        self.assertEqual(len(re.findall(r"https?://", body)), 1)
+        self.assertRegex(body, r"\(https://api[.]github[.]com/repositories/[0-9]+\)")
+
     def test_expiry_including_daylight_saving(self):
         from datetime import datetime, timedelta
         for code, date in (("GBP", "2026-12-16T07:00:00+00:00"), ("CHF", "2027-01-19T07:30:00+00:00")):

@@ -38,6 +38,13 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+# Public contact for the ONS collector. Keep this view independent of market data.
+if (os.environ.get("FX_COLLECTOR") != "1" and not getattr(st, "_mock_mode", False)
+        and st.query_params.get("fx_contact") == "ppi"):
+    from ppi_international import render_contact
+    render_contact(st)
+    st.stop()
+
 # ----------------- AUTOMATED VERIFIED G8 POLICY RATE ENGINE -----------------
 import json
 
