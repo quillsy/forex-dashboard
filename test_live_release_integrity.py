@@ -433,6 +433,22 @@ class YieldDateTests(unittest.TestCase):
             live.collect(app, path)
         return live.load(path)["currencies"][currency]["Geldpolitik"]
 
+    def test_stored_expiry_cannot_outlive_the_observed_yield_day(self):
+        for currency in ("EUR", "USD", "JPY"):
+            with self.subTest(currency=currency), tempfile.TemporaryDirectory() as tmp:
+                row = self.collect(Path(tmp) / "live.json", "2026-11-27", currency)
+                self.assertTrue(live.eligible(row, NOW, "Geldpolitik", currency)[0])
+                for day in ("2026-10-16", "2026-11-13", "2026-12-01"):
+                    stale = copy.deepcopy(row)
+                    stale["observation"]["date"] = day
+                    self.assertFalse(live.eligible(stale, NOW, "Geldpolitik", currency)[0])
+                    data = {"completed_at": NOW.isoformat(), "currencies": {currency: {"Geldpolitik": stale}}}
+                    self.assertIsNone(live.details(currency, NOW, data)["Geldpolitik"])
+                # Same trading day as the proof, but the cached check predates it.
+                row["checked_at"] = "2026-11-26T23:59:59+00:00"
+                row["observation"]["needs_hourly_check"] = False
+                self.assertFalse(live.eligible(row, NOW, "Geldpolitik", currency)[0])
+
     def test_older_yield_cannot_replace_known_day_even_after_failed_run(self):
         for currency in ("EUR", "USD", "JPY"):
             with self.subTest(currency=currency), tempfile.TemporaryDirectory() as tmp:

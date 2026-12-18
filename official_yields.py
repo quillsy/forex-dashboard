@@ -196,6 +196,47 @@ def _textview_curve(labels, cells):
     return fields
 
 
+def _textview_rows(rows, header_at, index):
+    """Keep the Date through 2 Yr prefix positional, including the header."""
+    # A legacy table can have a grouping row above its column labels.
+    if any(row.select_one('[rowspan]') for row in rows[:header_at]):
+        raise ValueError('TREASURY_TABLE_ROW_INVALID')
+    simple = True
+    body = []
+    occupied = [0] * len(rows)
+    for pos in range(header_at, len(rows)):
+        cells = rows[pos].find_all(['th', 'td'], recursive=False)
+        if not cells:
+            continue
+        # A span here can put another maturity at the raw 2 Yr index even
+        # when the number of cells still matches. Check every source row.
+        if len(cells) <= index or any(cell.has_attr('colspan') or cell.has_attr('rowspan')
+                                      for cell in cells[:index + 1]):
+            raise ValueError('TREASURY_TABLE_ROW_INVALID')
+        # Spans strictly to the right cannot shift 2 Yr. Account for them
+        # when a row has fewer physical cells, but omit optional tenors.
+        width = len(cells) + occupied[pos]
+        for cell in cells[index + 1:]:
+            if not (cell.has_attr('colspan') or cell.has_attr('rowspan')):
+                continue
+            simple = False
+            cols, height = cell.get('colspan', '1'), cell.get('rowspan', '1')
+            if not all(re.fullmatch(r'[1-9][0-9]{0,2}', value) for value in (cols, height)):
+                raise ValueError('TREASURY_TABLE_ROW_INVALID')
+            width += int(cols) - 1
+            for other in range(pos + 1, min(pos + int(height), len(rows))):
+                if rows[other].parent is not rows[pos].parent:
+                    break
+                occupied[other] += int(cols)
+        if pos == header_at:
+            count, header_width = len(cells), width
+        elif len(cells) != count and width != header_width:
+            raise ValueError('TREASURY_TABLE_ROW_INVALID')
+        else:
+            body.append(cells)
+    return body, simple
+
+
 def parse_treasury_textview_2y(html_text, target_date, month, now=None):
     """Anchor on the official nominal par-CMT table's exact 2 Yr column.
 
@@ -235,14 +276,8 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
     index = labels.index('2 Yr')
     observations = {}
     curve_rows = {}
-    # Merged cells make optional tenor positions ambiguous.
-    simple_layout = not any(row.select_one('[colspan], [rowspan]') for row in rows[header_at:])
-    for row in rows[header_at + 1:]:
-        cells = row.find_all(['th', 'td'], recursive=False)
-        if not cells:
-            continue
-        if len(cells) != len(labels):
-            raise ValueError('TREASURY_TABLE_ROW_INVALID')
+    body, simple_layout = _textview_rows(rows, header_at, index)
+    for cells in body:
         raw_date = cells[0].get_text(' ', strip=True)
         if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', raw_date):
             raise ValueError('TREASURY_DATE_INVALID')

@@ -387,6 +387,30 @@ class FreeSources(unittest.TestCase):
             self.assertIsNone(self.n['get_yield_details']('CAD'))
         self.n['requests'].get.assert_not_called()
 
+    @patch("source_contracts.publication_hold", return_value=None)
+    def test_offline_cad_detail_keeps_observation_day_and_series_without_history(self, _mock_hold):
+        # Exercise the adapter only against offline fixtures, including a weekend.
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2025, 9, 7, 12, tzinfo=tz)
+
+        self.n["datetime"] = Clock
+        series = "BD.CDN.2YR.DQ.YLD"
+        source = f"Bank of Canada (2Y benchmark; {series})"
+        details = {series: {"label": "Benchmark bond yield: 2 year"}}
+        def response(items):
+            payload = dict(seriesDetail=details, observations=items)
+            return SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None)
+        get = self.n["requests"].get = Mock(side_effect=[
+            response([{"d": "2025-09-05", series: {"v": "2.00"}}]),
+            response([]), response([])])
+        row = self.n["get_yield_details"]("CAD")
+        self.assertEqual(row, dict(value=2., date="2025-09-05", series_id=series, source=source,
+                                   chg_1w=None, chg_1m=None, trend="N/A"))
+        self.assertEqual([call.kwargs["params"]["end_date"] for call in get.call_args_list],
+                         ["2025-09-07", "2025-08-29", "2025-08-06"])
+
     def test_private_gbond_cache_cannot_substitute_for_qualified_yields(self):
         # The archive reader is covered by test_eodhd_regressions. A cached
         # value is insufficient evidence to clear a public source restriction.

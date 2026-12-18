@@ -3823,36 +3823,42 @@ def normalized_freshness(status):
     return "UNAVAILABLE"
 
 
-def observation_freshness(reference, target_date, fresh_days, max_days, monthly=False):
+def observation_freshness(reference, target_date, fresh_days, max_days, monthly=False, *, with_period=False):
     """Missing/future references cannot certify current data.
 
     Monthly period labels use period end for age, without allowing a future
     reference month. PMI uses the existing monthly labour limits: 45/90 days.
     These are data-eligibility limits, not changes to CORE scoring weights.
+    With a required period, return (status, YYYY-MM) and never infer a month
+    from incomplete labels such as a year alone or a relative date.
     """
+    unavailable = ("UNAVAILABLE", None) if with_period else "UNAVAILABLE"
     try:
-        if reference is None or isinstance(reference, (int, float)):
-            return "UNAVAILABLE"
-        if isinstance(reference, str) and not reference.strip():
-            return "UNAVAILABLE"
+        if reference is None or isinstance(reference, (int, float, np.number, np.bool_)):
+            return unavailable
         if isinstance(reference, str):
+            if not reference.strip():
+                return unavailable
             parsed = None
-            for fmt in ("%b/%y", "%b/%Y", "%b %Y", "%Y-%m", "%m/%Y"):
+            for fmt in ("%b/%y", "%b/%Y", "%b %Y", "%Y-%m", "%m/%Y", "%Y-%m-%d"):
                 try:
                     parsed = datetime.strptime(reference.strip(), fmt)
                     break
                 except ValueError:
                     continue
+            if with_period and parsed is None:
+                return unavailable
             reference = parsed if parsed is not None else reference
         observed = pd.to_datetime(reference)
         target = pd.to_datetime(target_date)
-        if pd.isna(observed) or observed > target:
-            return "UNAVAILABLE"
+        if not isinstance(observed, pd.Timestamp) or not isinstance(target, pd.Timestamp) or observed > target:
+            return unavailable
         age_reference = observed + pd.offsets.MonthEnd(0) if monthly else observed
         age = max(0, (target - age_reference).days)
-        return "FRESH" if age <= fresh_days else "AGING" if age <= max_days else "STALE"
+        status = "FRESH" if age <= fresh_days else "AGING" if age <= max_days else "STALE"
+        return (status, observed.strftime("%Y-%m")) if with_period else status
     except (TypeError, ValueError, OverflowError):
-        return "UNAVAILABLE"
+        return unavailable
 
 
 def get_macro_observation_details(curr, category, target_date=None):
@@ -4027,17 +4033,52 @@ def get_gdp_yoy_value(curr: str, target_date=None):
     return get_macro_observation_details(curr, "GDP", target_date)["value"]
 
 
+def _pmi_observation(curr, target_date=None):
+    """Only score the two original indices together for one evidenced month."""
+    data = get_all_pmi_data(FRED_KEY, EODHD_KEY, target_date=target_date) or {}
+    row = dict(data.get(curr) or {})
+    target = target_date if target_date is not None else datetime.now()
+    periods = set()
+    statuses = []
+    for component in ("m", "s"):
+        field = f"{component}_last"
+        raw = row.get(field)
+        value = finite_number(raw) if np.isscalar(raw) and not np.iscomplexobj(raw) else None
+        status, period = observation_freshness(
+            row.get(f"{component}_ref"), target, 45, 90, monthly=True, with_period=True)
+        flag = f"{component}_freshness"
+        if flag in row and row[flag] != status:
+            status = "UNAVAILABLE"
+        row[flag] = status
+        row[field] = value if value is not None and 0 < value <= 100 else None
+        periods.add(period)
+        statuses.append(status)
+
+    if "date" in row:
+        _, period = observation_freshness(row["date"], target, 45, 90, monthly=True, with_period=True)
+        periods.add(period)
+    m, s = row["m_last"], row["s_last"]
+    status = "STALE" if "STALE" in statuses else "UNAVAILABLE"
+    mean = None
+    if (m is not None and s is not None and len(periods) == 1 and None not in periods
+            and all(flag in ("FRESH", "AGING") for flag in statuses)):
+        expected = "AGING" if "AGING" in statuses else "FRESH"
+        average = (m + s) / 2
+        supplied = finite_number(row.get("value", average))
+        if (row.get("freshness", expected) == expected and supplied is not None
+                and abs(supplied - average) <= 1e-10):
+            status, mean = expected, average
+    row["freshness"] = status
+    row["value"] = mean
+    return row
+
+
 def get_composite_pmi_score(curr: str, target_date=None):
     """Calculates the composite PMI score (Mfg + Svc average) for a given currency."""
     try:
-        all_pmi = get_all_pmi_data(FRED_KEY, EODHD_KEY, target_date)
-        if all_pmi and curr in all_pmi:
-            m_val = all_pmi[curr].get("m_last")
-            s_val = all_pmi[curr].get("s_last")
-            vals = [float(v) for v in [m_val, s_val] if v is not None]
-            if vals:
-                comp = sum(vals) / len(vals)
-                return float(comp), m_val, s_val, all_pmi[curr].get("m_src", "TE")
+        row = _pmi_observation(curr, target_date)
+        if row["value"] is not None:
+            return row["value"], row["m_last"], row["s_last"], row.get("m_src") or "N/A"
     except Exception:
         pass
     return None, None, None, "N/A"
@@ -4504,23 +4545,11 @@ def compute_currency_details(curr: str, target_date=None, include_context=True, 
 
     if 'PMI' in requested_factors:
         try:
-            pmi = (get_all_pmi_data(FRED_KEY, EODHD_KEY, target_date=dt_str) or {}).get(curr, {})
-            eligible = []
-            component_status = []
-            observations["PMI"] = dict(pmi)
-            for component in ("m", "s"):
-                value = finite_number(pmi.get(f"{component}_last"))
-                status = observation_freshness(pmi.get(f"{component}_ref"), dt_str, 45, 90, monthly=True)
-                observations["PMI"][f"{component}_freshness"] = status
-                if value is not None and 0 < value <= 100 and status in ("FRESH", "AGING"):
-                    eligible.append(value)
-                    component_status.append(status)
-            observations["PMI"]["value"] = float(np.mean(eligible)) if eligible else None
-            if eligible:
-                freshness["PMI"] = "AGING" if "AGING" in component_status else "FRESH"
-                scores["PMI"] = float(np.clip((observations["PMI"]["value"] - 50.0) / 10.0 * 100.0, -100.0, 100.0))
-            else:
-                freshness["PMI"] = "STALE" if any(observations["PMI"].get(f"{c}_freshness") == "STALE" for c in ("m", "s")) else "UNAVAILABLE"
+            pmi = _pmi_observation(curr, dt_str)
+            observations["PMI"] = pmi
+            freshness["PMI"] = pmi["freshness"]
+            if pmi["value"] is not None:
+                scores["PMI"] = float(np.clip((pmi["value"] - 50.0) / 10.0 * 100.0, -100.0, 100.0))
         except Exception:
             freshness["PMI"] = "UNAVAILABLE"
 

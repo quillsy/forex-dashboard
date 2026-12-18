@@ -12,7 +12,7 @@ from pathlib import Path
 from contextvars import ContextVar
 
 import requests as http
-from source_contracts import held_pmi_payload, publication_hold
+from source_contracts import held_factor_payload, publication_hold
 
 MODEL = "CORE_V2_8_2026_09"
 PATH = Path("live_core_data.json")
@@ -165,13 +165,17 @@ def _load_file(path):
         data = json.loads(Path(path).read_text())
         if not isinstance(data, dict) or data.get("model_version") != MODEL:
             return {}
-        # A local collector cache bypasses shared_snapshot validation. A held
-        # survey cannot be imported as eligible just by carrying a VALID flag.
+        # Local caches bypass shared bundle validation. Strip blocked values
+        # and untrusted text without discarding other, independent factors.
         currencies = data.get("currencies", {})
         for currency, records in currencies.items() if isinstance(currencies, dict) else ():
-            if isinstance(records, dict) and held_pmi_payload(currency, records.get("PMI")):
-                records["PMI"] = _blocked_record("PMI", publication_hold(currency, "PMI"),
-                                                 records["PMI"].get("last_attempt_at"))
+            if not isinstance(records, dict):
+                continue
+            for factor, row in records.items():
+                if held_factor_payload(currency, factor, row):
+                    attempted = timestamp(row.get("last_attempt_at"))
+                    records[factor] = _blocked_record(factor, publication_hold(currency, factor),
+                                                      attempted.isoformat() if attempted else None)
         return data
     except (OSError, ValueError):
         return {}
@@ -542,6 +546,11 @@ def eligible(record, now=None, factor=None, currency=None):
     now = now or now_utc()
     if not isinstance(record, dict):
         return False, "Daten fehlen oder sind nicht validiert"
+    # Also applies to unverified placeholders, before any cached reason
+    # or error detail is considered for display.
+    rights_hold = publication_hold(currency, factor if factor is not None else record.get("factor"))
+    if rights_hold:
+        return False, rights_hold
     if record.get("validation") != "VALID":
         # The generic privacy filter rejects "http" anywhere, including the
         # collector's fixed status label. Never echo provider text here.
@@ -559,12 +568,13 @@ def eligible(record, now=None, factor=None, currency=None):
     factor = factor if factor is not None else record.get("factor")
     if not isinstance(observation, dict) or factor not in FACTORS:
         return False, "Belegte Faktor-Beobachtung fehlt"
-    # Callers may pass an in-memory batch without going through _load_file.
-    rights_hold = publication_hold(currency, factor)
-    if rights_hold:
-        return False, rights_hold
     # Missing provenance must not turn a daily yield into an unchecked
     # legacy value, including in batches supplied directly to the reader.
+    if "treasury_comparison" in record:
+        return False, "Früherer Treasury-Vergleich ist keine aktuelle Beobachtung"
+    if "treasury_conflict" in record and (
+            factor != "Geldpolitik" or currency not in (None, "USD") or not _treasury_dispute(record, now)):
+        return False, "Widersprüchliche Treasury-Laufzeiten"
     if factor == "Geldpolitik" and currency is not None:
         if not _verified_2y(currency, observation):
             return False, "Zweijahresrendite passt nicht zum belegten Währungsvertrag"
@@ -686,6 +696,12 @@ def eligible(record, now=None, factor=None, currency=None):
     checked = timestamp(record.get("checked_at"))
     if checked is None or checked > now:
         return False, "Erfolgreiche Aktualitätsprüfung fehlt"
+    if factor == "Geldpolitik":
+        if reference > checked:
+            return False, "Handelstag liegt nach der Renditeprüfung"
+        # An expiry copied from another day cannot extend the 2Y contract.
+        if now - reference >= timedelta(days=15):
+            return False, "Altersgrenze der Zweijahresrendite überschritten"
     if currency == "GBP" and factor in ("Inflation", "GDP"):
         from official_ons import ons_live_release_metadata
         try:
@@ -1257,6 +1273,110 @@ def _protect_yield_day(currency, record, prior, checked_at):
     return record
 
 
+def _treasury_dispute(record, now):
+    """Validate a conflict marker. It holds a day and maturities, never quotes."""
+    marker = record.get("treasury_conflict")
+    if not isinstance(marker, dict) or set(marker) != {"date", "tenors"}:
+        return None
+    years = marker["tenors"]
+    if (not _yield_frontier("USD", marker["date"], now)
+            or not isinstance(years, list) or not years or len(years) > 3
+            or any(type(y) is not int or y not in (2, 5, 10) for y in years)
+            or years != sorted(set(years))):
+        return None
+    obs = record.get("observation")
+    if not isinstance(obs, dict):
+        return None
+    if record.get("validation") == "VALID":
+        if (2 in years or obs.get("date") != marker["date"] or not _verified_2y("USD", obs)
+                or any(f"yield_{y}y" in obs or f"yield_{y}y_id" in obs for y in years)):
+            return None
+    elif (record.get("score") is not None or obs
+          or record.get("release_frontier") != _yield_frontier("USD", marker["date"], now)):
+        return None
+    return marker
+
+
+def _treasury_comparison(obs):
+    """Compare only official same-day quotes, independently of policy checks."""
+    from official_yields import TREASURY_TEXTVIEW_URL, TREASURY_XML_URL
+    if not isinstance(obs, dict):
+        return None
+    urls = {TREASURY_XML_URL + "?data=daily_treasury_yield_curve": "XML",
+            TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve": "TextView"}
+    url = obs.get("source_url")
+    if (not isinstance(url, str) or url not in urls or number(obs.get("yield_2y")) is None
+            or not isinstance(obs.get("date"), str)):
+        return None
+    values = {"yield_2y": obs["yield_2y"], **_curve_projection("USD", obs)}
+    # Retain equality information across failed runs, never a fallback value.
+    return {"date": obs["date"], "format": urls[url],
+            **{key: hashlib.sha256(float(value).hex().encode()).hexdigest()
+               for key, value in values.items() if key in ("yield_2y", "yield_5y", "yield_10y")}}
+
+
+def _valid_treasury_comparison(record, now):
+    check = record.get("treasury_comparison")
+    if (not isinstance(check, dict) or set(check) - {"date", "format", "yield_2y", "yield_5y", "yield_10y"}
+            or check.get("format") not in ("XML", "TextView") or "yield_2y" not in check
+            or "treasury_conflict" in record or record.get("validation") == "VALID"
+            or record.get("score") is not None):
+        return False
+    floor = _yield_frontier("USD", check.get("date"), now)
+    return (floor is not None and record.get("release_frontier") == floor
+            and all(isinstance(check[key], str) and re.fullmatch(r"[a-f0-9]{64}", check[key])
+                    for key in check if key.startswith("yield_")))
+
+
+def _protect_treasury_quotes(record, prior, checked_at, incoming):
+    """A repeated fallback format is not an independent confirmation.
+
+    Keep a conflicting tenor off the dashboard for the disputed day. On a
+    failed fetch retain the day but never give the old quote a new deadline.
+    """
+    if not isinstance(prior, dict):
+        return record
+    now = timestamp(checked_at)
+    marker = _treasury_dispute(prior, now)
+    old = (prior["treasury_comparison"] if _valid_treasury_comparison(prior, now)
+           else _treasury_comparison(prior.get("observation")))
+    obs = record.get("observation")
+    verified = (record.get("validation") == "VALID" and isinstance(obs, dict)
+                and _verified_2y("USD", obs) and _monetary_score_matches(record))
+    if marker and verified and obs["date"] > marker["date"]:
+        return record
+    years = set(marker["tenors"]) if marker else set()
+    # The collector normally adds the unit only after the policy check passes.
+    quote = {"unit": "percent per annum", **incoming}
+    current = (_treasury_comparison(quote) if _verified_2y("USD", quote)
+               and _yield_frontier("USD", quote.get("date"), now) else None)
+    if old and current and old["date"] == current["date"] and old["format"] != current["format"]:
+        for year in (2, 5, 10):
+            key = f"yield_{year}y"
+            if key in old and key in current and old[key] != current[key]:
+                years.add(year)
+    if not years:
+        if old and not verified:
+            candidate = dict(record, treasury_comparison=old)
+            if _valid_treasury_comparison(candidate, now):
+                return candidate
+        return record
+    day = marker["date"] if marker else current["date"]
+    if 2 in years or not verified or obs["date"] != day:
+        reason = ("Amtliche Treasury-Ausgaben widersprechen sich für denselben Tag" if 2 in years
+                  else "Zweijahresrendite nicht bestätigt. Weitere Laufzeiten widersprüchlich.")
+        record = _blocked_record("Geldpolitik", reason, checked_at)
+        record["release_frontier"] = _yield_frontier("USD", day, now)
+    else:
+        for year in years:
+            obs.pop(f"yield_{year}y", None)
+            obs.pop(f"yield_{year}y_id", None)
+        if "yield_5y" not in obs and "yield_10y" not in obs:
+            obs.pop("curve_date", None)
+    record["treasury_conflict"] = {"date": day, "tenors": sorted(years)}
+    return record
+
+
 def collect(app, path=PATH):
     """One cold collector run; only individually qualified observations publish."""
     from source_contracts import validate_fred_metadata
@@ -1510,27 +1630,6 @@ def collect(app, path=PATH):
                     if contract is not True:
                         validation = "SOURCE_UNAVAILABLE" if contract is None and validation == "VALID" and number(raw.get(factor)) is not None else "UNVERIFIED"
                         reason = "Rendite-Metadatenquelle vorübergehend nicht erreichbar" if validation == "SOURCE_UNAVAILABLE" else "Rendite-Rohdaten oder Metadaten nicht bestätigt"
-                if currency == "USD" and source.startswith("US Treasury"):
-                    old = prior_records.get(factor)
-                    old_obs = old.get("observation", {}) if isinstance(old, dict) else {}
-                    official_urls = {
-                        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve",
-                        "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView?type=daily_treasury_yield_curve",
-                    }
-                    if (isinstance(old_obs, dict) and old_obs.get("source_url") in official_urls
-                            and observation.get("source_url") in official_urls
-                            and old_obs.get("source_url") != observation.get("source_url")
-                            and old_obs.get("date") == observation.get("date")
-                            and number(old_obs.get("yield_2y")) is not None
-                            and number(observation.get("yield_2y")) is not None):
-                        if number(old_obs["yield_2y"]) != number(observation["yield_2y"]):
-                            validation, reason = "UNVERIFIED", "Amtliche Treasury-Ausgaben widersprechen sich für denselben Tag"
-                        else:
-                            prior_curve = _curve_projection("USD", old_obs)
-                            for key in ("yield_5y", "yield_10y"):
-                                if key in prior_curve and observation.get(key) != prior_curve[key]:
-                                    observation.pop(key, None)
-                                    observation.pop(key + "_id", None)
                 # The cached policy proof keeps its own clock; a yield refresh cannot extend it.
                 policy = app.get_verified_policy_rate(currency)
                 proofs = policy.get("verification_evidence", [])
@@ -1573,6 +1672,8 @@ def collect(app, path=PATH):
                 previous.get("currencies", {}).get(currency, {}).get(factor), validation, reason)
             if factor == "Geldpolitik":
                 record = _protect_yield_day(currency, record, prior_records.get(factor), checked_at)
+                if currency == "USD":
+                    record = _protect_treasury_quotes(record, prior_records.get(factor), checked_at, observation)
             data["currencies"][currency][factor] = record
     # Snapshot validation recomputes every count at completed_at. Use one
     # instant even if a source deadline falls between two factor checks.
@@ -1695,6 +1796,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                     reason += f" · Prüfung spätestens am {cutoff:%d.%m.%Y um %H:%M:%S} Uhr (Berlin) fällig"
             rights_hold = publication_hold(currency, factor)
             if rights_hold:
+                valid, reason = False, rights_hold
                 record = _blocked_record(factor, rights_hold, record.get("last_attempt_at"))
             observation = record.get("observation", {})
             bls_embargo = (observation.get("bls_embargo_ends_at") or record.get("published_at")

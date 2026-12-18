@@ -17,6 +17,7 @@ import live_data
 
 FUNCTIONS = {
     'finite_number', 'normalized_freshness', 'observation_freshness',
+    '_pmi_observation', 'get_composite_pmi_score',
     'get_macro_observation_details', 'get_unemployment_value', 'get_gdp_yoy_value',
     'compute_currency_details', 'compute_currency_professional_score_and_regime',
     'compute_currency_professional_score_and_regime_custom', 'get_pair_signal_and_badge',
@@ -126,13 +127,57 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertEqual(self.score()[4]['_completeness'], 55)
         self.assertIsNotNone(self.score()[2])
 
-    def test_pmi_ignores_stale_missing_and_future_component_dates(self):
-        for bad_ref in ('2020-01-01', None, '2026-10-01'):
-            with self.subTest(reference=bad_ref):
-                self.core['get_all_pmi_data'] = lambda *args, **kwargs: {'USD': {'m_last': 90, 'm_ref': bad_ref, 's_last': 52, 's_ref': 'Aug/26'}}
-                self.assertEqual(self.score()[4]['PMI'], 20)
-        self.core['get_all_pmi_data'] = lambda *args, **kwargs: {'USD': {'m_last': 90, 'm_ref': '2020-01-01'}}
-        self.assertIsNone(self.score()[4]['PMI'])
+    def assert_pmi_rejected(self, row):
+        self.core['get_all_pmi_data'] = lambda *args, **kwargs: {'USD': row}
+        details = self.score()[4]
+        self.assertIsNone(details['PMI'])
+        self.assertIsNone(details['_observations']['PMI']['value'])
+        self.assertEqual(details['_missing'], ['PMI'])
+        self.assertEqual(details['_completeness'], 80)
+        self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-06'),
+                         (None, None, None, 'N/A'))
+
+    def test_pmi_requires_two_valid_indices(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        for field in ('m_last', 's_last'):
+            self.assert_pmi_rejected({k: v for k, v in pair.items() if k != field})
+            for value in (None, True, np.bool_(True), np.array(True), np.complex128(53 + 1j),
+                          np.nan, np.inf, -np.inf, -1, 0, 100.01, 'N/A'):
+                with self.subTest(field=field, value=value):
+                    self.assert_pmi_rejected({**pair, field: value})
+
+    def test_pmi_requires_consistent_evidenced_month_and_status(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        for field in ('m_ref', 's_ref'):
+            for ref in ('2020-01-01', None, '2026-10-01', 'Jul/26', '2026', 'today', '2026-08-32', pd.NaT):
+                with self.subTest(field=field, ref=ref):
+                    self.assert_pmi_rejected({**pair, field: ref})
+        for changes in ({'m_ref': 'Sep/26', 's_ref': '2026-09-07'},
+                        {'m_ref': 'May/26', 's_ref': '2026-05-01'},
+                        {'date': '2026-07-01'}, {'value': 48}, {'m_freshness': 'STALE'},
+                        {'s_freshness': 'UNAVAILABLE'}, {'freshness': 'FAILED'}):
+            with self.subTest(changes=changes):
+                self.assert_pmi_rejected({**pair, **changes})
+
+    def test_pmi_preserves_month_formats_equal_weight_and_age_limits(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        for ref in ('Aug/26', 'Aug/2026', 'Aug 2026', '2026-08', '08/2026', '2026-08-31',
+                    pd.Timestamp('2026-08-01')):
+            with self.subTest(ref=ref):
+                row = {**pair, 'm_ref': ref, 'm_last': 48, 's_last': 56}
+                self.core['get_all_pmi_data'] = lambda *args, **kwargs: {'USD': row}
+                details = self.score()[4]
+                self.assertEqual(details['PMI'], 20)
+                self.assertEqual(details['_completeness'], 100)
+                self.assertEqual(details['_freshness']['PMI'], 'FRESH')
+                self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-06'),
+                                 (52, 48, 56, 'N/A'))
+        row = {**pair, 'm_ref': 'Jun/26', 's_ref': '2026-06-30', 'm_last': 100}
+        self.core['get_all_pmi_data'] = lambda *args, **kwargs: {'USD': row}
+        self.assertEqual(self.score()[4]['_freshness']['PMI'], 'AGING')
+        self.assertEqual(self.score()[4]['PMI'], 100)
+        self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-28')[0], 77.5)
+        self.assertIsNone(self.core['get_composite_pmi_score']('USD', '2026-09-29')[0])
 
     def test_monthly_age_boundaries_and_badges(self):
         freshness = self.core['observation_freshness']

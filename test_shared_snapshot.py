@@ -182,6 +182,54 @@ class SharedSnapshotTests(unittest.TestCase):
     def refresh(self, client=None, now=NOW):
         return shared.refresh_shared_snapshot(now=now, root=self.root, client=client or Client())
 
+    def test_held_placeholders_keep_legacy_monthly_rows_and_separate_policy(self):
+        docs = fixture(NOW)
+        core, status, policies = (docs[name] for name in shared.FILES)
+        for currency, records in core['currencies'].items():
+            for factor in ('PMI', 'Geldpolitik'):
+                reason = live_data.publication_hold(currency, factor)
+                if reason:
+                    records[factor] = live_data._blocked_record(factor, reason, NOW.isoformat())
+        policies['CAD'].update(rate=2.5, verification_status='🟢 VERIFIED')
+        status['components']['policy_rates']['currencies']['CAD'] = '🟢 VERIFIED'
+        core['currencies']['CAD']['Inflation']['reason'] = 'Prüfung ausstehend'
+        self.assertEqual(shared._validate(docs, NOW), NOW)
+        legacy = core['currencies']['CHF']['PMI']
+        legacy.pop('factor')
+        legacy.update(reason='PMI: Survey-Identität und öffentliche Nutzungsrechte noch nicht bestätigt',
+                      last_attempt_at='2026-01-10T11:59:59.123Z',
+                      observation={'frequency': 'monthly', 'value': None, 'm_last': None})
+        original = copy.deepcopy(docs)
+        self.assertEqual(shared._validate(docs, NOW), NOW)
+        self.assertEqual(docs, original)
+
+    def test_held_placeholders_reject_values_or_untrusted_status_text(self):
+        pairs = [(currency, 'PMI') for currency in live_data.CURRENCIES] + [('CAD', 'Geldpolitik')]
+        for currency, factor in pairs:
+            numeric = 'yield_2y' if factor == 'Geldpolitik' else 'value'
+            changes = ({'reason': 'Freigabe erteilt 55.5'}, {'last_error': 'Freigabe erteilt'},
+                       {'freshness': 'Freigabe erteilt'}, {'factor': 'GDP'}, {'score': 0},
+                       {'last_attempt_at': 'invalid'}, {'last_attempt_at': '2026-01-10X11:59:59Z'},
+                       {'last_attempt_at': '2026-02-31T12:00:00Z'}, {'last_attempt_at': '2026-01-10T11:59:59'},
+                       {'observation': {numeric: 0}}, {'observation': {'source': 'fixture'}},
+                       {'observation': {'frequency': 'weekly'}})
+            for change in changes:
+                with self.subTest(currency=currency, factor=factor, field=next(iter(change))):
+                    docs = fixture(NOW)
+                    docs[shared.FILES[0]]['currencies'][currency][factor].update(change)
+                    with self.assertRaises(shared.Invalid):
+                        shared._validate(docs, NOW)
+
+    def test_held_payload_does_not_replace_previous_valid_generation(self):
+        self.assertEqual(self.refresh()['outcome'], 'UPDATED')
+        previous = shared.current_shared_directory(self.root)
+        self.assertIsNotNone(previous)
+        docs = fixture(NOW + timedelta(minutes=4))
+        docs[shared.FILES[0]]['currencies']['CAD']['Geldpolitik']['observation'] = {'yield_2y': 2.5}
+        result = self.refresh(Client(docs, 'b' * 40), NOW + timedelta(minutes=5))
+        self.assertEqual(result, {'outcome': 'UNAVAILABLE'})
+        self.assertEqual(shared.current_shared_directory(self.root), previous)
+
     def test_display_reuses_in_progress_reader_across_sessions(self):
         poll = shared._DisplayPoll()
         gate = threading.Event()
@@ -400,6 +448,27 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual([u for u, _ in client.calls], [shared.REF_URL] + ['https://raw.githubusercontent.com/fixture/forex-dashboard/' + COMMIT + '/' + n for n in shared.FILES])
         for _, kw in client.calls:
             self.assertFalse(kw['allow_redirects']); self.assertTrue(kw['stream']); self.assertTrue(kw['verify'])
+    def test_new_completion_cannot_forget_a_previous_treasury_conflict(self):
+        from test_live_data import treasury_fixture
+        before = fixture(NOW)
+        initial = before[shared.FILES[0]]['currencies']['USD']['Geldpolitik']
+        initial.update(treasury_conflict={'date': '2026-01-08', 'tenors': [2]},
+                       release_frontier=live_data._yield_frontier('USD', '2026-01-08', NOW))
+        self.assertEqual(self.refresh(Client(before))['outcome'], 'UPDATED')
+        for index, day in enumerate(('2026-01-08', '2026-01-07', '2026-01-09'), 1):
+            at = NOW + timedelta(minutes=6 * index)
+            docs = fixture(at)
+            core, status, policies = (docs[name] for name in shared.FILES)
+            core['currencies']['USD']['Geldpolitik'] = live_data.build_record(
+                'Geldpolitik', 100 / 3, treasury_fixture(day, 4., 4.), 'FRESH', at.isoformat())
+            core.update(status='PARTIAL', eligible_factors=1)
+            policies['USD']['rate'] = 4.
+            status['last_run_status'] = 'PARTIAL'
+            status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)
+            shared._validate(docs, at)
+            result = self.refresh(Client(docs, str(index) * 40), at)
+            self.assertEqual(result['outcome'], 'UPDATED' if index == 3 else 'UNAVAILABLE')
+
     def test_persistent_poll_and_sha_change_rollback(self):
         self.assertEqual(self.refresh()['outcome'], 'UPDATED')
         client = Client(); self.assertEqual(self.refresh(client, NOW + timedelta(seconds=299))['outcome'], 'THROTTLED'); self.assertEqual(client.calls, [])

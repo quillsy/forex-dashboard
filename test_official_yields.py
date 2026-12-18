@@ -402,11 +402,44 @@ Date,10Y,2Y,20Y,5Y
         result = parse_treasury_textview_2y(html, NOW, "202609", now=NOW)
         self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
                          (4.37, 4.20, 5.11))
-        merged = html.replace("<td>4.20", '<td colspan="2">4.20')
-        result = parse_treasury_textview_2y(merged, NOW, "202609", now=NOW)
-        self.assertNotIn("yield_5y", result)
-        self.assertNotIn("yield_10y", result)
-        self.assertEqual(result["value"], 4.37)
+        # A horizontal merge can leave the raw count intact while moving
+        # the 10Y value into the 2Y slot. Never fall back to the older row.
+        shifted = html.replace('<td>4.20</td><td>4.37</td><td>5.11</td>',
+                               '<td colspan="2">4.20</td><td>5.11</td><td>5.60</td>')
+        client = Mock()
+        client.get.side_effect = [requests.Timeout(), Mock(text=shifted)]
+        with self.assertRaises(ValueError):
+            fetch_treasury_2y(NOW, client=client, now=NOW)
+        self.assertEqual(client.get.call_count, 2)
+
+    def test_textview_rejects_spans_through_two_year_in_both_formats(self):
+        sortable = sortable_treasury_table()
+        legacy = treasury_textview_fixture(('Date', '1 Yr', '2 Yr', '5 Yr', '10 Yr'),
+            [('09/04/2026', '4.20', '4.37', '4.83', '5.11'),
+             ('09/03/2026', '4.21', '4.34', '4.81', '5.13')])
+        for html, header in ((sortable, '<th><button data-dfu-sort-key="2 Yr"'),
+                             (legacy, '<th scope="col">2 Yr')):
+            for kind in ('colspan', 'rowspan'):
+                for cell in (header, '<td>4.20', '<td>4.37', '<td>4.21'):
+                    merged = html.replace(cell, cell.replace('>', f' {kind}="2">', 1))
+                    with self.subTest(kind=kind, cell=cell), self.assertRaises(ValueError):
+                        parse_treasury_textview_2y(merged, NOW, '202609', now=NOW)
+        prior = legacy.replace('<thead>', '<thead><tr><th rowspan="3">Group</th></tr>')
+        with self.assertRaises(ValueError):
+            parse_treasury_textview_2y(prior, NOW, '202609', now=NOW)
+
+    def test_textview_preserves_two_year_when_only_later_cells_merge(self):
+        html = treasury_textview_fixture(('Date', '2 Yr', '5 Yr', '10 Yr'),
+            [('09/04/2026', '4.37', '4.83', '5.11'),
+             ('09/03/2026', '4.34', '4.81', '5.13')])
+        for merged in (html.replace('<td>4.83</td><td>5.11</td>', '<td colspan="2">N/A</td>'),
+                       html.replace('<td>4.83', '<td rowspan="2">4.83').replace('<td>4.81</td>', ''),
+                       html.replace('<td>5.11', '<td colspan="2">5.11')):
+            for day, expected in (('2026-09-04', 4.37), ('2026-09-03', 4.34)):
+                result = parse_treasury_textview_2y(merged, day, "202609", now=NOW)
+                self.assertEqual(result["value"], expected)
+                self.assertNotIn("yield_5y", result)
+                self.assertNotIn("yield_10y", result)
 
 
 if __name__ == '__main__':unittest.main()

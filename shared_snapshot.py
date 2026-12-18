@@ -25,7 +25,7 @@ FILES = ('live_core_data.json', 'data_collection_status.json', '.policy_rates_ca
 MAX_BYTES = 2 * 1024 * 1024
 POLL_SECONDS = 300
 SHA = re.compile(r'[0-9a-f]{40}')
-RECORD = set('factor score validation reason freshness checked_at last_attempt_at published_at next_due_at expires_at observation last_error release_frontier'.split())
+RECORD = set('factor score validation reason freshness checked_at last_attempt_at published_at next_due_at expires_at observation last_error release_frontier treasury_conflict treasury_comparison'.split())
 FRONTIER = set('source series_id date latest_date next_due_at next_due_precision'.split())
 FRONTIER_SERIES = {
     ('AUD', 'Arbeitsmarkt'): ('ABS', 'LF:M13.3.1599.20.AUS.M'),
@@ -180,7 +180,7 @@ def _validate_frontier(frontier, currency, factor, completed):
 
 def _validate(documents, now):
     import live_data
-    from source_contracts import held_pmi_payload
+    from source_contracts import held_factor_payload
     core, status, policies = [documents[name] for name in FILES]
     _keys(core, {'model_version', 'last_attempt_at', 'currencies', 'eligible_factors', 'status', 'completed_at',
                  'bls_pdf_attempts', 'bls_pdf_reservations', 'bls_api_attempts', 'bls_api_reservations',
@@ -203,15 +203,23 @@ def _validate(documents, now):
             _keys(record, RECORD, {'score', 'validation', 'observation', 'last_attempt_at'})
             if record['validation'] not in {'VALID', 'UNVERIFIED', 'SOURCE_UNAVAILABLE', 'FAILED'}:
                 raise Invalid()
-            _scalars(record, {'observation', 'release_frontier'})
+            _scalars(record, {'observation', 'release_frontier', 'treasury_conflict', 'treasury_comparison'})
+            if 'treasury_comparison' in record and (
+                    (currency, factor) != ('USD', 'Geldpolitik')
+                    or not live_data._valid_treasury_comparison(record, completed)):
+                raise Invalid()
+            if 'treasury_conflict' in record and (
+                    (currency, factor) != ('USD', 'Geldpolitik')
+                    or not live_data._treasury_dispute(record, completed)):
+                raise Invalid()
+            if held_factor_payload(currency, factor, record):
+                raise Invalid()
             if 'release_frontier' in record:
                 if factor == 'Geldpolitik' and (record['validation'] == 'VALID' or record['score'] is not None):
                     raise Invalid()
                 _validate_frontier(record['release_frontier'], currency, factor, completed)
             observation = record['observation']
             _keys(observation, live_data.OBS_FIELDS)
-            if factor == 'PMI' and held_pmi_payload(currency, record):
-                raise Invalid()
             if any(isinstance(v, (dict, list)) for v in observation.values()):
                 raise Invalid()
             # Do not admit a bundle containing metadata the collector would
@@ -527,6 +535,23 @@ def _throttled(root, attempted):
     return result
 
 
+def _check_treasury_transition(old, incoming, completed):
+    """A newer collector timestamp alone cannot resolve a known disagreement."""
+    import live_data
+    before = old['currencies']['USD']['Geldpolitik'].get('treasury_conflict')
+    if not before:
+        return
+    row = incoming['currencies']['USD']['Geldpolitik']
+    obs = row['observation']
+    if (row['validation'] == 'VALID' and live_data._verified_2y('USD', obs)
+            and obs['date'] > before['date'] and live_data._monetary_score_matches(row)):
+        return
+    marker = live_data._treasury_dispute(row, completed)
+    if (not marker or marker['date'] < before['date']
+            or (marker['date'] == before['date'] and not set(before['tenors']) <= set(marker['tenors']))):
+        raise Invalid()
+
+
 def refresh_shared_snapshot(now=None, root=None, client=None):
     """Poll at most once per five minutes, including failures and process restarts."""
     global _public_raw_base
@@ -592,6 +617,12 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                 completed = _validate(docs, checked)
                 if boundary is not None and completed <= boundary:
                     return _poll_result(root, checked, 'OLDER' if old is not None else 'INVALID_STATE')
+                if old is not None:
+                    # Reuse the already verified manifest for this generation.
+                    previous = (old / FILES[0]).read_bytes()
+                    if hashlib.sha256(previous).hexdigest() != prior['hashes'][FILES[0]]:
+                        raise Invalid()
+                    _check_treasury_transition(_decode(previous), docs[FILES[0]], completed)
                 target = _generation(root, commit)
                 target.parent.mkdir(exist_ok=True)
                 if target.exists():

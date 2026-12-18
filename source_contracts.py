@@ -142,15 +142,53 @@ def publication_hold(currency, factor):
     return PUBLIC_RIGHTS_HOLDS.get((currency, factor))
 
 
-def held_pmi_payload(currency, record):
-    """Blocked placeholders may carry a reason and frequency, never a PMI value."""
-    if not publication_hold(currency, "PMI") or not isinstance(record, dict):
+_LEGACY_PMI_HOLD = "PMI: Survey-Identität und öffentliche Nutzungsrechte noch nicht bestätigt"
+_HOLD_FIELDS = frozenset(("factor", "validation", "reason", "last_attempt_at", "observation"))
+
+
+def _hold_attempt_valid(value):
+    """Only collector UTC timestamps, including the legacy Z spelling."""
+    import re
+    from datetime import datetime
+
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)", value):
         return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def held_factor_payload(currency, factor, record):
+    """Reject data or free text in a factor subject to a publication hold.
+
+    The collector writes an empty placeholder. Older PMI rows carried a monthly
+    frequency and nullable fields. CAD policy rates live in a separate document.
+    """
+    hold = publication_hold(currency, factor)
+    if not hold or not isinstance(record, dict):
+        return False
+    if (record.get("factor") not in (None, factor)
+            or record.get("validation") not in (None, "UNVERIFIED", "SOURCE_UNAVAILABLE", "FAILED")
+            or (record.get("last_attempt_at") is not None and not _hold_attempt_valid(record["last_attempt_at"]))
+            or any(value is not None and key not in _HOLD_FIELDS for key, value in record.items())):
+        return True
     observation = record.get("observation", {})
-    return (record.get("validation") == "VALID" or record.get("score") is not None
-            or not isinstance(observation, dict)
-            or observation.get("frequency") not in (None, "monthly")
-            or any(value is not None and key != "frequency" for key, value in observation.items()))
+    if not isinstance(observation, dict):
+        return True
+    monthly = factor == "PMI" and observation.get("frequency") == "monthly"
+    if any(value is not None and not (monthly and key == "frequency")
+           for key, value in observation.items()):
+        return True
+    reason = record.get("reason")
+    return reason not in (None, hold) and not (monthly and reason == _LEGACY_PMI_HOLD)
+
+
+def held_pmi_payload(currency, record):
+    """Compatibility for callers checking only the survey placeholder."""
+    return held_factor_payload(currency, "PMI", record)
 
 
 KNOWN_RELEASES[("CHF", "Inflation")] = {

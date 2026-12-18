@@ -38,7 +38,7 @@ HTTP 429/503 Retry-After deadlines are normalized to UTC and carried in collecto
 
 ## Active restrictions
 
-- The PMI hold covers all eight original survey pairs. Automated access and public redistribution must be established for both components. The hold blocks every pair signal.
+- The PMI hold covers all eight original survey pairs. Automated access and public redistribution must be established for both components. The hold blocks every pair signal. The score and detail readers require both component values for the same reference month. They reject missing, stale or inconsistent inputs. Held PMI and Canadian monetary records can only display the configured explanation, even when a cache contains unverified free text.
 - GBP, CHF, AUD and NZD lack a qualified daily two-year government yield route. The RBNZ automation restriction remains in force.
 - The [Canadian benchmark methodology](https://www.bankofcanada.ca/rates/interest-rates/lookup-bond-yields/notes-on-canadian-bond-yields/) identifies a joint source. The [publication hold](source_contracts.py) applies to both the collector and the display until reuse rights for this series are established.
 - The VIX, COT, options and reference-rate panels provide context only. A failed CFTC weekly-file check prevents the use of unconfirmed positions. Foreign-market identifiers such as [CBOE VIX 1170E1](https://www.cftc.gov/MarketReports/CommitmentsofTraders/HistoricalSpecialAnnouncements/index.htm) can occur in an all-markets file. The weekly reader only accepts the seven specified currency codes with their corresponding market names. The [CFTC Legacy field definitions](https://www.cftc.gov/MarketReports/CommitmentsofTraders/HistoricalViewable/cotvariableslegacy.html) identify fields 1–4 and 9–10 for the headerless weekly reader. If an FX market name is present in named weekly or annual input, its code must match. The panel checks both supplied names and both versions of each gross position column for conflicts. The last 156 unique observations are ranked only after checking duplicate dates.
@@ -207,6 +207,19 @@ uses 5Y and 10Y. These percentages share the source and observation day of
 the corresponding two-year instrument. A missing or unconfirmed tenor stays
 blank. The slope in basis points is 100 × (10Y − 2Y). These columns have no
 effect on monetary policy weights, scores or pair eligibility.
+
+The two-year eligibility check uses the earlier of the stored deadline and
+15 days from the reference date. The observation cannot postdate its check.
+A Treasury table with a merged cell through the 2 Yr column is ambiguous.
+A span after 2 Yr suppresses the optional tenors. If XML and TextView
+disagree for the same day, the collector records the day and disputed
+maturities. It withholds those maturities through retries and restarts until
+a newer verified trading day arrives. A 2Y conflict also blocks the monetary
+score. If a failed update interrupts the comparison, the collector retains
+only same-day equality hashes for the previous official quotes. They cannot
+supply yields or refresh the score. The shared reader rejects a generation
+that drops a known dispute without a newer confirmed day. The data collector
+makes no additional requests for this check.
 
 ### US producer prices
 

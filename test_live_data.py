@@ -1132,23 +1132,40 @@ class LiveDataTests(unittest.TestCase):
         self.assertFalse(live.eligible(row,datetime(2026,11,3,11,tzinfo=timezone.utc))[0])
 
     def test_block_reason_survives_missing_score(self):
-        row = {'score': None, 'validation': 'UNVERIFIED', 'reason': 'PMI licence unresolved'}
-        result = live.details('EUR', NOW, {'currencies': {'EUR': {'PMI': row}}})
-        self.assertEqual(result['_blocking_reasons']['PMI'], 'PMI licence unresolved')
+        row = {'score': None, 'validation': 'UNVERIFIED', 'reason': 'GDP licence unresolved'}
+        result = live.details('EUR', NOW, {'currencies': {'EUR': {'GDP': row}}})
+        self.assertEqual(result['_blocking_reasons']['GDP'], 'GDP licence unresolved')
         st = MagicMock()
-        with patch.object(live, 'load', return_value={'currencies': {'EUR': {'PMI': row}}}):
+        with patch.object(live, 'load', return_value={'currencies': {'EUR': {'GDP': row}}}):
             render_status_for_test(st)
         block_rows = st.table_inputs.call_args_list[2].args[0]
         eur = next(item for item in block_rows if item['Währung'] == 'EUR')
-        self.assertIn('PMI: PMI licence unresolved', eur['Sperrgründe'])
-        row['reason'] = 'PMI: Anbieterfreigabe fehlt'
+        self.assertIn('GDP: GDP licence unresolved', eur['Sperrgründe'])
+        row['reason'] = 'GDP: Anbieterfreigabe fehlt'
         st = MagicMock()
-        with patch.object(live, 'load', return_value={'currencies': {'EUR': {'PMI': row}}}):
+        with patch.object(live, 'load', return_value={'currencies': {'EUR': {'GDP': row}}}):
             render_status_for_test(st)
         block_rows = st.table_inputs.call_args_list[2].args[0]
         eur = next(item for item in block_rows if item['Währung'] == 'EUR')
-        self.assertIn('PMI: Anbieterfreigabe fehlt', eur['Sperrgründe'])
-        self.assertNotIn('PMI: PMI:', eur['Sperrgründe'])
+        self.assertIn('GDP: Anbieterfreigabe fehlt', eur['Sperrgründe'])
+        self.assertNotIn('GDP: GDP:', eur['Sperrgründe'])
+
+    def test_held_reasons_never_echo_arbitrary_text_from_unverified_rows(self):
+        for currency, factor in [('CAD', 'Geldpolitik'), ('EUR', 'PMI'), ('NZD', 'PMI')]:
+            with self.subTest(currency=currency, factor=factor), tempfile.TemporaryDirectory() as tmp:
+                row = dict(validation='UNVERIFIED', reason='Untrusted survey 54.1', score=None,
+                           last_attempt_at=NOW.isoformat(), observation={})
+                data = dict(model_version=live.MODEL, completed_at=NOW.isoformat(),
+                            currencies={currency: {factor: row}})
+                fixed = live.publication_hold(currency, factor)
+                self.assertEqual(live.eligible(row, NOW, factor, currency), (False, fixed))
+                self.assertEqual(live.details(currency, NOW, data)['_blocking_reasons'][factor], fixed)
+                with patch.object(live, 'load', return_value=data), patch.object(live, 'now_utc', return_value=NOW):
+                    rows = live.render_status(MagicMock(), return_rows=True)
+                    self.assertNotIn(row['reason'], str(rows))
+                path = Path(tmp) / 'live.json'
+                live.save(data, path)
+                self.assertEqual(live.load(path)['currencies'][currency][factor]['reason'], fixed)
 
     def test_read_checks_expected_factor_and_completed_run(self):
         row = self.record()
@@ -2499,6 +2516,102 @@ class TreasuryCollectorIntegrationTests(unittest.TestCase):
         self.assertEqual(row['score'], previous['score'])
         self.assertEqual(row['observation']['yield_5y'], 4.11)
         self.assertNotIn('yield_10y', row['observation'])
+
+    def test_treasury_conflicts_survive_repeat_restart_and_missing_quote(self):
+        for years in ((2,), (5,), (10,), (5, 10), (2, 5, 10)):
+            with self.subTest(years=years):
+                quote = dict(value=4.37, observation_date='2026-09-04',
+                             source='US Treasury nominal 2Y constant maturity',
+                             yield_5y=4.11, yield_10y=4.07)
+                _, original = self.collect_case(observation=quote)
+                quote['source'] += ' (TextView)'
+                for year in years:
+                    quote['value' if year == 2 else f'yield_{year}y'] += .01
+                row = original
+                for attempt in range(4):
+                    # collect_case writes and reloads a separate file each time.
+                    failure = requests.exceptions.Timeout('offline') if attempt == 2 else None
+                    _, row = self.collect_case(observation=quote, previous=row, failure=failure)
+                    self.assertEqual(row['treasury_conflict'], dict(date='2026-09-04', tenors=list(years)))
+                    self.assertIsNotNone(live._treasury_dispute(row, self.now))
+                    self.assertEqual(live.eligible(row, self.now, 'Geldpolitik', 'USD')[0], 2 not in years)
+                    if 2 in years:
+                        self.assertIsNone(row['score'])
+                        self.assertEqual(row['observation'], {})
+                    else:
+                        self.assertEqual(row['score'], original['score'])
+                        for year in (5, 10):
+                            self.assertEqual(f'yield_{year}y' in row['observation'], year not in years)
+                quote['observation_date'] = '2026-09-08'
+                _, fresh = self.collect_case(observation=quote, previous=row)
+                self.assertNotIn('treasury_conflict', fresh)
+                self.assertTrue(live.eligible(fresh, self.now, 'Geldpolitik', 'USD')[0])
+                self.assertIn('yield_10y', fresh['observation'])
+
+    def test_treasury_conflict_metadata_is_checked_at_snapshot_import(self):
+        import shared_snapshot as shared
+        from test_shared_snapshot import fixture
+        quote = dict(value=4.37, observation_date='2026-09-04',
+                     source='US Treasury nominal 2Y constant maturity',
+                     yield_5y=4.11, yield_10y=4.07)
+        _, original = self.collect_case(observation=quote)
+        quote.update(source=quote['source'] + ' (TextView)', yield_5y=4.21)
+        _, row = self.collect_case(previous=original, observation=quote)
+        docs = fixture(self.now)
+        core = docs['live_core_data.json']
+        core['currencies']['USD']['Geldpolitik'] = row
+        docs['.policy_rates_cache.json']['USD']['rate'] = row['observation']['policy_rate']
+        core.update(status='PARTIAL', eligible_factors=1)
+        status = docs['data_collection_status.json']
+        status['last_run_status'] = 'PARTIAL'
+        status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)
+        shared._validate(docs, self.now)
+        good = row['treasury_conflict']
+        for defect in ({'date': '2026-09-03'}, {'date': '2026-09-09'}, {'tenors': []},
+                       {'tenors': [2]}, {'tenors': [5.0]}, {'tenors': [True]},
+                       {'tenors': [5, 5]}, {'tenors': [10]}, {'other': 'extra'}):
+            row['treasury_conflict'] = dict(good, **defect)
+            with self.subTest(defect=defect), self.assertRaises(shared.Invalid):
+                shared._validate(docs, self.now)
+            self.assertFalse(live.eligible(row, self.now, 'Geldpolitik', 'USD')[0])
+        quote.update(value=4.01)
+        _, blocked = self.collect_case(previous=original, observation=quote)
+        docs = fixture(self.now)
+        docs['live_core_data.json']['currencies']['USD']['Geldpolitik'] = blocked
+        shared._validate(docs, self.now)
+
+    def test_treasury_format_disagreement_is_independent_of_policy_and_parser_failures(self):
+        import shared_snapshot as shared
+        from test_shared_snapshot import fixture
+        for failure in ('policy', 'parser'):
+            for key, year in (('value', 2), ('yield_5y', 5), ('yield_10y', 10)):
+                with self.subTest(failure=failure, year=year):
+                    quote = dict(value=4.37, observation_date='2026-09-04',
+                                 source='US Treasury nominal 2Y constant maturity',
+                                 yield_5y=4.11, yield_10y=4.07)
+                    _, previous = self.collect_case(observation=quote)
+                    quote['source'] += ' (TextView)'
+                    quote[key] += .01
+                    if failure == 'policy':
+                        with patch.object(self.app, 'policy_rate_is_usable', return_value=False):
+                            _, previous = self.collect_case(observation=quote, previous=previous)
+                        self.assertEqual(previous['treasury_conflict']['tenors'], [year])
+                    else:
+                        for _ in range(2):
+                            _, previous = self.collect_case(ValueError('TREASURY_SERIES_INVALID'), previous)
+                            self.assertIsNone(previous['score'])
+                            self.assertTrue(live._valid_treasury_comparison(previous, self.now))
+                        docs = fixture(self.now)
+                        docs['live_core_data.json']['currencies']['USD']['Geldpolitik'] = copy.deepcopy(previous)
+                        shared._validate(docs, self.now)
+                        bad = docs['live_core_data.json']['currencies']['USD']['Geldpolitik']
+                        bad['treasury_comparison']['yield_2y'] = 'unexpected'
+                        with self.assertRaises(shared.Invalid):
+                            shared._validate(docs, self.now)
+                    _, row = self.collect_case(previous=previous, observation=quote)
+                    self.assertEqual(row['treasury_conflict']['tenors'], [year])
+                    self.assertNotIn(f'yield_{year}y', row['observation'])
+                    self.assertEqual(row['score'] is None, year == 2)
 
     def test_treasury_transport_failure_preserves_only_original_deadlines(self):
         previous, row = self.collect_case(requests.exceptions.Timeout('offline'))
