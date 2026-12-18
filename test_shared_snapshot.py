@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import live_data
+from official_yields import TREASURY_XML_URL
 import shared_snapshot as shared
 
 NOW = datetime(2026, 1, 10, 12, tzinfo=timezone.utc)
@@ -627,7 +628,11 @@ class SharedSnapshotTests(unittest.TestCase):
         at = core['completed_at']
         row = {'factor': 'Geldpolitik', 'score': 0.0, 'validation': 'VALID', 'freshness': 'FRESH', 'checked_at': at,
                'last_attempt_at': at, 'published_at': None, 'next_due_at': None, 'expires_at': '2026-01-20T00:00:00+00:00',
-               'observation': {'date': '2026-01-09', 'policy_rate': 3.0, 'yield_2y': 3.0, 'unit': 'percent per annum'}}
+               'observation': {'date': '2026-01-09', 'policy_rate': 3.0, 'yield_2y': 3.0,
+                               'unit': 'percent per annum', 'frequency': 'daily',
+                               'source': 'US Treasury nominal 2Y constant maturity',
+                               'series_id': 'BC_2YEAR (FRED equivalent DGS2)',
+                               'source_url': TREASURY_XML_URL + '?data=daily_treasury_yield_curve'}}
         core['currencies']['USD']['Geldpolitik'] = row
         core.update(status='PARTIAL', eligible_factors=1)
         status['last_run_status'] = 'PARTIAL'

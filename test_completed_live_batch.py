@@ -43,7 +43,8 @@ def batch(completed_at):
                        'source': 'Official fixture', 'series_id': 'fixture',
                        'frequency': 'quarterly' if factor == 'GDP' else 'monthly'}
         if factor == 'Geldpolitik':
-            observation.update(policy_rate=2.5, yield_2y=2.5)
+            observation.update(policy_rate=4.7, yield_2y=2.5, frequency='daily',
+                               series_id='fixture-chf', unit='percent per annum')
         elif factor == 'Arbeitsmarkt':
             # CHF's known pre-November SAKE period is Q2, not an invented
             # monthly August observation. Keep all completeness assertions.
@@ -81,6 +82,12 @@ def write_batch(ns, data, now=NOW, curr='CHF', old_details=None, total=999, core
             assert repr(data) == original
 
 
+# Exercise completeness and expiry as if the CHF benchmark were qualified.
+def fixture_bond(code, obs):
+    return code == 'CHF' and obs.get('series_id') == 'fixture-chf'
+
+
+@patch.object(live_data, '_verified_2y', new=fixture_bond)
 class CompletedLiveBatchTests(unittest.TestCase):
     def test_invalid_batch_masks_all_live_readers_and_core_score(self):
         ns = readers()
@@ -206,6 +213,7 @@ class CompletedLiveBatchTests(unittest.TestCase):
         data = batch(NOW.isoformat())
         data['currencies']['CHF']['PMI'] = live_data.build_record('PMI', 0.0,
             {'value': 50.0, 'date': '2026-08-31', 'source': 'Official fixture'}, 'FRESH', NOW.isoformat())
+        data['currencies']['CHF']['Geldpolitik']['observation'].update(policy_rate=3.0, yield_2y=3.0)
         for record in data['currencies']['CHF'].values():
             record['score'] = 0.0
         ns = writer()

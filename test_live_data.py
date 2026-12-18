@@ -16,6 +16,14 @@ NOW = datetime(2026, 9, 7, 12, tzinfo=timezone.utc)
 from test_table_support import render_status_for_test
 
 
+def treasury_fixture(day, policy, bond):
+    from official_yields import TREASURY_SOURCE, TREASURY_XML_URL
+    return dict(policy_rate=policy, yield_2y=bond, date=day, value=None, frequency="daily",
+                unit="percent per annum", source=TREASURY_SOURCE,
+                series_id="BC_2YEAR (FRED equivalent DGS2)",
+                source_url=TREASURY_XML_URL + "?data=daily_treasury_yield_curve")
+
+
 class LiveDataTests(unittest.TestCase):
     def eurostat_gdp_period(self, quarter='2026-Q3', value=1.3):
         # Pure future fixture: this is not a published Q3 value or release time.
@@ -552,8 +560,9 @@ class LiveDataTests(unittest.TestCase):
             now = max(baseline, live.timestamp(release.get('published_at') or release['confirmed_at']) + timedelta(seconds=1))
             with self.subTest(currency=currency, factor=factor):
                 old_date = '2026-09-03' if factor == 'Geldpolitik' else '2026-03-31' if factor == 'GDP' else '2026-06-01'
-                row = live.build_record(factor, 20, {'value': 2.5, 'date': old_date, 'policy_rate': 4.0, 'yield_2y': 4.34},
-                                        'AGING', now.isoformat())
+                observation = (treasury_fixture(old_date, 3.6, 3.6) if factor == 'Geldpolitik'
+                               else {'value': 2.5, 'date': old_date})
+                row = live.build_record(factor, 20, observation, 'AGING', now.isoformat())
                 self.assertFalse(live.eligible(row, now, currency=currency)[0])
                 row = live.build_record(factor,20,dict(row['observation'],date=release['period_start']),
                                         'AGING',now.isoformat())
@@ -900,6 +909,19 @@ class LiveDataTests(unittest.TestCase):
                     self.assertEqual(live.details(target, NOW, data)["Geldpolitik"], 20 if target == code else None)
             self.assertFalse(live.eligible(dict(row, score=21), NOW, "Geldpolitik", code)[0])
 
+    def test_unidentified_yield_cannot_bypass_currency_checks(self):
+        for frequency in (None, 'monthly'):
+            obs = treasury_fixture('2026-09-04', 3.6, 3.6)
+            obs.update(frequency=frequency, series_id='unknown', source_url=None)
+            row = live.build_record('Geldpolitik', 20, obs, 'FRESH', NOW.isoformat())
+            for code in live.CURRENCIES:
+                with self.subTest(currency=code, frequency=frequency):
+                    data = {'completed_at': NOW.isoformat(), 'currencies': {code: {'Geldpolitik': row}}}
+                    self.assertFalse(live.eligible(row, NOW, 'Geldpolitik', code)[0])
+                    result = live.details(code, NOW, data)
+                    self.assertIsNone(result['Geldpolitik'])
+                    self.assertEqual(result['_completeness'], 0)
+
     def test_40_factor_gate_uses_values_not_reported_coverage(self):
         records={factor:live.build_record(factor,20,{'value':1.8,'policy_rate':3.6,'yield_2y':3.6,'date':'2026-09-04'},'FRESH',NOW.isoformat()) for factor in live.FACTORS}
         records["Geldpolitik"]["observation"].update(
@@ -989,8 +1011,8 @@ class LiveDataTests(unittest.TestCase):
                 self.assertNotIn('source_url', live.public_observation({**obs, key: bad}))
 
     def test_source_table_shows_both_policy_and_yield_when_value_is_null(self):
-        record=live.build_record('Geldpolitik',20,{'value':None,'yield_2y':4.34,'policy_rate':4.25,
-            'date':'2026-09-04','source':'FRED'},'FRESH',NOW.isoformat())
+        record = live.build_record('Geldpolitik', 2.59 / 3 * 50,
+            treasury_fixture('2026-09-04', 4.25, 4.34), 'FRESH', NOW.isoformat())
         data={'completed_at':NOW.isoformat(),'currencies':{'USD':{'Geldpolitik':record},
             'GBP':{'Geldpolitik':{'score':None,'last_error':'SOURCE_UNAVAILABLE','observation':{}}}}}
         st=MagicMock()
@@ -1081,8 +1103,8 @@ class LiveDataTests(unittest.TestCase):
                 self.assertEqual(row['Referenzperiode'],'2026-08-31')
 
     def test_source_table_masks_blocked_yield_and_policy_without_mutating_observations(self):
-        record=live.build_record('Geldpolitik',20,{'value':None,'yield_2y':4.34,'policy_rate':4.25,
-            'date':'2026-09-04','source':'FRED'},'FRESH',NOW.isoformat())
+        record = live.build_record('Geldpolitik', 2.59 / 3 * 50,
+            treasury_fixture('2026-09-04', 4.25, 4.34), 'FRESH', NOW.isoformat())
         self.assertTrue(live.eligible(record,NOW,factor='Geldpolitik',currency='USD')[0])
         for completed_at,at in ((None,NOW),('invalid',NOW),
                                 ((NOW+timedelta(minutes=1)).isoformat(),NOW),
@@ -1098,7 +1120,7 @@ class LiveDataTests(unittest.TestCase):
                 self.assertEqual(row['Status'],'Gesperrt')
                 self.assertIsNone(row['Wert'])
                 self.assertIsNone(row['Leitzins (%)'])
-                self.assertEqual(row['Quelle'],'FRED')
+                self.assertEqual(row['Quelle'], record['observation']['source'])
                 self.assertEqual(row['Referenzperiode'],'2026-09-04')
                 self.assertEqual(data,original)
 
@@ -2413,9 +2435,8 @@ class TreasuryCollectorIntegrationTests(unittest.TestCase):
             get_verified_policy_rate=policy, policy_rate_is_usable=self.core['policy_rate_is_usable'], compute_currency_details=self.core['compute_currency_details'])
 
     def collect_case(self, failure=None, previous=None, observation=None):
-        previous = previous or live.build_record('Geldpolitik', 10,
-            {'policy_rate': 4.0, 'yield_2y': 4.0, 'date': '2026-09-04',
-             'source': 'US Treasury nominal 2Y constant maturity'}, 'FRESH',
+        previous = previous or live.build_record('Geldpolitik', 100 / 3,
+            treasury_fixture('2026-09-04', 4.0, 4.0), 'FRESH',
             (self.now - timedelta(minutes=30)).isoformat())
         observation = observation or {'value': 4.37, 'observation_date': '2026-09-04',
                                       'source': 'US Treasury nominal 2Y constant maturity'}
@@ -2898,7 +2919,8 @@ class ONSFollowingReleaseGateTests(unittest.TestCase):
         self.assertEqual(restored['observation']['release_date_known'], '2026-09-16')
         self.assertFalse(live.eligible(restored, self.cpi_due, 'Inflation', 'GBP')[0])
 
-    # Simulate licensed surveys only for this complete-batch arithmetic test.
+    # Simulate a licensed survey and an approved gilt only for this CPI gate test.
+    @patch("live_data._verified_2y", new=lambda c, o: c == 'GBP' and o.get('series_id') == 'fixture-gilt')
     @patch("live_data.publication_hold", return_value=None)
     def test_read_floor_propagates_to_complete_currency_and_pair_gate(self, _licensed):
         from test_core_regressions import load_core
@@ -2912,7 +2934,8 @@ class ONSFollowingReleaseGateTests(unittest.TestCase):
                 'source_url': LABOUR_URL, 'release_date_known': '2026-10-20'}, 'FRESH', before.isoformat()),
             'PMI': live.build_record('PMI', 25, {'value': 55.0, 'date': '2026-09-30'}, 'FRESH', before.isoformat()),
             'Geldpolitik': live.build_record('Geldpolitik', 25, {
-                'policy_rate': 4.0, 'yield_2y': 4.0, 'date': '2026-10-21'}, 'FRESH', before.isoformat()),
+                'policy_rate': 3.75, 'yield_2y': 3.75, 'date': '2026-10-21',
+                'series_id': 'fixture-gilt', 'frequency': 'daily'}, 'FRESH', before.isoformat()),
         }
         data = {'model_version': live.MODEL, 'completed_at': before.isoformat(), 'currencies': {'GBP': rows}}
         core = load_core()

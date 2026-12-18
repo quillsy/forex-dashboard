@@ -195,6 +195,17 @@ class CoreRegressionTests(unittest.TestCase):
                          'observation': {'date': '2026-09-12', 'value': 2.0,
                                          'policy_rate': 2.0, 'yield_2y': 2.0}}
                 for factor in live.FACTORS}
+        # Match the monetary scores to same-day nominal two-year contracts.
+        from official_yields import TREASURY_SOURCE, TREASURY_XML_URL
+        dataset['currencies']['USD']['Geldpolitik']['observation'].update(
+            date='2026-09-11', policy_rate=3.0, yield_2y=3.0, frequency='daily', unit='percent per annum',
+            source=TREASURY_SOURCE, series_id='BC_2YEAR (FRED equivalent DGS2)',
+            source_url=TREASURY_XML_URL + '?data=daily_treasury_yield_curve')
+        dataset['currencies']['EUR']['Geldpolitik']['observation'].update(
+            date='2026-09-11', policy_rate=4.2, yield_2y=4.2, frequency='daily', unit='percent per annum',
+            source='Bundesbank (Germany 2Y benchmark; BBSSY.D.REN.EUR.A610.000000WT0202.A)',
+            series_id='BBSSY.D.REN.EUR.A610.000000WT0202.A',
+            source_url='https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A')
         # September HICP was not published at this fixture's September 12
         # clock. Use the preceding reference month; pair arithmetic is unchanged.
         dataset['currencies']['EUR']['Inflation']['observation']['date'] = '2026-08-01'

@@ -563,10 +563,9 @@ def eligible(record, now=None, factor=None, currency=None):
     rights_hold = publication_hold(currency, factor)
     if rights_hold:
         return False, rights_hold
-    # Recheck identified daily contracts in direct batches, including cross-currency copies.
-    if (factor == "Geldpolitik" and currency is not None
-            and (observation.get("frequency") == "daily" or observation.get("source_url")
-                 or any(observation.get("series_id") == code for _, code in _YIELD_SERIES.values()))):
+    # Missing provenance must not turn a daily yield into an unchecked
+    # legacy value, including in batches supplied directly to the reader.
+    if factor == "Geldpolitik" and currency is not None:
         if not _verified_2y(currency, observation):
             return False, "Zweijahresrendite passt nicht zum belegten Währungsvertrag"
         if not _monetary_score_matches(record):
