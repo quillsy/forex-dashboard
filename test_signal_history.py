@@ -310,6 +310,12 @@ class PublicHistoryTests(unittest.TestCase):
                 payload = json.loads(ui.download_button.call_args.kwargs["data"])
                 self.assertEqual(payload["currencies"], render_table.call_args_list[0].args[1])
                 self.assertEqual(payload["pairs"], render_table.call_args_list[1].args[1])
+                self.assertEqual(payload["currencies"][0]["Amtlich vorläufig"], "Keine Kennzeichnung")
+                row = fixture[0][0][1]
+                row["provisional_factors"] = ["GDP", PRIVATE]
+                shown = ns["currency_snapshot_history_row"](CURR, row)
+                self.assertEqual(shown["Amtlich vorläufig"], "GDP")
+                self.assertNotIn(PRIVATE, json.dumps(shown))
 
 
 class YieldComparisonTests(unittest.TestCase):
@@ -346,6 +352,83 @@ class YieldComparisonTests(unittest.TestCase):
         self.assertEqual(self.shown(points, value=3)["Veränderung 1W (2Y)"], "0 BP")
         self.assertNotIn(PRIVATE, repr((points, shown)))
         self.assertNotIn("yield_2y", json.dumps(public_history({CURR: self.history()}, NOW)))
+
+    def estimate(self, code):
+        from official_macro import BEA_GDP_WORKBOOK, EUROSTAT_BASE
+        from pair_comparison import CONTRACTS, _GDP_BASIS
+        item = self.history()
+        item["currency"] = code
+        factor = "Inflation" if code == "EUR" else "GDP"
+        stamp = TIMES["collector_completed_at"]
+        obs = item["observations"][factor]
+        source, series = CONTRACTS[code, factor]
+        obs.update(source=source, series_id=series, checked_at=stamp, needs_hourly_check=True,
+                   is_estimate=True, _display_status="Amtlich vorläufig")
+        if code == "EUR":
+            obs.update(date="2026-10-31", reference_period="2026-10", value=2., frequency="monthly",
+                       unit="annual percent change", seasonal_adjustment="NSA", provider_status="e",
+                       source_url=EUROSTAT_BASE + "prc_hicp_minr")
+        else:
+            unit, adjustment, transform = _GDP_BASIS[code]
+            obs.update(date="2026-09-30", reference_period="2026-Q3", value=1.5, frequency="quarterly",
+                       unit=unit, seasonal_adjustment=adjustment, transformation=transform)
+            if code == "USD":
+                obs.update(source_url=BEA_GDP_WORKBOOK, published_at=DAY + "T14:00:00Z",
+                           publication_basis="https://www.bea.gov/news/2026/gdp-advance-estimate")
+            else:
+                obs.update(source_url="https://www.esri.cao.go.jp/jp/sna/data/data_list/sokuhou/"
+                           "files/2026/qe263_1/tables/gaku-jk2631.csv",
+                           provider_status="p", release_date_known=DAY, release_stage="1st")
+        return CURR.replace("USD", code), item, factor
+
+    def test_signed_off_estimates_preserve_only_a_label_and_separately_checked_yield(self):
+        for code in ("USD", "JPY", "EUR"):
+            key, item, factor = self.estimate(code)
+            original = copy.deepcopy(item)
+            rows, _, excluded = public_history({key: item}, NOW)
+            self.assertEqual(excluded["currency"], 0, code)
+            self.assertEqual(rows[0][1]["provisional_factors"], [factor])
+            self.assertNotIn(PRIVATE, json.dumps(rows))
+            self.assertNotIn("source_url", json.dumps(rows))
+            self.assertEqual(item, original)
+            if code == "USD":
+                self.assertEqual(self.shown(self.points({key: item}))["Veränderung 1W (2Y)"], "+1 BP")
+                item["observations"]["Geldpolitik"]["yield_2y"] = 4.
+                self.assertEqual(self.points({key: item}), {})
+            else:
+                # The USD Treasury fixture may not become a JPY or EUR yield.
+                self.assertEqual(self.points({key: item}), {})
+
+    def test_estimate_marker_needs_independent_instrument_score_and_clock_evidence(self):
+        for code, specific in (("USD", [("published_at", None), ("publication_basis", PRIVATE)]),
+                               ("EUR", [("provider_status", "r"), ("provider_status", "unknown")]),
+                               ("JPY", [("provider_status", "r"), ("release_date_known", "2026-12-01")])):
+            key, item, factor = self.estimate(code)
+            for field, value in specific + [("source", PRIVATE), ("source_url", PRIVATE),
+                    ("series_id", PRIVATE), ("value", 5.), ("reference_period", "2026-Q2"),
+                    ("_display_status", "Geprüft"), ("_display_status", "Amtlich vorläufig " + PRIVATE),
+                    ("_display_status", "Amtlich vorläufig · letzter Abruf fehlgeschlagen"),
+                    ("checked_at", None), ("checked_at", DAY + "T17:59:01Z"),
+                    ("checked_at", DAY + "T18:01:00Z")]:
+                with self.subTest(code=code, field=field):
+                    broken = copy.deepcopy(item)
+                    broken["observations"][factor][field] = value
+                    self.assertEqual(public_history({key: broken}, NOW)[0], [])
+                    self.assertFalse(self.points({key: broken}))
+            del item["factor_checked_at"]
+            self.assertEqual(public_history({key: item}, NOW)[0], [])
+            item["observations"][factor]["_display_status"] = "Geprüft"
+            legacy = public_history({key: item}, NOW)[0]
+            self.assertEqual(legacy[0][1]["provisional_factors"], [factor])
+            self.assertFalse(self.points({key: item}))
+
+    def test_archived_yield_age_is_checked_at_capture_not_today(self):
+        row = self.history()
+        obs = row["observations"]["Geldpolitik"]
+        obs["date"] = "2026-10-19"
+        self.assertTrue(self.points({CURR: row}))
+        obs["date"] = "2026-10-16"
+        self.assertFalse(self.points({CURR: row}))
 
     def test_no_nearby_date_other_currency_or_expired_live_value(self):
         points = self.points({CURR: self.history()})

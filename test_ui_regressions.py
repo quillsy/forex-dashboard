@@ -121,6 +121,12 @@ class UIRegressions(unittest.TestCase):
                     self.assertEqual(ranking['layout']['yaxis']['tickangle'], 0)
                     self.assertEqual(rates['layout']['xaxis']['tickangle'], 0)
                     self.assertEqual(rates['data'][0]['x'], ['USD','EUR','GBP','CHF','CAD','AUD','NZD','JPY'])
+                    sidebar_rates = next(frame for frame in rendered_records(app)
+                                         if 'Aktueller Live-Zins' in frame.columns).set_index('Currency')
+                    # Currency headings also include the country name in a small tag.
+                    self.assertEqual(set(sidebar_rates.index.str[:3]), set(rates['data'][0]['x']))
+                    self.assertTrue(sidebar_rates['Leitzinsstatus'].str.strip().ne('').all())
+                    self.assertFalse(sidebar_rates['Leitzinsstatus'].str.contains('CanDeal|2J-Rendite').any())
                     self.assertGreater(len(rendered_records(app)), 10)
                     self.assertEqual(rendered_tables(app), [])
                     self.assertTrue(all("<table" not in element.value for element in app.markdown))

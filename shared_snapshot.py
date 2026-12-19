@@ -214,6 +214,9 @@ def _validate(documents, now):
                 raise Invalid()
             if held_factor_payload(currency, factor, record):
                 raise Invalid()
+            if (factor == 'Geldpolitik' and not live_data.publication_hold(currency, factor)
+                    and not live_data._yield_metadata(currency, record, completed)):
+                raise Invalid()
             if 'release_frontier' in record:
                 if factor == 'Geldpolitik' and (record['validation'] == 'VALID' or record['score'] is not None):
                     raise Invalid()

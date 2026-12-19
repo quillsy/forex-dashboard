@@ -41,6 +41,8 @@ def _comparison(current, previous):
         return None, "Es fehlen zwei zeitlich aufeinanderfolgende Datenläufe."
     if set(current["missing_factors"]) != set(previous["missing_factors"]):
         return None, "Die verfügbaren Faktoren haben sich geändert."
+    if current.get("provisional_factors", []) != previous.get("provisional_factors", []):
+        return None, "Die Kennzeichnung als amtlich vorläufig hat sich geändert."
     if current["core_score"] is None or previous["core_score"] is None:
         return None, "Die Abdeckung lag bei mindestens einem Stand unter 50 %."
     return current["core_score"] - previous["core_score"], None
@@ -79,6 +81,9 @@ def render_history_comparison(ui, base, quote):
         missing = ", ".join(current["missing_factors"]) or "keine"
         col.caption(f"Abdeckung {current['data_quality']:g} % · Fehlend {missing}")
         for dated in (current, prior):
+            if dated and dated.get("provisional_factors"):
+                col.caption(f"{_date(dated['date'])} · Amtlich vorläufig · "
+                            + ", ".join(dated["provisional_factors"]))
             if dated and dated.get("archived_inflation_check"):
                 stamp = dated["archived_inflation_check"]
                 col.caption(f"{_date(dated['date'])} · Inflationsprüfung aus dem Sammellauf "
@@ -123,6 +128,8 @@ def render_forward_status(ui, base, quote):
                 missing = ", ".join(latest["missing_factors"]) or "keine"
                 ui.caption(f"{code} · Letzter archivierter Stand vom {_date(latest['date'])} · "
                            f"{latest['data_quality']:g} % Abdeckung · Fehlend {missing}")
+                if latest.get("provisional_factors"):
+                    ui.caption(f"{code} · Amtlich vorläufig · " + ", ".join(latest["provisional_factors"]))
         if excluded["invalid_entry"]:
             ui.caption(f"Im gesamten Archiv wurden {excluded['invalid_entry']} Paaraufzeichnungen "
                        "wegen ungültiger Einstiegskurse ausgeschlossen.")

@@ -142,6 +142,15 @@ The pair reader checks that enough weekdays passed between successive exits. Thi
 
 Invalid historical entries remain excluded. New outcomes require eligible observations with dated entry prices. Missing history cannot support claims about trading performance.
 
+An official provisional release can form part of a dated currency snapshot.
+The archive checks the source, series, period, units, release evidence,
+original check time and recomputed score. A display label alone cannot
+qualify a value. Earlier writers used a generic checked label, so the
+reader also identifies estimates from the original source flags. Public
+tables and downloads name the affected factors. A change in provisional
+status interrupts the historical score comparison. A failed recheck
+remains excluded. Reading the archive never rewrites saved observations.
+
 ## Source documentation
 
 - https://www.bundesbank.de/en/statistics/overview-of-the-statistical-series/-/3-yields-of-current-federal-securities-914558
@@ -184,6 +193,13 @@ completed collector runs. The supplement covers 93 records with observation
 dates from 9 November 2026 onward. It cannot admit a rejected history row.
 Future captures carry their own check times. These descriptive comparisons
 require no provider request and never affect CORE or signal eligibility.
+
+The 15-day age limit is evaluated at the time of the historical capture.
+A provisional GDP or inflation figure does not by itself invalidate a
+separately verified two-year observation. A provisional yield is excluded.
+Missing two-year yields do not remove independently verified official policy
+rates from the sources table. Those rates expire on their own deadlines
+and cannot qualify the combined monetary score by themselves.
 
 ### Calendar downloads
 

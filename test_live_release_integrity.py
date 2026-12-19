@@ -276,6 +276,62 @@ class HeldPmiTests(unittest.TestCase):
 
 
 class PolicyProofTests(unittest.TestCase):
+    def test_missing_yield_notes_are_fixed_in_details_cards_and_exports(self):
+        from dashboard_ui import table_csv
+        data = snapshot_fixture(NOW)[shared.FILES[0]]
+        marker = "UntrustedQuoteLabel"
+        for code in ("GBP", "CHF", "AUD", "NZD"):
+            row = data["currencies"][code]["Geldpolitik"]
+            row.update(reason=marker, checked_at=marker, published_at=marker,
+                       observation=dict(source=marker, period_label=marker,
+                       source_title=marker, provider_status=marker, reference_period=marker))
+        original = copy.deepcopy(data)
+        ui = MagicMock()
+        with patch.object(live, "load", return_value=data), patch.object(live, "now_utc", return_value=NOW):
+            rows = live.render_status(ui, return_rows=True)
+        bonds = live.bond_table(rows)
+        for code in ("GBP", "CHF", "AUD", "NZD"):
+            detail = live.details(code, NOW, data)
+            expected = detail["_blocking_reasons"]["Geldpolitik"]
+            self.assertEqual(expected, live._YIELD_GAPS[code])
+            self.assertNotIn(marker, str(detail))
+            bond = next(b for b in bonds if b["Währung"] == code)
+            self.assertEqual(bond["2Y Rendite"], "N/A")
+            self.assertIn(expected, bond["Status (2Y)"])
+        self.assertNotIn(marker, str(ui.mock_calls))
+        self.assertNotIn(marker.encode(), table_csv(rows) + table_csv(bonds))
+        self.assertEqual(data, original)
+        data["currencies"]["NZD"]["Geldpolitik"]["reason"] = live._RBNZ_HOLD
+        self.assertEqual(live.details("NZD", NOW, data)["_blocking_reasons"]["Geldpolitik"], live._RBNZ_HOLD)
+
+    def test_yield_view_and_pair_keep_the_original_publication_cutoff(self):
+        from pair_comparison import comparison
+        from yield_panel import prepare
+        late = NOW + timedelta(minutes=1)
+        for bad in ({"checked_at": late.isoformat()}, {"published_at": late.isoformat()},
+                    {"release_date_known": "2026-12-01"}, {"release_date_known": "2026-11-31"}):
+            data = self.batch(bond=bad)
+            with self.subTest(field=next(iter(bad))):
+                self.assertIsNone(live.details("EUR", late, data)["Geldpolitik"])
+                self.assertIsNone(comparison(data, "EUR", "JPY", late)[1][-1][1])
+                with patch.object(live, "load", return_value=data), patch.object(live, "now_utc", return_value=late):
+                    rows = live.render_status(MagicMock(), return_rows=True)
+                reader = Mock()
+                bonds = live.bond_table(rows)
+                self.assertNotIn("EUR", prepare(bonds, rows, late, reader))
+                reader.assert_not_called()
+                self.assertEqual(next(b["2Y Rendite"] for b in bonds if b["Währung"] == "EUR"), "N/A")
+        data = self.batch(bond={"release_date_known": "2026-11-30", "checked_at": NOW.isoformat()})
+        self.assertIsNotNone(live.details("EUR", late, data)["Geldpolitik"])
+        # At the same instant Tokyo is already on the following calendar day.
+        from official_yields import JAPAN_MOF_CURRENT_URL
+        jp = copy.deepcopy(data["currencies"]["EUR"]["Geldpolitik"])
+        jp["observation"].update(source="Japan MOF 2Y constant maturity", source_url=JAPAN_MOF_CURRENT_URL,
+                                 release_date_known="2026-12-01")
+        self.assertTrue(live.eligible(jp, NOW, "Geldpolitik", "JPY")[0])
+        jp["observation"]["release_date_known"] = "2026-12-02"
+        self.assertFalse(live.eligible(jp, NOW, "Geldpolitik", "JPY")[0])
+
     def batch(self, *, bond=None, score=-30., **proof):
         docs = snapshot_fixture(NOW)
         policy = docs[".policy_rates_cache.json"]["EUR"]

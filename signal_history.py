@@ -9,8 +9,9 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 
-from live_data import CURRENCIES, FACTORS, MODEL
+from live_data import CURRENCIES, FACTORS, MODEL, _macro_validation_error, _provisional
 from source_contracts import publication_hold
 
 
@@ -81,6 +82,34 @@ def _weekdays(previous, end):
                             for i in range(1, remaining + 1))
 
 
+def _check_estimate(code, factor, observation, score, completed, checked, verified):
+    """Require the actual release evidence, never a display label by itself."""
+    _check(factor in ("GDP", "Inflation", "Arbeitsmarkt"))
+    observed_at = _timestamp(observation["checked_at"])
+    _check(observed_at <= completed <= checked < observed_at + timedelta(hours=1))
+    if verified is not None:
+        _check(verified <= observed_at and checked < verified + timedelta(hours=1))
+    reference = date.fromisoformat(observation["date"])
+    _check(reference <= observed_at.date())
+    payload = {"observation": observation, "score": score}
+    _check(_macro_validation_error(code, factor, payload, observed_at) is None)
+    flag = observation.get("provider_status")
+    if (code, factor) == ("USD", "GDP"):
+        _check(observation.get("is_estimate") is True and flag is None)
+        _check(reference <= _timestamp(observation["published_at"]).date())
+        _check(re.fullmatch(r"https://www\.bea\.gov/news/\d{4}/[a-z0-9-]*gdp[a-z0-9-]*",
+                            observation["publication_basis"]))
+    elif (code, factor) == ("JPY", "GDP"):
+        _check(observation.get("is_estimate") is True and flag == "p")
+        _check(reference <= date.fromisoformat(observation["release_date_known"]))
+    elif observation.get("source") == "Eurostat":
+        from official_macro import EUROSTAT_OBS_FLAGS
+        _check(isinstance(flag, str) and flag in EUROSTAT_OBS_FLAGS and ("e" in flag or "p" in flag))
+    else:
+        # An additional publisher needs its own evidence rules.
+        _check(False)
+
+
 def _currency(key, record, now):
     code = record["currency"]
     day = date.fromisoformat(record["date"]).isoformat()
@@ -100,7 +129,7 @@ def _currency(key, record, now):
     checks = record.get("factor_checked_at")
     if "factor_checked_at" in record:
         _check(isinstance(checks, dict) and set(checks) == set(FACTORS).difference(missing))
-    gaps = []
+    gaps, estimates = [], []
     for factor in FACTORS:
         observation = record["observations"][factor]
         _check(isinstance(observation, dict))
@@ -108,9 +137,15 @@ def _currency(key, record, now):
         if factor in missing:
             _check(isinstance(status, str) and status.startswith("Gesperrt:"))
         else:
-            _check(status == "Geprüft")
+            estimate = _provisional(observation)
+            if status == "Amtlich vorläufig":
+                _check(estimate and checks is not None)
+            else:
+                # Older writers labelled checked estimates as "Geprüft".
+                _check(status == "Geprüft" and (not estimate or checks is None))
             _observation_time(observation, completed, checked)
             hourly = observation.get("needs_hourly_check") is True
+            verified = None
             if checks is not None:
                 verified = _timestamp(checks[factor])
                 _check(verified <= completed)
@@ -118,10 +153,14 @@ def _currency(key, record, now):
                     _check(checked - verified < timedelta(hours=1))
             elif hourly and not (observation.get("checked_at") or observation.get("policy_verified_at")):
                 gaps.append(factor)
+            if estimate:
+                _check_estimate(code, factor, observation, record["factor_scores"][factor],
+                                completed, checked, verified)
+                estimates.append(factor)
     return {
         "currency": code, "date": day, "model_version": MODEL,
         "collector_completed_at": completed.isoformat(), "eligibility_checked_at": checked.isoformat(),
-        "hourly_without_timestamp": gaps,
+        "hourly_without_timestamp": gaps, "provisional_factors": estimates,
         "core_score": record["core_score"], "core_status": record["core_status"],
         "data_quality": record["data_quality"], "missing_factors": missing,
         "observations": {factor: {"_display_status": "Gesperrt"} for factor in missing},
@@ -291,7 +330,7 @@ def _yield_points(rows, records, clocks):
                 verified = _timestamp(clocks[hashlib.sha256(canonical.encode()).hexdigest()])
             _check(verified <= _timestamp(row["collector_completed_at"]) <= captured < verified + timedelta(hours=1))
             day = date.fromisoformat(obs["date"])
-            _check(day <= verified.date() and day.weekday() < 5)
+            _check(day <= verified.date() and day.weekday() < 5 and (captured.date() - day).days < 15)
             identity = (code, day)
             # Multiple captures of a single observation must agree. A conflict
             # stays blocked, even if a later record repeats one of the values.

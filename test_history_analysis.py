@@ -72,6 +72,20 @@ class ArchiveAnalysisTests(TestCase):
         self.assertIn("30.10.2026 · Einzelne Prüfzeit fehlt für Inflation", str(ui.left.mock_calls))
         self.assertNotIn("Prüfzeit", str(ui.right.mock_calls))
 
+    def test_comparison_marks_estimate_and_does_not_mix_release_status(self):
+        records = {**archived("USD", DAY), **archived("USD", "2026-10-30"), **archived("EUR", DAY)}
+        history = public_history(records, NOW)
+        latest = next(r for _, r in history[0] if r["date"] == DAY and r["currency"] == "USD")
+        latest["provisional_factors"] = ["GDP"]
+        ui = screen()
+        with patch.object(analysis, "load_public_history", return_value=history):
+            analysis.render_history_comparison(ui, "USD", "EUR")
+            analysis.render_forward_status(ui, "USD", "EUR")
+        self.assertIsNone(ui.left.metric.call_args.kwargs["delta"])
+        self.assertIn("02.11.2026 · Amtlich vorläufig · GDP", str(ui.left.mock_calls))
+        self.assertNotIn("vorläufig", str(ui.right.mock_calls))
+        self.assertIn("USD · Amtlich vorläufig · GDP", str(ui.caption.mock_calls))
+
     def test_missing_date_does_not_fill_forward_or_fabricate_score(self):
         records = {**archived("USD", DAY, 0, ("Geldpolitik", "PMI")),
                    **archived("EUR", "2026-10-30", 3)}

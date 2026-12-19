@@ -361,6 +361,95 @@ def _policy_evidence_matches(currency, policy, verified, completed):
         return False
 
 
+_YIELD_GAPS = {
+    "GBP": "Auswahl und Wechsel der zweijährigen Referenzanleihe ungeklärt",
+    "CHF": "Die SNB-Spotkurve belegt keine zweijährige Schlussrendite",
+    "AUD": "F2 erscheint wöchentlich. Berechnung der Zweijahresreihe ungeklärt",
+    "NZD": "Automatisierter Abruf und Originalreihe der Zweijahresrendite nicht bestätigt",
+}
+_RBNZ_HOLD = "RBNZ: Freigabe für automatisierten Zugriff fehlt; 2J-Rendite ebenfalls ungeprüft"
+_YIELD_REASONS = (
+    "Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar",
+    _RBNZ_HOLD,
+    "Aktuelle Leitzinsprüfung fehlt", "Daten fehlen", "Ungültige Leitzins-Ablaufgrenze",
+    "Leitzins-Belege ungültig oder angekündigter Zinswechsel fällig",
+    "Leitzins-Aktualitätsbeleg fehlt oder ist widersprüchlich",
+    "Tägliche 2J-Rendite und Quellenangaben nicht bestätigt",
+    "Geldpolitik-Score passt nicht zu Leitzins und 2J-Rendite",
+    "2J-Rendite älter als der letzte bestätigte Handelstag oder ungeprüft",
+    "Amtliche Treasury-Renditereihe widersprüchlich oder ungeprüft",
+    "Treasury-Quelle vorübergehend nicht erreichbar",
+    "Rendite-Metadatenquelle vorübergehend nicht erreichbar",
+    "Rendite-Rohdaten oder Metadaten nicht bestätigt",
+    "Amtliche Treasury-Ausgaben widersprechen sich für denselben Tag",
+    "Zweijahresrendite nicht bestätigt. Weitere Laufzeiten widersprüchlich.",
+    "Daten fehlen oder Berechnung nicht bestätigt",
+    "Neu beobachteter Wert oder Referenzperiode ungeprüft",
+    "Referenzperiode nicht eindeutig", "Zukünftige Referenzperiode",
+)
+_YIELD_FIELDS = frozenset((
+    "source", "series_id", "source_url", "date", "reference_period", "frequency", "unit",
+    "yield_2y", "yield_5y", "yield_10y", "yield_5y_id", "yield_10y_id", "curve_date",
+    "policy_rate", "policy_verified_at", "checked_at", "published_at", "release_date_known",
+    "next_due_at", "needs_hourly_check",
+))
+
+
+def _yield_times(currency, observation, completed):
+    """Optional timestamps must already have been known at the batch cut-off."""
+    for key in ("checked_at", "published_at", "policy_verified_at"):
+        if observation.get(key) is not None:
+            stamp = timestamp(observation[key])
+            if stamp is None or completed is None or stamp > completed:
+                return False
+    if observation.get("release_date_known") is not None:
+        # Reuse the pair view's exact publisher-local day and source checks.
+        from pair_comparison import observation_reading
+        if completed is None or observation_reading(currency, "Geldpolitik", observation, completed) is None:
+            return False
+    return True
+
+
+def _yield_metadata(currency, record, completed):
+    """A yield row has no vendor title, arbitrary status label or free-form note."""
+    obs = record.get("observation")
+    if (not isinstance(obs, dict) or any(k not in _YIELD_FIELDS and v is not None for k, v in obs.items())
+            or (record.get("reason") is not None and record["reason"] not in _YIELD_REASONS)
+            or record.get("last_error") not in (None, "SOURCE_UNAVAILABLE", "POLICY_RECHECK_FAILED")
+            or record.get("factor") not in (None, "Geldpolitik")
+            or record.get("freshness") not in (None, "FRESH", "AGING", "UNAVAILABLE")
+            or (obs.get("needs_hourly_check") is not None and type(obs["needs_hourly_check"]) is not bool)
+            or any(obs.get(k) is not None and type(obs[k]) not in (float, int)
+                   for k in ("policy_rate", "yield_2y"))
+            or any(item.get(key) is not None and timestamp(item[key]) is None for item, key in
+                   ((record, "expires_at"), (record, "next_due_at"), (obs, "next_due_at")))
+            or not _yield_times(currency, obs, completed)):
+        return False
+    if record.get("validation") == "VALID":
+        return _verified_2y(currency, obs)
+    # Older, blocked rows can omit the unit or URL. Allow the original
+    # labels for diagnostics without qualifying these records as readings.
+    source, series = _YIELD_SERIES.get(currency, (None, None))
+    if obs.get("source") in (None, "") or (currency == "USD" and obs["source"] in (
+            "US Treasury: SOURCE_CONFLICT", "US Treasury: SOURCE_UNAVAILABLE", "US Treasury: NO_CURRENT_YIELD")):
+        if any(obs.get(k) is not None for k in ("source_url", "series_id", "date", "yield_2y")):
+            return False
+    elif not (obs["source"] == source or currency == "USD" and obs["source"] == source + " (TextView)"):
+        return False
+    return (obs.get("series_id") in (None, series) and obs.get("frequency") in (None, "daily")
+            and obs.get("unit") in (None, "percent per annum")
+            and obs.get("reference_period") in (None, obs.get("date"))
+            and (obs.get("date") is None or _yield_frontier(currency, obs["date"], completed) is not None))
+
+
+def _yield_for_display(currency, observation, valid):
+    """Retain only verified provenance if a dated instrument has expired."""
+    if not isinstance(observation, dict) or not _verified_2y(currency, observation):
+        return {}
+    fields = _YIELD_FIELDS if valid else ("source", "source_url", "date", "series_id", "frequency", "unit")
+    return {k: observation[k] for k in fields if k in observation}
+
+
 def _verified_2y(currency, observation):
     """Match only the live collector's nominal two-year contracts and daily periods."""
     from official_yields import JAPAN_MOF_CURRENT_URL, TREASURY_TEXTVIEW_URL, TREASURY_XML_URL, TREASURY_SOURCE
@@ -563,6 +652,12 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     rights_hold = publication_hold(currency, factor if factor is not None else record.get("factor"))
     if rights_hold:
         return False, rights_hold
+    monetary = (factor if factor is not None else record.get("factor")) == "Geldpolitik"
+    if monetary and (record.get("validation") != "VALID" or number(record.get("score")) is None):
+        reason = record.get("reason")
+        if currency == "NZD" and reason == _RBNZ_HOLD:
+            return False, _RBNZ_HOLD
+        return False, _YIELD_GAPS.get(currency, reason if reason in _YIELD_REASONS else _YIELD_REASONS[0])
     if record.get("validation") != "VALID":
         # The generic privacy filter rejects "http" anywhere, including the
         # collector's fixed status label. Never echo provider text here.
@@ -599,6 +694,9 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
             factor != "Geldpolitik" or currency not in (None, "USD") or not _treasury_dispute(record, now)):
         return False, "Widersprüchliche Treasury-Laufzeiten"
     if factor == "Geldpolitik" and currency is not None:
+        cutoff = timestamp(batch.get("completed_at")) if batch is not None else now
+        if not _yield_times(currency, observation, cutoff):
+            return False, "Zeitangaben der Zweijahresrendite nicht bestätigt"
         if not _verified_2y(currency, observation):
             return False, "Zweijahresrendite passt nicht zum belegten Währungsvertrag"
         if not _monetary_score_matches(record):
@@ -833,8 +931,10 @@ def details(currency, now=None, data=None):
             valid, reason = False, 'Kein abgeschlossener Live-Datensatz'
         result[factor] = number(record.get("score")) if valid else None
         result["_freshness"][factor] = current_freshness(record, now, factor) if valid else "UNAVAILABLE"
-        result["_observations"][factor] = ({} if publication_hold(currency, factor)
-                                           else copy.deepcopy(record.get("observation", {})))
+        observation = record.get("observation", {})
+        if factor == "Geldpolitik":
+            observation = _yield_for_display(currency, observation, valid)
+        result["_observations"][factor] = ({} if publication_hold(currency, factor) else copy.deepcopy(observation))
         if valid:
             status = "Amtlich vorläufig" if _provisional(record["observation"]) else "Geprüft"
             if record.get("last_error"):
@@ -1756,7 +1856,7 @@ def collect(app, path=PATH):
                     observation["next_due_at"] = min(limits).isoformat()
                     observation["needs_hourly_check"] = True
                 if currency == "NZD" and os.environ.get("FX_RBNZ_AUTOMATION_APPROVED") != "1":
-                    validation, reason = "UNVERIFIED", "RBNZ: Freigabe für automatisierten Zugriff fehlt; 2J-Rendite ebenfalls ungeprüft"
+                    validation, reason = "UNVERIFIED", _RBNZ_HOLD
                 elif validation == "VALID" and number(observation.get("yield_2y")) is None:
                     reason = "Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar"
             if validation == "VALID":
@@ -1854,7 +1954,10 @@ def _provisional(observation):
     return False
 
 
-def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=False):
+SUPPORTS_OFFICIAL_POLICY_DISPLAY = True
+
+
+def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=False, official_policy=None):
     data = load()
     checked = timestamp(data.get("completed_at"))
     now = now_utc()
@@ -1899,6 +2002,13 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                 valid, reason = False, rights_hold
                 record = _blocked_record(factor, rights_hold, record.get("last_attempt_at"))
             observation = record.get("observation", {})
+            if factor == "Geldpolitik":
+                observation = _yield_for_display(currency, observation, valid)
+                # In-memory inputs may not have passed the snapshot reader.
+                # Never echo an unparseable diagnostic as a timestamp.
+                if not valid:
+                    record = {k: v for k, v in record.items()
+                              if k not in ("checked_at", "published_at") or timestamp(v) is not None}
             bls_embargo = (observation.get("bls_embargo_ends_at") or record.get("published_at")
                            if currency == "USD" and factor in ("Inflation", "Arbeitsmarkt")
                            and observation.get("bls_release_url") else None)
@@ -1914,12 +2024,6 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                 next_source_date += f" (Prüffrist ab Tagesbeginn in {day_label}, keine Uhrzeit im Datensatz)"
             curve = (_curve_projection(currency, observation)
                      if valid and not rights_hold and factor == "Geldpolitik" and not record.get("last_error") else {})
-            if factor == "Geldpolitik" and reason == "Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar":
-                reason = {
-                    "GBP": "Auswahl und Wechsel der zweijährigen Referenzanleihe ungeklärt",
-                    "CHF": "Die SNB-Spotkurve belegt keine zweijährige Schlussrendite",
-                    "AUD": "F2 erscheint wöchentlich. Berechnung der Zweijahresreihe ungeklärt",
-                }.get(currency, reason)
             rows.append({"Währung": currency, "Faktor": factor,
                          "5Y (%)": curve.get("yield_5y"), "10Y (%)": curve.get("yield_10y"),
                          "Status": "Verfügbar" if valid else "Gesperrt", "Grund": reason,
@@ -1945,6 +2049,25 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                          "Leitzins erfolgreich geprüft": observation.get("policy_verified_at") if factor == "Geldpolitik" else None,
                          "Nächster Quellentermin": next_source_date,
                          "Aktualitätsprüfung fällig": _freshness_check_label(record, observation, now)})
+            if factor == "Geldpolitik" and official_policy is not None:
+                # A blocked yield must not hide an independently verified policy
+                # rate. Never lift the rate from the blocked CORE observation.
+                row = rows[-1]
+                if valid:
+                    row["Leitzinsstatus"] = "Im Geldpolitik-Faktor bestätigt."
+                elif completed:
+                    policy = official_policy(currency, reason)
+                    verified = timestamp(policy.get("verified_at"))
+                    rate = number(policy.get("rate"))
+                    row["Leitzinsstatus"] = policy["live_status"]
+                    if rate is not None:
+                        if verified is not None and verified <= checked and now < verified + timedelta(hours=1):
+                            row["Leitzins (%)"] = rate
+                            row["Leitzins erfolgreich geprüft"] = policy["verified_at"]
+                        else:
+                            row["Leitzinsstatus"] = "Keine gültige Leitzinsprüfung für diesen Datensatz."
+                else:
+                    row["Leitzinsstatus"] = "Kein abgeschlossener Live-Datensatz."
     available = sum(row["Status"] == "Verfügbar" for row in rows)
     retained = sum(row["Status"] == "Verfügbar" and row["Letzter Abruf"] == "Fehlgeschlagen; letzter geprüfter Wert" for row in rows)
     st.caption(f"Aktuell zulässig: {available}/40 CORE-Faktoren · davon {retained} nach fehlgeschlagenem Abruf aus dem geprüften Zwischenspeicher · {40 - available} gesperrt.")

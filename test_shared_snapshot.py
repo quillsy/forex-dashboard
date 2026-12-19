@@ -708,6 +708,21 @@ class SharedSnapshotTests(unittest.TestCase):
             with self.assertRaises((shared.Invalid, ValueError)):
                 shared._validate(bad, NOW)
 
+    def test_yield_metadata_rejects_unknown_text_but_keeps_legacy_placeholders(self):
+        for code in ('GBP', 'CHF', 'AUD', 'NZD'):
+            docs = fixture(NOW)
+            row = docs[shared.FILES[0]]['currencies'][code]['Geldpolitik']
+            row.update(reason=live_data._YIELD_REASONS[0],
+                       observation=dict(frequency='daily', source='', date=None,
+                                        policy_rate=2., yield_2y=None, unit='percent per annum',
+                                        policy_verified_at=NOW.isoformat(), needs_hourly_check=True))
+            shared._validate(docs, NOW)
+            for target, key in ((row, 'reason'), (row, 'last_error'), (row['observation'], 'source'),
+                                (row['observation'], 'reference_period'), (row['observation'], 'period_label')):
+                with self.subTest(code=code, key=key), patch.dict(target, {key: 'UntrustedQuoteLabel'}):
+                    with self.assertRaises(shared.Invalid):
+                        shared._validate(docs, NOW)
+
     def test_valid_policy_rate_and_unit_consistency(self):
         docs = fixture(); core, status, policies = [docs[n] for n in shared.FILES]
         at = core['completed_at']
@@ -725,6 +740,14 @@ class SharedSnapshotTests(unittest.TestCase):
         policies['USD'].update(rate=3.0, verified_at='2026-01-09T00:00:00+00:00')
         policies['USD']['verification_evidence'] = [{'retrieved_at': '2026-01-09T00:00:00+00:00', 'valid_until': '2026-01-20T00:00:00+00:00', 'announced_rate': 4.0, 'announced_effective_date': '2026-01-20', 'deadline_basis': 'date-only effective day'}]
         self.assertEqual(shared._validate(docs, NOW), shared._time(at))
+        # The reader can run after the batch. A later observation timestamp
+        # or publisher-local day must never become eligible by waiting.
+        for change in ({'checked_at': NOW.isoformat()}, {'published_at': NOW.isoformat()},
+                       {'release_date_known': '2026-01-11'}, {'source_title': 'UntrustedQuoteLabel'},
+                       {'period_label': 'UntrustedQuoteLabel'}, {'provider_status': 'UntrustedQuoteLabel'}):
+            with self.subTest(field=next(iter(change))), patch.dict(row['observation'], change):
+                with self.assertRaises(shared.Invalid):
+                    shared._validate(docs, NOW)
         row['observation']['unit'] = 'Thousands'
         with self.assertRaises(shared.Invalid): shared._validate(docs, NOW)
         row['observation']['unit'] = 'percent per annum'; policies['USD']['rate'] = 4.0

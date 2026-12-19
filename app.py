@@ -786,6 +786,30 @@ def _policy_live_display(obj):
     return display
 
 
+def _policy_official_display(currency, cached, reason=""):
+    """Project an official rate separately from the combined monetary score."""
+    if (not isinstance(cached, dict) or cached.get("currency") != currency
+            or cached.get("verification_status") == "🔴 MANUAL OVERRIDE"):
+        cached = _policy_empty(currency)
+    display = _policy_live_display(cached)
+    status = display.get("verification_status")
+    if display.get("rate") is not None:
+        label = ("Letzte Bestätigung noch gültig. Neue Prüfung fehlgeschlagen."
+                 if status == "🟡 LAST VERIFIED" else "Leitzins amtlich bestätigt.")
+    elif status == "🔴 LIVE CHECK DUE":
+        label = "Leitzinsprüfung fällig. Die letzte Bestätigung ist abgelaufen."
+    elif status == "🔴 UNVERIFIED CHANGE":
+        label = "Mögliche Zinsänderung noch nicht bestätigt."
+    elif currency == "NZD":
+        label = ("OCR unbestätigt. Freigabe für den automatischen RBNZ-Abruf fehlt."
+                 if reason and reason == getattr(live_data, "_RBNZ_HOLD", None)
+                 else "OCR unbestätigt. Der automatische RBNZ-Abruf erfordert eine Freigabe.")
+    else:
+        label = "Aktuelle amtliche Leitzinsbelege fehlen oder sind widersprüchlich."
+    display["live_status"] = label
+    return display
+
+
 def get_all_verified_policy_rates():
     return {currency: _policy_from_cache(currency) for currency in POLICY_RATE_DEFINITIONS}
 
@@ -5545,6 +5569,9 @@ def currency_snapshot_history_row(snapshot_id, snapshot):
             reasons.append(f"{factor}: {text(reason) if reason else 'Grund nicht gespeichert'}")
 
     score = snapshot.get("core_score") if "core_score" in snapshot else snapshot.get("score")
+    estimates = snapshot.get("provisional_factors")
+    known_estimates = [factor for factor in ("Inflation", "Arbeitsmarkt", "GDP")
+                       if isinstance(estimates, list) and factor in estimates]
     row = {
         "Snapshot ID": snapshot_id,
         "Datum": text(meta.get("date") or snapshot.get("date")),
@@ -5552,6 +5579,8 @@ def currency_snapshot_history_row(snapshot_id, snapshot):
         "BASE CORE": format_score(score),
         "CORE-Abdeckung (gespeichert)": f"{quality:g}%" if quality is not None else "Unbekannt",
         "Einzelstatus (gespeichert)": text(snapshot.get("core_status")),
+        "Amtlich vorläufig": ", ".join(known_estimates) or (
+            "Keine Kennzeichnung" if estimates == [] else "Unbekannt"),
         "Fehlende Faktoren": ", ".join(missing) if missing_known and missing else "Keine laut Aufzeichnung" if missing_known else "Unbekannt",
         "Sperrhinweise (gespeichert)": "; ".join(reasons) if reasons else "Keine laut Aufzeichnung" if missing_known else "Unbekannt",
         "Modellversion": text(snapshot.get("model_version") or meta.get("model_version")),
@@ -5761,7 +5790,7 @@ if not getattr(st, "_mock_mode", False):
         for c in ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"]:
             pol = rates_obj.get(c, {})
             if use_live_core_cache():
-                pol = _policy_live_display(pol)
+                pol = _policy_official_display(c, pol)
             last_rate = pol.get("last_verified_rate", pol.get("rate"))
             r_val = pol.get("rate")
             p_val = pol.get("previous_rate", r_val)
@@ -5777,9 +5806,10 @@ if not getattr(st, "_mock_mode", False):
                 "Last Decision": pol.get("last_policy_decision_date", "N/A"),
                 "Verification Status": stat,
                 "Last Verified": pol.get("verified_at", "N/A"),
-                "Source": pol.get("primary_source", "Central Bank")
+                "Source": pol.get("primary_source", "Central Bank"),
+                "Leitzinsstatus": pol.get("live_status", stat)
             })
-        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", defer_download=operator_is_authorized(), display_columns=(0, 3))
+        render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", defer_download=operator_is_authorized(), display_columns=(0, 3, 11))
 
         if st.button('Gemeinsamen Datensatz neu anzeigen'):
             st.rerun()
@@ -5865,7 +5895,13 @@ if not getattr(st, "_mock_mode", False):
             }[sync_status]
             st.warning(message + " Für gespeicherte Werte gelten weiterhin die ursprünglichen Prüffristen. "
                        "Abgelaufene Werte sind gesperrt.")
-        factor_rows = live_data.render_status(st, operator_is_authorized(), base_curr, quote_curr, return_rows=True)
+        # A running Streamlit worker may still have the previous module loaded.
+        policy_options = {}
+        if getattr(live_data, "SUPPORTS_OFFICIAL_POLICY_DISPLAY", False):
+            policy_options["official_policy"] = lambda code, reason: _policy_official_display(
+                code, rates_obj.get(code), reason)
+        factor_rows = live_data.render_status(
+            st, operator_is_authorized(), base_curr, quote_curr, return_rows=True, **policy_options)
 
         if invalid_pair:
             st.error('**Ungültiges Währungspaar ausgewählt:** Basis- und Kurswährung müssen unterschiedlich sein. Bitte wählen Sie zwei verschiedene G8-Währungen in der Seitenleiste aus (z. B. USD/EUR).')
@@ -7051,12 +7087,14 @@ if not getattr(st, "_mock_mode", False):
             raw_metrics[0]["Bezugsdatum"] = "Siehe Policy Rate Center"
             if use_live_core_cache():
                 if rate_val is None:
-                    policy_view = _policy_live_display(get_verified_policy_rate(sel_curr_fund))
-                    if (policy_rate_is_usable(policy_view) and policy_view.get("last_verified_rate") is not None
-                            and "MANUAL" not in str(policy_view.get("verification_status", ""))):
-                        raw_metrics[0].update({"Wert": f"{policy_view['last_verified_rate']:.2f}%",
-                                               "Status": "Leitzins einzeln geprüft. Geldpolitik noch gesperrt.",
-                                               "Modell-Score": "Kein Einzel-Score"})
+                    policy_view = _policy_official_display(
+                        sel_curr_fund, rates_obj.get(sel_curr_fund),
+                        details_f.get("_blocking_reasons", {}).get("Geldpolitik"))
+                    raw_metrics[0].update({"Status": policy_view["live_status"],
+                                           "Modell-Score": "Kein Einzel-Score"})
+                    if policy_view.get("rate") is not None:
+                        raw_metrics[0]["Wert"] = f"{policy_view['rate']:.2f}%"
+                        raw_metrics[0]["Status"] += " Geldpolitik noch gesperrt."
                 if pmi_val is None:
                     raw_metrics[4].update({"Quelle": "Originalreihen gesperrt", "Bezugsdatum": "—"})
             render_table(st, pd.DataFrame(raw_metrics)[["Kategorie", "Wert", "Status", "Modell-Score", "Quelle", "Bezugsdatum"]],
@@ -7189,7 +7227,7 @@ if not getattr(st, "_mock_mode", False):
         )
         render_chart(st, fig_rates_g8, use_container_width=True)
         if df_rates_plot["Zinssatz"].isna().any():
-            st.caption("Für nicht bestätigte Leitzinsen wird kein Balken angezeigt. Details stehen im Policy Rate Center.")
+            st.caption("Für nicht bestätigte Leitzinsen wird kein Balken angezeigt. Gründe stehen in der Seitenleiste unter „Verifizierte Leitzinsen“.")
         
         st.subheader("Renditen & Laufzeiten")
         yield_panel.render(st, active_curves)
@@ -7546,6 +7584,9 @@ if not getattr(st, "_mock_mode", False):
                 st.subheader("Gespeicherte Währungsstände")
                 st.caption("VALID bezeichnet einen damaligen Einzelwert ab 50 % CORE-Abdeckung. "
                            "Ein Paar erfordert 100 % auf beiden Seiten. Die Zeitangaben sind in UTC.")
+                if any(row.get("provisional_factors") for _, row in currency_records):
+                    st.caption("Amtlich vorläufige Zahlen sind in der Tabelle und im Export gekennzeichnet. "
+                               "Spätere Revisionen ersetzen diese historischen Stände nicht.")
                 if currency_rows:
                     render_table(st, currency_rows, title="Währungsstände", key="fx_table_currency_history",
                                  primary_columns=("Währung", "BASE CORE"))

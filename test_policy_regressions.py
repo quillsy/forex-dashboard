@@ -9,7 +9,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pandas as pd
 import live_data
@@ -115,6 +115,66 @@ class PolicyRegressions(unittest.TestCase):
         self.assertEqual(self.p['_policy_live_display'](obj), obj)
         self.p['get_verified_policy_rate'] = lambda currency: obj
         self.assertEqual(self.p['get_country_rate']('USA', None, live_display=True)[:2], (1.0, 25))
+
+    def test_official_component_never_presents_manual_expired_or_contradictory_rates(self):
+        project = self.p['_policy_official_display']
+        self.p['operator_is_authorized'] = lambda: True
+        self.p['st'].session_state['emergency_manual_rates_override'] = True
+        current = dict(self.valid('CHF', 0.0), verified_at=NOW.isoformat())
+        self.assertEqual(project('CHF', current)['rate'], 0.0)
+        for obj in (dict(current, verification_status='🔴 MANUAL OVERRIDE'),
+                    dict(current, currency='GBP'), dict(current, candidate_rate=0.5),
+                    dict(current, verification_evidence=[])):
+            self.assertIsNone(project('CHF', obj)['rate'])
+        expired = project('CHF', dict(current, verified_at=(NOW-timedelta(hours=1)).isoformat()))
+        self.assertIsNone(expired['rate'])
+        self.assertEqual(expired['last_verified_rate'], 0.0)
+        self.assertIn('fällig', expired['live_status'])
+        self.assertNotIn('2J', expired['live_status'])
+        missing = project('NZD', None, live_data._RBNZ_HOLD)
+        self.assertIsNone(missing['rate'])
+        self.assertIn('OCR', missing['live_status'])
+        self.assertIn('fehlt', missing['live_status'])
+        self.assertNotIn('fehlt', project('NZD', None)['live_status'])
+
+    def test_separate_rates_survive_yield_blocks_without_scoring_or_extending_deadlines(self):
+        cached = {c: dict(self.valid(c, 0.0), verified_at=NOW.isoformat())
+                  for c in ('GBP', 'CHF', 'AUD', 'CAD')}
+        self.p['save_policy_rates_cache'](cached)
+        self.p['operator_is_authorized'] = lambda: True
+        self.p['st'].session_state.update(emergency_manual_rates_override=True, manual_rate_CAD=5.0)
+        rates = self.p['get_all_verified_policy_rates']()
+        def project(code, reason):
+            return self.p['_policy_official_display'](code, rates.get(code), reason)
+        data = {'completed_at': NOW.isoformat(), 'currencies': {}}
+        for code in (*cached, 'NZD'):
+            reason = ('RBNZ: Freigabe für automatisierten Zugriff fehlt; 2J-Rendite ebenfalls ungeprüft'
+                      if code == 'NZD' else 'Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar')
+            data['currencies'][code] = {'Geldpolitik': live_data._blocked_record('Geldpolitik', reason, None)}
+        original = deepcopy(data)
+        def render(when):
+            self.p['_policy_now'] = lambda: when
+            with patch.object(live_data, 'load', return_value=data), \
+                 patch.object(live_data, 'now_utc', return_value=when), \
+                 patch.object(live_data, 'checkout_revision', return_value={'head': None, 'tracked_sources_match': None}):
+                rows = live_data.render_status(MagicMock(), return_rows=True, official_policy=project)
+            return {row['Währung']: row for row in rows if row['Faktor'] == 'Geldpolitik'}
+        rows = render(NOW)
+        for code in cached:
+            self.assertEqual(rows[code]['Leitzins (%)'], 0.0)
+            self.assertEqual(rows[code]['Leitzins erfolgreich geprüft'], NOW.isoformat())
+            self.assertIn('bestätigt', rows[code]['Leitzinsstatus'])
+        self.assertIn('Weiterverwendung', rows['CAD']['Grund'])
+        self.assertIsNone(rows['NZD']['Leitzins (%)'])
+        self.assertIn('OCR', rows['NZD']['Leitzinsstatus'])
+        self.assertTrue(all(r['Status'] == 'Gesperrt' and r['Wert'] is None for r in rows.values()))
+        expired = render(NOW + timedelta(hours=1))
+        for code in cached:
+            self.assertIsNone(expired[code]['Leitzins (%)'])
+            self.assertIn('fällig', expired[code]['Leitzinsstatus'])
+        self.assertEqual(data, original)
+        data['completed_at'] = (NOW-timedelta(seconds=1)).isoformat()
+        self.assertIsNone(render(NOW)['CAD']['Leitzins (%)'])
 
     def test_official_table_is_independent_of_manual_chart_including_zero(self):
         official = self.valid()
