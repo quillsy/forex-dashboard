@@ -122,7 +122,7 @@ class PublicHistoryTests(unittest.TestCase):
             candidate = Path(folder) / "checks.json"
             self.assertEqual(_legacy_checks(candidate), {})
             candidate.write_bytes(_CHECKS_FILE.read_bytes())
-            self.assertEqual(len(_legacy_checks(candidate)), 120)
+            self.assertEqual(len(_legacy_checks(candidate)), 129)
             candidate.write_bytes(candidate.read_bytes().replace(b"2026-", b"2027-", 1))
             self.assertEqual(_legacy_checks(candidate), {})
             link = candidate.with_suffix(".link")
@@ -159,6 +159,21 @@ class PublicHistoryTests(unittest.TestCase):
             observation[field] = DAY+"T17:00:01Z"
             self.assertFalse(public_history({CURR:record}, NOW)[0])
             observation[field] = None
+
+    def test_hourly_contract_also_checks_original_verification_without_flag(self):
+        for nested in (True, False):
+            record = currency()
+            obs = record["observations"]["GDP"]
+            obs.update(source="BEA", series_id="BEA:T10106-Q:A191RX:YoY",
+                       next_due_at="2026-12-01T18:00:00Z", needs_hourly_check=False)
+            checks = {f: TIMES["collector_completed_at"] for f in FACTORS if f != "PMI"}
+            record["factor_checked_at"] = checks
+            for t, valid in (("17:00:01.000001Z", True), ("17:00:01Z", False)):
+                if nested:
+                    obs["checked_at"] = DAY + "T" + t
+                else:
+                    checks["GDP"] = DAY + "T" + t
+                self.assertEqual(bool(public_history({CURR:record}, NOW)[0]), valid)
 
     def test_missing_factor_keeps_no_private_date_or_expired_metadata(self):
         record = currency()

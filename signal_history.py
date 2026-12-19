@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 import re
 
-from live_data import CURRENCIES, FACTORS, MODEL, _macro_validation_error, _provisional
+from live_data import CURRENCIES, FACTORS, MODEL, _macro_validation_error, _provisional, requires_hourly_check
 from source_contracts import publication_hold
 
 
@@ -53,7 +53,7 @@ def _core(record, currency):
     return weighted / coverage if coverage >= 50 else None
 
 
-def _observation_time(observation, completed, checked):
+def _observation_time(observation, completed, checked, hourly):
     """Check the evidence available at capture, never against today's clock."""
     observed = date.fromisoformat(observation["date"])
     _check(observed.isoformat() == observation["date"] and observed <= completed.date())
@@ -69,7 +69,7 @@ def _observation_time(observation, completed, checked):
         _check(stamps["published_at"] <= stamps["checked_at"])
     if observation.get("next_due_at") is not None:
         _check(checked < _timestamp(observation["next_due_at"]))
-    if observation.get("needs_hourly_check") is True:
+    if hourly:
         for field in ("checked_at", "policy_verified_at"):
             if field in stamps:
                 _check(checked - stamps[field] < timedelta(hours=1))
@@ -143,8 +143,8 @@ def _currency(key, record, now):
             else:
                 # Older writers labelled checked estimates as "Geprüft".
                 _check(status == "Geprüft" and (not estimate or checks is None))
-            _observation_time(observation, completed, checked)
-            hourly = observation.get("needs_hourly_check") is True
+            hourly = requires_hourly_check(factor, observation)
+            _observation_time(observation, completed, checked, hourly)
             verified = None
             if checks is not None:
                 verified = _timestamp(checks[factor])
@@ -269,7 +269,7 @@ def _unique(items):
 # Only collector timestamps and fingerprints of the exact archived records.
 # This supplement can annotate a validated row, never admit an excluded one.
 _CHECKS_FILE = Path(__file__).with_name("research_data") / "legacy_inflation_checks.json"
-_CHECKS_SHA256 = "50b1c46531cea291de4fa833591ea70faaae2995f0fa85f309cea7fd2cbadc23"
+_CHECKS_SHA256 = "b06ec5a20f2729b025df599be62d52af9ba02dea9f1dcbd7660fbabea7c88cac"
 
 
 def _legacy_checks(path, expected=_CHECKS_SHA256):

@@ -902,8 +902,8 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     if due is not None:
         if now >= due:
             return False, "Neue Veröffentlichung oder Prüfung fällig"
-    if (identity in _PERIOD_ONLY_FRONTIER_SERIES or record.get("next_due_at") is None
-            or observation.get("needs_hourly_check") is True) and now - checked >= timedelta(hours=1):
+    if (record.get("next_due_at") is None
+            or requires_hourly_check(factor, observation)) and now - checked >= timedelta(hours=1):
         return False, "Aktualität seit über einer Stunde unbestätigt"
     return True, "Geprüft" if not record.get("last_error") else "Gespeicherte Daten gültig; Quelle gestört"
 
@@ -1123,6 +1123,31 @@ _PERIOD_ONLY_FRONTIER_SERIES = {
     *_EA21_MONTHLY,
     ("GDP", "Eurostat", "namq_10_gdp:Q.CLV_PCH_SM.SCA.B1GQ.EA21"),
 }
+
+
+# These original series require a new check even with a known release date.
+# A missing or false cache flag cannot turn off the source's own rule.
+_HOURLY_SERIES = frozenset({
+    *_PERIOD_ONLY_FRONTIER_SERIES,
+    ("Inflation", "Statistics Canada", "v41690973"),
+    ("GDP", "Statistics Canada", "v62305752"),
+    ("GDP", "BEA", "BEA:T10106-Q:A191RX:YoY"),
+    ("Inflation", "ONS", "D7G7"),
+    ("Arbeitsmarkt", "ONS", "MGSX/LMS"),
+    ("GDP", "ONS", "IHYR/PN2"),
+    ("Arbeitsmarkt", "ABS", "LF:M13.3.1599.20.AUS.M"),
+    ("GDP", "ABS", "ANA_AGG:M1.GPM.20.AUS.Q"),
+    ("Arbeitsmarkt", "BFS (Swiss Labour Force Survey, ILO)", "BFS:ts-x-03.03.01.03b:P:SA:Q"),
+    ("GDP", "Cabinet Office ESRI", "ESRI:GDP:Expenditure:Real:SA:2020:YoY"),
+})
+
+
+def requires_hourly_check(factor, observation):
+    """A source contract and an explicit flag can each require a shorter deadline."""
+    if observation.get("needs_hourly_check") is True:
+        return True
+    identity = (factor, observation.get("source"), observation.get("series_id"))
+    return all(isinstance(part, str) for part in identity) and identity in _HOURLY_SERIES
 
 
 def _ea21_gdp_observation(observation):
@@ -1378,7 +1403,7 @@ def record_not_due(record, currency, factor, now):
     if not isinstance(record, dict) or publication_hold(currency, factor):
         return False
     observation = record.get("observation")
-    if not isinstance(observation, dict) or observation.get("needs_hourly_check") is True:
+    if not isinstance(observation, dict) or requires_hourly_check(factor, observation):
         return False
     due = timestamp(record.get("next_due_at"))
     return due is not None and due > now and eligible(record, now, factor=factor, currency=currency)[0]
@@ -1900,7 +1925,7 @@ def _freshness_check_label(record, observation, now):
     deadlines = [(expires, "Altersgrenze; neuerer Wert erforderlich")]
     if due is not None:
         deadlines.append((due, "Quellenfrist"))
-    if record.get("next_due_at") is None or observation.get("needs_hourly_check") is True:
+    if record.get("next_due_at") is None or requires_hourly_check(record.get("factor"), observation):
         deadlines.append((checked + timedelta(hours=1), "stündliche Prüfung"))
     deadline = min(at for at, _ in deadlines)
     reasons = " / ".join(reason for at, reason in deadlines if at == deadline)

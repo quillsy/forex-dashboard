@@ -438,6 +438,39 @@ class PairComparisonTests(unittest.TestCase):
                 self.assertIsNotNone(row[2])
                 self.assertIsNone(row[3])
 
+    def test_calendar_does_not_override_hourly_source_requirement(self):
+        from datetime import timedelta
+        import live_data as live
+        deadline = self.now + timedelta(hours=1)
+        later = (self.now + timedelta(days=1)).isoformat()
+        self.first["next_due_at"] = later
+        obs = self.first["observation"]
+        obs["next_due_at"] = later
+        for flag in (None, False, 0, "false", True):
+            with self.subTest(flag=flag):
+                if flag is None:
+                    obs.pop("needs_hourly_check", None)
+                else:
+                    obs["needs_hourly_check"] = flag
+                self.assertFalse(live.record_not_due(self.first, "CAD", "Inflation", self.now))
+                self.assertIn(deadline.isoformat(), live._freshness_check_label(self.first, obs, self.now))
+                self.assertIsNotNone(self.compare(now=deadline - timedelta(microseconds=1))[0][1])
+                self.assertIsNone(self.compare(now=deadline)[0][1])
+                self.assertIsNone(live.details("CAD", deadline, self.batch)["Inflation"])
+
+    def test_hours_follow_specific_series_and_not_the_publisher(self):
+        import live_data as live
+        for category, source, series in [
+            ("GDP", "Statistics Canada", "v62305752"), ("GDP", "BEA", "BEA:T10106-Q:A191RX:YoY"),
+            ("GDP", "ONS", "IHYR/PN2"), ("Arbeitsmarkt", "ABS", "LF:M13.3.1599.20.AUS.M"),
+            ("GDP", "ABS", "ANA_AGG:M1.GPM.20.AUS.Q")
+        ]:
+            obs = dict(source=source, series_id=series, needs_hourly_check=False)
+            self.assertTrue(live.requires_hourly_check(category, obs))
+        labour = dict(source="Statistics Canada", series_id="v2062815", needs_hourly_check=False)
+        self.assertFalse(live.requires_hourly_check("Arbeitsmarkt", labour))
+        self.assertTrue(live.requires_hourly_check("Arbeitsmarkt", dict(labour, needs_hourly_check=True)))
+
     def test_source_deadline_cannot_be_extended_by_cache_or_display(self):
         import live_data as live
         from datetime import timedelta
