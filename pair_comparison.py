@@ -91,6 +91,11 @@ _RELEASE_ZONES = {
 }
 
 
+def release_day(code, instant):
+    """Calendar day at the release venue. Unscoped internal checks use UTC."""
+    return instant.astimezone(ZoneInfo("UTC" if code is None else _RELEASE_ZONES[code])).date()
+
+
 def _measure(code, factor, obs):
     adjustment = obs.get("seasonal_adjustment")
     unit = obs.get("unit")
@@ -157,7 +162,9 @@ def observation_reading(code, factor, obs, completed):
         release = obs.get("release_date_known")
         if release is not None:
             day = date.fromisoformat(release)
-            if day.isoformat() != release or day > completed.astimezone(ZoneInfo(_RELEASE_ZONES[code])).date():
+            if day.isoformat() != release or day > release_day(code, completed):
+                return None
+            if factor == "Geldpolitik" and day < date.fromisoformat(obs["date"]):
                 return None
         measure, period = _measure(code, factor, obs), _period(code, factor, obs)
         value = obs["yield_2y" if factor == "Geldpolitik" else "value"]

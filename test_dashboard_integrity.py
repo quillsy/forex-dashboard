@@ -751,7 +751,7 @@ class GermanCurveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.refresh(self.now + timedelta(minutes=15), fetch)
             fetch.assert_not_called()
-            c.refresh(self.now, fetch)
+            c.refresh(self.now, fetch, clock=lambda: self.now)
             self.assertEqual(fetch.call_count, 2)
             for call in fetch.call_args_list:
                 self.assertTrue(call.args[0].endswith("startPeriod=2026-12-16&endPeriod=2026-12-16"))
@@ -761,13 +761,61 @@ class GermanCurveTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 c.refresh(self.now, fetch)
 
+    def test_both_curve_legs_must_be_finished_before_the_curve_is_available(self):
+        from datetime import timedelta
+        c = self.c
+        fetch = Mock(side_effect=[self.sample(5), self.sample(10)])
+        finish = self.now + timedelta(seconds=40)
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            self.assertTrue(c.reserve(self.now))
+            clock = Mock(side_effect=[self.now + timedelta(seconds=20), finish])
+            c.refresh(self.now, fetch, clock=clock)
+            self.assertFalse(c.rates_for(self.day, finish - timedelta(microseconds=1)))
+            self.assertEqual(c.rates_for(self.day, finish), {5: -0.01, 10: -0.01})
+            self.assertFalse(c.reserve(finish))
+        self.assertEqual(fetch.call_count, 2)
+
+    def test_late_or_reversed_clock_never_replaces_the_existing_curve(self):
+        from datetime import timedelta
+        c = self.c
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            self.assertTrue(c.reserve(self.now))
+            for elapsed in ((900,), (-1,), (2, 1), (3, 900)):
+                with self.subTest(elapsed=elapsed):
+                    fetch = Mock(side_effect=[self.sample(5), self.sample(10)])
+                    clock = Mock(side_effect=[self.now + timedelta(seconds=x) for x in elapsed])
+                    with self.assertRaises(ValueError):
+                        c.refresh(self.now, fetch, clock=clock)
+                    self.assertEqual(fetch.call_count, len(elapsed))
+                    self.assertEqual(c.read(c.DATA / c.FILE), self.old)
+                    self.assertFalse(c.reserve(self.now))
+
+    def test_lost_anchor_or_changed_reservation_stops_followup_request(self):
+        c = self.c
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            self.assertTrue(c.reserve(self.now))
+        with patch.object(c, "_eligible_day", side_effect=[self.day, None]):
+            fetch = Mock(return_value=self.sample(5))
+            with self.assertRaises(ValueError):
+                c.refresh(self.now, fetch, clock=lambda: self.now)
+            fetch.assert_called_once()
+        def changed(url, **kw):
+            c.save(c.DATA / c.ATTEMPT, {"date": self.old["date"], "started_at": self.old["retrieved_at"]})
+            return self.sample(5)
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            fetch = Mock(side_effect=changed)
+            with self.assertRaises(ValueError):
+                c.refresh(self.now, fetch, clock=lambda: self.now)
+            fetch.assert_called_once()
+        self.assertEqual(c.read(c.DATA / c.FILE), self.old)
+
     def test_invalid_second_response_and_bad_snapshot(self):
         from unittest.mock import patch, Mock
         c = self.c
         with patch.object(c, "_eligible_day", return_value=self.day):
             self.assertTrue(c.reserve(self.now))
             with self.assertRaises(ValueError):
-                c.refresh(self.now,Mock(side_effect=[self.sample(5),self.sample(5)]))
+                c.refresh(self.now, Mock(side_effect=[self.sample(5), self.sample(5)]), clock=lambda: self.now)
             self.assertFalse(c.reserve(self.now))
         self.assertEqual(c.read(c.DATA / c.FILE), self.old)
         self.assertEqual(c.rates_for(self.day,self.now), {})
@@ -830,6 +878,27 @@ class CurveDisplayTests(unittest.TestCase):
             self.assertFalse(prepare(bond_table(invalid), invalid,self.now,reader))
         self.assertEqual(reader.call_count,1)
         self.assertFalse(prepare(bond_table(rows),rows,self.now,lambda day,now:{}))
+
+    def test_repeated_projection_clears_withdrawn_tenors_and_slopes(self):
+        from live_data import bond_table
+        from yield_panel import prepare, DE
+        for code in ("EUR", "USD", "JPY"):
+            rows = [dict(self.base, Währung=code, Quelle=DE if code == "EUR" else "official")]
+            bonds = bond_table(rows)
+            self.assertIn(code, prepare(bonds, rows, self.now, lambda day, now: {5: 2.99, 10: 3.12}))
+            rows[0]["Letzter Abruf"] = "Fehlgeschlagen; letzter geprüfter Wert"
+            self.assertFalse(prepare(bonds, rows, self.now))
+            for col in ("5Y Rendite", "10Y Rendite", "Quelle 5Y", "Quelle 10Y",
+                        "5Y minus 2Y", "10Y minus 2Y", "10Y minus 5Y"):
+                self.assertEqual(bonds[0][col], "N/A")
+            self.assertEqual(bonds[0]["Status (5Y)"], "Nicht verfügbar")
+            self.assertNotEqual(bonds[0]["2Y Rendite"], "N/A")
+        rows = [dict(self.base, Währung="EUR", Quelle=DE)]
+        bonds = bond_table(rows)
+        prepare(bonds, rows, self.now, lambda day, now: {5: 2.99, 10: 3.12})
+        self.assertFalse(prepare(bonds, rows, self.now, lambda day, now: {}))
+        self.assertEqual(bonds[0]["10Y minus 2Y"], "N/A")
+        self.assertEqual(bonds[0]["Quelle 5Y"], "N/A")
 
     def test_eur_and_jpy_allow_only_matching_optional_identifiers(self):
         from pair_comparison import observation_reading

@@ -386,6 +386,38 @@ class YieldComparisonTests(unittest.TestCase):
                "Erfolgreich geprüft": day + "T23:00:00Z", "Letzter Abruf": "Siehe Prüfzeit"}
         return bond_table([row], points)[0]
 
+    def test_release_day_uses_market_date_and_cannot_be_earlier_than_the_observation(self):
+        from official_yields import JAPAN_MOF_CURRENT_URL
+        for code, release, expected in (
+                ("USD", "2026-11-01", False), ("USD", DAY, True),
+                ("USD", "2026-11-03", False), ("USD", "2026-11-31", False),
+                ("JPY", "2026-11-03", True), ("JPY", "2026-11-04", False)):
+            item = self.history()
+            item["currency"] = code
+            obs = item["observations"]["Geldpolitik"]
+            obs["release_date_known"] = release
+            if code == "JPY":
+                obs.update(source="Japan MOF 2Y constant maturity", source_url=JAPAN_MOF_CURRENT_URL,
+                           series_id="2Y")
+            records = {CURR.replace("USD", code): item}
+            with self.subTest(code=code, release=release):
+                self.assertEqual(bool(self.points(records)), expected)
+                self.assertEqual(bool(public_history(records, NOW)[0]), expected)
+
+    def test_release_day_not_yet_reached_at_check_cannot_use_later_batch_time(self):
+        from official_yields import JAPAN_MOF_CURRENT_URL
+        item = self.history()
+        item.update(currency="JPY", collector_completed_at=DAY+"T15:01:00Z",
+                    eligibility_checked_at=DAY+"T15:01:02Z")
+        item["factor_checked_at"] = {f: DAY+"T14:59:00Z" for f in FACTORS if f != "PMI"}
+        obs = item["observations"]["Geldpolitik"]
+        obs.update(source="Japan MOF 2Y constant maturity", source_url=JAPAN_MOF_CURRENT_URL,
+                   series_id="2Y", release_date_known="2026-11-03")
+        data = {CURR.replace("USD", "JPY"): item}
+        self.assertFalse(self.points(data))
+        item["factor_checked_at"]["Geldpolitik"] = DAY+"T15:00:00Z"
+        self.assertTrue(self.points(data))
+
     def test_exact_week_and_real_zero_without_exposing_other_record_fields(self):
         points = self.points({CURR: self.history()})
         shown = self.shown(points)

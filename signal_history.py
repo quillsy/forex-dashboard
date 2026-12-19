@@ -12,7 +12,8 @@ import math
 from pathlib import Path
 import re
 
-from live_data import CURRENCIES, FACTORS, MODEL, _macro_validation_error, _provisional, requires_hourly_check
+from live_data import (CURRENCIES, FACTORS, MODEL, _macro_validation_error, _provisional,
+                       _yield_times, requires_hourly_check)
 from source_contracts import publication_hold
 
 
@@ -154,6 +155,10 @@ def _currency(key, record, now):
                     _check(checked - verified < timedelta(hours=1))
             elif hourly and not (observation.get("checked_at") or observation.get("policy_verified_at")):
                 gaps.append(factor)
+            if factor == "Geldpolitik" and observation.get("release_date_known") is not None:
+                # A later batch completion cannot make tomorrow's local release
+                # available at an earlier individual check.
+                _check(_yield_times(code, observation, verified or completed))
             if estimate:
                 _check_estimate(code, factor, observation, record["factor_scores"][factor],
                                 completed, checked, verified)
@@ -329,7 +334,9 @@ def _yield_points(rows, records, clocks):
             else:
                 canonical = json.dumps(raw, sort_keys=True, separators=(",", ":"), allow_nan=False)
                 verified = _timestamp(clocks[hashlib.sha256(canonical.encode()).hexdigest()])
-            _check(verified <= _timestamp(row["collector_completed_at"]) <= captured < verified + timedelta(hours=1))
+            completed = _timestamp(row["collector_completed_at"])
+            _check(verified <= completed <= captured < verified + timedelta(hours=1))
+            _check(_yield_times(code, obs, verified))
             day = date.fromisoformat(obs["date"])
             _check(day <= verified.date() and day.weekday() < 5 and (captured.date() - day).days < 15)
             identity = (code, day)

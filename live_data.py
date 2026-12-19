@@ -751,7 +751,7 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
         reference = datetime.strptime(observation.get("date"), "%Y-%m-%d").replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return False, "Referenzperiode fehlt"
-    if factor == "PMI" and not _pmi_pair_matches(record, reference, now):
+    if factor == "PMI" and not _pmi_pair_matches(record, reference, now, currency, batch):
         return False, "PMI-Paar, Referenzmonat oder Berechnung nicht bestätigt"
     identity = (factor, observation.get("source"), observation.get("series_id"))
     if identity in _EA21_MONTHLY:
@@ -1261,7 +1261,7 @@ def _public_pmi_fields(obs):
     return all(v is None or public.get(k) == v for k, v in obs.items())
 
 
-def _pmi_pair_matches(record, reference, now):
+def _pmi_pair_matches(record, reference, now, currency, batch):
     """Recheck the stored pair independently of the collector and any cached total."""
     obs = record["observation"]
     month = reference.date().isoformat()
@@ -1276,11 +1276,23 @@ def _pmi_pair_matches(record, reference, now):
             or current_freshness(record, checked, "PMI") != status
             or current_freshness(record, now, "PMI") not in ("FRESH", "AGING")):
         return False
-    for data in (obs, record):
-        if data.get("published_at") is not None:
-            published = timestamp(data["published_at"])
-            if published is None or not reference <= published <= checked:
+    # A month-end freshness badge does not establish a completed local month.
+    # Recheck the same boundary for a cached publication and its confirmation.
+    from pair_comparison import release_day
+    try:
+        if release_day(currency, checked).replace(day=1) <= reference.date():
+            return False
+        if batch is not None:
+            completed = timestamp(batch.get("completed_at"))
+            if completed is None or not checked <= completed <= now:
                 return False
+        if record.get("published_at") is not None or obs.get("published_at") is not None:
+            published = timestamp(obs.get("published_at"))
+            if (published is None or published != timestamp(record.get("published_at"))
+                    or published > checked or release_day(currency, published).replace(day=1) <= reference.date()):
+                return False
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        return False
     for key in ("m_src", "s_src"):
         label = obs.get(key)
         if not isinstance(label, str) or label.strip().upper() in ("", "N/A", "NA", "NONE", "UNAVAILABLE", "UNKNOWN"):

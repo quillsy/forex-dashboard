@@ -32,6 +32,38 @@ def pmi_fixture(day='2026-08-01', **changes):
 
 
 class PmiCacheTests(unittest.TestCase):
+    @patch("live_data.publication_hold", return_value=None)
+    def test_final_pair_waits_for_month_end_in_each_survey_market(self, _licensed):
+        # Midnight at the start of September in each survey market, expressed in UTC.
+        boundaries = dict(USD="09-01T04", EUR="08-31T22", GBP="08-31T23", CHF="08-31T22",
+                          CAD="09-01T04", JPY="08-31T15", AUD="08-31T14", NZD="08-31T12")
+        self.assertEqual(set(boundaries), set(live.CURRENCIES))
+        for code, utc_time in boundaries.items():
+            with self.subTest(code=code):
+                end = datetime.fromisoformat("2026-" + utc_time + ":00:00+00:00")
+                before = (end - timedelta(microseconds=1)).isoformat()
+                def build(checked, published):
+                    return live.build_record("PMI", 25, pmi_fixture(published_at=published), "FRESH",
+                                             checked, currency=code)
+                self.assertIsNone(build(before, None)["score"])
+                self.assertIsNone(build(NOW.isoformat(), before)["score"])
+                valid = build(end.isoformat(), end.isoformat())
+                self.assertTrue(live.eligible(valid, end, "PMI", code)[0])
+
+    @patch("live_data.publication_hold", return_value=None)
+    def test_pmi_pair_cannot_move_the_publication_time_or_outlive_its_batch(self, _licensed):
+        published = NOW - timedelta(hours=1)
+        valid = live.build_record("PMI", 25, pmi_fixture(published_at=published.isoformat()),
+                                  "FRESH", NOW.isoformat(), currency="USD")
+        batch = {"completed_at": NOW.isoformat()}
+        self.assertTrue(live.eligible(valid, NOW, "PMI", "USD", batch=batch)[0])
+        for other in (None, (published - timedelta(seconds=1)).isoformat()):
+            changed = copy.deepcopy(valid)
+            changed["observation"]["published_at"] = other
+            self.assertFalse(live.eligible(changed, NOW, "PMI", "USD", batch=batch)[0])
+        for at in (None, (NOW-timedelta(seconds=1)).isoformat(), (NOW+timedelta(seconds=1)).isoformat()):
+            self.assertFalse(live.eligible(valid, NOW, "PMI", "USD", batch={"completed_at": at})[0])
+
     @patch('live_data.publication_hold', return_value=None)
     def test_core_pair_round_trip_uses_normalized_month_and_both_labels(self, _licensed):
         from test_core_regressions import load_core

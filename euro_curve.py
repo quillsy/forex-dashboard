@@ -84,7 +84,7 @@ def _eligible_day(now):
     record = core["currencies"]["EUR"]["Geldpolitik"]
     obs = record["observation"]
     completed = live_data.timestamp(core.get("completed_at"))
-    if (completed and completed <= now and obs.get("date") == day
+    if (completed and completed <= now and obs.get("date") == day and not record.get("last_error")
             and live_data._verified_2y("EUR", obs)
             and live_data.eligible(record, now, "Geldpolitik", "EUR")[0]):
         return day
@@ -109,15 +109,25 @@ def reserve(now):
     return True
 
 
-def refresh(now, fetch=request):
-    """Only invoked after the workflow has successfully pushed a fresh reservation."""
-    day, start, previous = _state(now)
+def refresh(now, fetch=request, *, clock=None):
+    """Only publish both legs after validation within the same reservation."""
+    day, start, previous = reservation = _state(now)
     require(day == _eligible_day(now) and previous < day and timedelta(0) <= now - start < timedelta(minutes=15))
-    result = {"date": day, "retrieved_at": now.astimezone(timezone.utc).isoformat()}
+    result = {"date": day}
+    checked = now.astimezone(timezone.utc)
     for years, (code, _) in SERIES.items():
         url = BASE + code[6:] + f"?format=csv&lang=en&startPeriod={day}&endPeriod={day}"
         result[str(years)] = _parse(fetch(url, limit=16384), years, day)
-    _rates(result, day, now)
+        # An overdue first leg cannot authorize a second request. Never
+        # backdate the completed curve to the start of its first request.
+        finished = datetime.now(timezone.utc) if clock is None else clock()
+        require(isinstance(finished, datetime) and finished.utcoffset() is not None)
+        finished = finished.astimezone(timezone.utc)
+        require(checked <= finished < start + timedelta(minutes=15))
+        require(_state(finished) == reservation and _eligible_day(finished) == day)
+        checked = finished
+    result["retrieved_at"] = checked.isoformat()
+    _rates(result, day, checked)
     save(DATA / FILE, result)
 
 

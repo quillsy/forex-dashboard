@@ -34,7 +34,12 @@ def prepare(bonds, factors, now=None, reader=None):
         row = rows.get(code, {})
         day = bond.get("Beobachtungstag")
         two = row.get("Wert")
-        bond.update({"5Y minus 2Y": "N/A", "10Y minus 5Y": "N/A", "Datenhinweis": "Keine bestätigte Zweijahresrendite."})
+        # Rebuild optional columns even on an early exit. The same table may
+        # be projected again after its source, deadline or latest check changes.
+        bond.update({"5Y Rendite": "N/A", "10Y Rendite": "N/A", "Status (5Y)": "Nicht verfügbar",
+                     "Quelle 5Y": "N/A", "Quelle 10Y": "N/A", "10Y minus 2Y": "N/A",
+                     "5Y minus 2Y": "N/A", "10Y minus 5Y": "N/A",
+                     "Datenhinweis": "Keine bestätigte Zweijahresrendite."})
         if (code not in LABELS or row.get("Status") != "Verfügbar" or day != row.get("Referenzperiode")
                 or not day or type(two) not in (float, int) or not (0 if code=="USD" else -5) <= two <= 30
                 or bond.get("2Y Rendite") == "N/A"):
@@ -58,15 +63,15 @@ def prepare(bonds, factors, now=None, reader=None):
                 rates = reader(day, now)
         valid = {y: rate for y, rate in rates.items() if y in (5,10) and type(rate) in (float,int)
                  and (0 if code=="USD" else -5) <= rate <= 30}
-        if code == "EUR":
-            for y, rate in valid.items():
-                bond[f"{y}Y Rendite"] = f"{rate:.2f} %".replace(".", ",")
-                bond[f"Quelle {y}Y"] = "Source: Deutsche Bundesbank"
-            if 5 in valid:
-                bond["Status (5Y)"] = "Geprüft"
-            if 10 in valid:
-                bond["10Y minus 2Y"] = spread(valid[10], two)
+        issuer = {"USD": "US Treasury", "JPY": "Japan MOF", "EUR": "Source: Deutsche Bundesbank"}[code]
+        precision = 3 if code == "JPY" else 2
+        for y, rate in valid.items():
+            bond[f"{y}Y Rendite"] = f"{rate:.{precision}f} %".replace(".", ",")
+            bond[f"Quelle {y}Y"] = issuer
+        if 10 in valid:
+            bond["10Y minus 2Y"] = spread(valid[10], two)
         if 5 in valid:
+            bond["Status (5Y)"] = "Geprüft"
             bond["5Y minus 2Y"] = spread(valid[5], two)
         if len(valid) == 2:
             bond["10Y minus 5Y"] = spread(valid[10], valid[5])
