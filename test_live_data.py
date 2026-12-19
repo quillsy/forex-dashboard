@@ -24,6 +24,119 @@ def treasury_fixture(day, policy, bond):
                 source_url=TREASURY_XML_URL + "?data=daily_treasury_yield_curve")
 
 
+def pmi_fixture(day='2026-08-01', **changes):
+    """Isolated checks of the pair contract, without claiming release rights."""
+    return dict({'date': day, 'm_ref': day, 's_ref': day, 'm_last': 54., 's_last': 51.,
+                 'm_src': 'Fixture M', 's_src': 'Fixture S', 'value': 52.5,
+                 'unit': 'index', 'frequency': 'monthly'}, **changes)
+
+
+class PmiCacheTests(unittest.TestCase):
+    @patch('live_data.publication_hold', return_value=None)
+    def test_core_pair_round_trip_uses_normalized_month_and_both_labels(self, _licensed):
+        from test_core_regressions import load_core
+        core = load_core()
+        source = core['get_all_pmi_data']()['USD']
+        source.update(m_src='Fixture M', s_src='Fixture S')
+        core['get_all_pmi_data'] = lambda *a, **k: {'USD': source}
+        details = core['compute_currency_details']('USD', NOW.date().isoformat(), factors_to_refresh=['PMI'])
+        row = live.build_record('PMI', details['PMI'], details['_observations']['PMI'],
+                                details['_freshness']['PMI'], NOW.isoformat())
+        self.assertTrue(live.eligible(row, NOW, 'PMI', 'USD')[0])
+        for field in ('date', 'm_ref', 's_ref'):
+            self.assertEqual(row['observation'][field], '2026-08-01')
+        for field in ('m_src', 's_src'):
+            self.assertEqual(row['observation'][field], source[field])
+
+    def test_simulated_country_clearance_never_applies_to_the_other_currencies(self):
+        def hold(currency, factor):
+            return None if currency == 'NZD' and factor == 'PMI' else 'held'
+
+        with patch.object(live, 'publication_hold', side_effect=hold):
+            prior = live.build_record('PMI', 25, pmi_fixture(), 'FRESH', NOW.isoformat(), currency='NZD')
+            self.assertTrue(live.eligible(prior, NOW, 'PMI', 'NZD')[0])
+            for code in (*live.CURRENCIES, None):
+                candidate = live.build_record('PMI', None, {}, 'UNAVAILABLE', NOW.isoformat(),
+                                              prior, 'SOURCE_UNAVAILABLE', currency=code)
+                self.assertEqual(candidate['score'] is not None, code == 'NZD')
+                self.assertEqual(live.eligible(prior, NOW, 'PMI', code)[0], code == 'NZD')
+                if code != 'NZD':
+                    self.assertEqual(candidate['observation'], {})
+
+    def test_hold_blocks_creation_and_reuse_even_with_a_mathematically_valid_pair(self):
+        with patch.object(live, 'publication_hold', return_value=None):
+            prior = live.build_record('PMI', 25, pmi_fixture(), 'FRESH', NOW.isoformat())
+            self.assertTrue(live.eligible(prior, NOW, 'PMI', 'EUR')[0])
+        for score, obs, validation in ((25, pmi_fixture(), 'VALID'), (None, {}, 'SOURCE_UNAVAILABLE')):
+            row = live.build_record('PMI', score, obs, 'FRESH', NOW.isoformat(), prior, validation)
+            self.assertIsNone(row['score'])
+            self.assertEqual(row['observation'], {})
+        for currency in live.CURRENCIES:
+            self.assertFalse(live.eligible(prior, NOW, 'PMI', currency)[0])
+
+    @patch('live_data.publication_hold', return_value=None)
+    def test_pair_rechecked_on_write_read_and_reuse(self, _licensed):
+        observation = pmi_fixture(next_due_at=(NOW + timedelta(days=2)).isoformat())
+        valid = live.build_record('PMI', 25, observation, 'FRESH', NOW.isoformat())
+        self.assertTrue(live.record_not_due(valid, 'EUR', 'PMI', NOW))
+        bad = [{'date': '2026-08-31'}, {'value': 52}, {'frequency': 'quarterly'}, {'unit': 'percent'},
+               {'freshness': 'STALE'}, {'source_url': 'unapproved'}, {'raw_response': {}},
+               {'published_at': (NOW + timedelta(seconds=1)).isoformat()}]
+        for component in ('m', 's'):
+            bad.extend({component + '_last': value} for value in
+                       (None, True, 0, -1, 101, float('nan'), float('inf'), '54'))
+            bad.extend({component + '_ref': ref} for ref in (None, 'Aug/26', '2026-07-01', '2026-10-01'))
+            bad.extend({component + '_src': src} for src in (None, ' ', 'N/A', 'https://example.invalid/'))
+            bad.append({component + '_freshness': 'STALE'})
+        for changes in bad:
+            with self.subTest(changes=changes):
+                row = live.build_record('PMI', 25, dict(observation, **changes), 'FRESH', NOW.isoformat())
+                self.assertIsNone(row['score'])
+                self.assertEqual(row['observation'], {})
+                cached = copy.deepcopy(valid)
+                cached['observation'].update(changes)
+                self.assertFalse(live.record_not_due(cached, 'EUR', 'PMI', NOW))
+                data = {'completed_at': NOW.isoformat(), 'currencies': {'EUR': {'PMI': cached}}}
+                self.assertIsNone(live.details('EUR', NOW, data)['PMI'])
+        for score in (True, '25', 20, float('nan')):
+            self.assertIsNone(live.build_record('PMI', score, observation, 'FRESH', NOW.isoformat())['score'])
+            self.assertFalse(live.eligible(dict(valid, score=score), NOW, 'PMI', 'EUR')[0])
+
+    @patch('live_data.publication_hold', return_value=None)
+    def test_outage_cannot_hide_components_or_renew_a_cached_pair(self, _licensed):
+        due = NOW + timedelta(hours=2)
+        observation = pmi_fixture(next_due_at=due.isoformat())
+        prior = live.build_record('PMI', 25, observation, 'FRESH', NOW.isoformat())
+        def outage(obs, old=prior, when=NOW + timedelta(minutes=5)):
+            return live.build_record('PMI', None, obs, None, when.isoformat(), old, 'SOURCE_UNAVAILABLE')
+        retained = outage({'frequency': 'monthly', 'published_at': None})
+        self.assertEqual(retained['last_error'], 'SOURCE_UNAVAILABLE')
+        for field in ('score', 'checked_at', 'next_due_at', 'expires_at', 'observation'):
+            self.assertEqual(retained[field], prior[field])
+        self.assertIsNone(outage({}, when=due)['score'])
+        self.assertIsNone(outage({}, old=dict(prior, score=0))['score'])
+        for component in ('m', 's'):
+            for suffix, value in (('_last', 53), ('_ref', '2026-09-01'), ('_src', 'Fixture change')):
+                self.assertIsNone(outage({component + suffix: value})['score'])
+        self.assertIsNone(outage(pmi_fixture(m_last=53, s_last=52))['score'])
+        incomplete = copy.deepcopy(prior)
+        incomplete['observation'].pop('s_last')
+        self.assertIsNone(outage({}, old=incomplete)['score'])
+
+    @patch('live_data.publication_hold', return_value=None)
+    def test_age_and_score_bounds_are_independent_of_cached_totals(self, _licensed):
+        for index, expected in ((100, 100), (1, -100), (50, 0)):
+            obs = pmi_fixture('2026-06-01', value=index, m_last=index, s_last=index)
+            aged = live.build_record('PMI', expected, obs, 'AGING', NOW.isoformat())
+            self.assertTrue(live.eligible(aged, NOW, 'PMI', 'EUR')[0])
+            self.assertIsNone(live.build_record('PMI', expected, obs, 'FRESH', NOW.isoformat())['score'])
+            # A stale pair cannot be revived by editing its outer deadlines.
+            future = (NOW + timedelta(days=50)).isoformat()
+            aged.update(expires_at=future, next_due_at=future)
+            self.assertFalse(live.eligible(aged, NOW + timedelta(days=30), 'PMI', 'EUR')[0])
+        self.assertIsNone(live.build_record('PMI', 25, pmi_fixture('2026-10-01'), 'FRESH', NOW.isoformat())['score'])
+
+
 class LiveDataTests(unittest.TestCase):
     def eurostat_gdp_period(self, quarter='2026-Q3', value=1.3):
         # Pure future fixture: this is not a published Q3 value or release time.
@@ -934,6 +1047,7 @@ class LiveDataTests(unittest.TestCase):
         data={'completed_at':NOW.isoformat(),'currencies':{'EUR':records}}
         self.assertEqual(live.details('EUR',NOW,data)['_completeness'],80)
         with patch.object(live, 'publication_hold', return_value=None):  # Simulate licensed surveys.
+            records['PMI'] = live.build_record('PMI', 25, pmi_fixture(), 'FRESH', NOW.isoformat())
             self.assertEqual(live.details('EUR',NOW,data)['_completeness'],100)
             records['PMI']['validation']='UNVERIFIED'
             self.assertEqual(live.details('EUR',NOW,data)['_completeness'],80)
@@ -3045,7 +3159,7 @@ class ONSFollowingReleaseGateTests(unittest.TestCase):
             'Arbeitsmarkt': live.build_record('Arbeitsmarkt', 25, {
                 'value': 4.0, 'date': '2026-08-31', 'source': 'ONS', 'series_id': 'MGSX/LMS',
                 'source_url': LABOUR_URL, 'release_date_known': '2026-10-20'}, 'FRESH', before.isoformat()),
-            'PMI': live.build_record('PMI', 25, {'value': 55.0, 'date': '2026-09-30'}, 'FRESH', before.isoformat()),
+            'PMI': live.build_record('PMI', 25, pmi_fixture('2026-09-01'), 'FRESH', before.isoformat()),
             'Geldpolitik': live.build_record('Geldpolitik', 25, {
                 'policy_rate': 3.75, 'yield_2y': 3.75, 'date': '2026-10-21',
                 'series_id': 'fixture-gilt', 'frequency': 'daily'}, 'FRESH', before.isoformat()),

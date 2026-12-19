@@ -227,9 +227,26 @@ def load(path=PATH):
     return _load_file(path)
 
 
+def _macro_validation_error(currency, factor, record, completed):
+    """Recheck the original instrument and fixed score at the batch cut-off."""
+    from pair_comparison import observation_reading
+    reading = observation_reading(currency, factor, record.get("observation"), completed)
+    if reading is None:
+        return "Makroreihe, Quelle oder Bezugszeitraum nicht bestätigt"
+    value = float(reading.value)
+    if factor == "Inflation":
+        expected = (value - 2.) * 50.
+    elif factor == "Arbeitsmarkt":
+        expected = (5. - value) / 3. * 100.
+    else:
+        expected = (value - 1.5) / 1.5 * 100.
+    if not _score_matches(record, expected):
+        return "CORE-Score passt nicht zur Makroreihe"
+    return None
+
+
 def _validated_view(data, directory):
     """Apply instrument and score checks to the selected batch, leaving the collector cache untouched."""
-    from pair_comparison import observation_reading
     batch = _bound_policy_deadlines(data, directory)
     completed = timestamp(batch.get("completed_at"))
     currencies = batch.get("currencies")
@@ -241,19 +258,9 @@ def _validated_view(data, directory):
                 record = records.get(factor)
                 if not isinstance(record, dict) or record.get("validation") != "VALID":
                     continue
-                reading = observation_reading(currency, factor, record.get("observation"), completed)
-                if reading is None:
-                    record.update(validation="UNVERIFIED", reason="Makroreihe, Quelle oder Bezugszeitraum nicht bestätigt")
-                    continue
-                value = float(reading.value)
-                if factor == "Inflation":
-                    expected = (value - 2.) * 50.
-                elif factor == "Arbeitsmarkt":
-                    expected = (5. - value) / 3. * 100.
-                else:
-                    expected = (value - 1.5) / 1.5 * 100.
-                if not _score_matches(record, expected):
-                    record.update(validation="UNVERIFIED", reason="CORE-Score passt nicht zur Makroreihe")
+                error = _macro_validation_error(currency, factor, record, completed)
+                if error:
+                    record.update(validation="UNVERIFIED", reason=error)
     return _explain_bea_denial(batch, directory)
 
 
@@ -542,7 +549,12 @@ def _source_due(record, observation):
     return min(outer, inner) if inner is not None else outer
 
 
-def eligible(record, now=None, factor=None, currency=None):
+def eligible(record, now=None, factor=None, currency=None, *, batch=None):
+    """Check a record or, with its live batch, also verify the inflation contract.
+
+    Standalone records are used to track release deadlines before assembly.
+    A completed live snapshot must also prove the source and recomputed score.
+    """
     now = now or now_utc()
     if not isinstance(record, dict):
         return False, "Daten fehlen oder sind nicht validiert"
@@ -568,6 +580,17 @@ def eligible(record, now=None, factor=None, currency=None):
     factor = factor if factor is not None else record.get("factor")
     if not isinstance(observation, dict) or factor not in FACTORS:
         return False, "Belegte Faktor-Beobachtung fehlt"
+    if factor == "Inflation":
+        if type(record["score"]) not in (int, float) or not -100 <= record["score"] <= 100:
+            return False, "CORE-Score außerhalb des gültigen Bereichs"
+        if batch is not None and (all(code in batch.get("currencies", {}) for code in CURRENCIES)
+                                  or ("model_version" in batch and "eligible_factors" in batch)):
+            completed = timestamp(batch.get("completed_at"))
+            if completed is None or completed > now:
+                return False, "Kein abgeschlossener Live-Datensatz"
+            error = _macro_validation_error(currency, factor, record, completed)
+            if error:
+                return False, error
     # Missing provenance must not turn a daily yield into an unchecked
     # legacy value, including in batches supplied directly to the reader.
     if "treasury_comparison" in record:
@@ -587,6 +610,8 @@ def eligible(record, now=None, factor=None, currency=None):
         reference = datetime.strptime(observation.get("date"), "%Y-%m-%d").replace(tzinfo=timezone.utc)
     except (TypeError, ValueError):
         return False, "Referenzperiode fehlt"
+    if factor == "PMI" and not _pmi_pair_matches(record, reference, now):
+        return False, "PMI-Paar, Referenzmonat oder Berechnung nicht bestätigt"
     identity = (factor, observation.get("source"), observation.get("series_id"))
     if identity in _EA21_MONTHLY:
         if (currency not in (None, "EUR") or
@@ -803,7 +828,7 @@ def details(currency, now=None, data=None):
     for factor in FACTORS:
         record = records.get(factor, {})
         record = record if isinstance(record, dict) else {}
-        valid, reason = eligible(record, now, factor=factor, currency=currency)
+        valid, reason = eligible(record, now, factor=factor, currency=currency, batch=data)
         if not result['_live_checked'] and valid:
             valid, reason = False, 'Kein abgeschlossener Live-Datensatz'
         result[factor] = number(record.get("score")) if valid else None
@@ -1053,8 +1078,81 @@ def _observed_frontier(factor, observation):
     return _release_frontier(factor, observation)
 
 
-def build_record(factor, score, observation, freshness, checked_at, previous=None, validation="VALID", reason=None):
+_PMI_FIELDS = frozenset("date m_ref s_ref m_last s_last m_src s_src value frequency unit freshness "
+                        "source series_id published_at next_due_at needs_hourly_check".split())
+
+
+def _public_pmi_fields(obs):
+    """Reject unprojectable fields before writing and on direct cache reads."""
+    for key, value in obs.items():
+        if key not in OBS_FIELDS:
+            return False
+        if value is not None and (key not in _PMI_FIELDS or type(value) not in (str, int, float, bool)):
+            return False
+    public = public_observation(obs)
+    return all(v is None or public.get(k) == v for k, v in obs.items())
+
+
+def _pmi_pair_matches(record, reference, now):
+    """Recheck the stored pair independently of the collector and any cached total."""
+    obs = record["observation"]
+    month = reference.date().isoformat()
+    checked = timestamp(record.get("checked_at"))
+    if (not _public_pmi_fields(obs) or reference.day != 1
+            or any(obs.get(key) != month for key in ("date", "m_ref", "s_ref"))
+            or obs.get("frequency") != "monthly" or obs.get("unit") != "index"
+            or checked is None or checked > now or reference > checked):
+        return False
+    status = record.get("freshness")
+    if (status not in ("FRESH", "AGING") or obs.get("freshness") not in (None, status)
+            or current_freshness(record, checked, "PMI") != status
+            or current_freshness(record, now, "PMI") not in ("FRESH", "AGING")):
+        return False
+    for data in (obs, record):
+        if data.get("published_at") is not None:
+            published = timestamp(data["published_at"])
+            if published is None or not reference <= published <= checked:
+                return False
+    for key in ("m_src", "s_src"):
+        label = obs.get(key)
+        if not isinstance(label, str) or label.strip().upper() in ("", "N/A", "NA", "NONE", "UNAVAILABLE", "UNKNOWN"):
+            return False
+    m, s, mean = (obs.get(k) for k in ("m_last", "s_last", "value"))
+    if (any(type(v) not in (int, float) or not 0 < v <= 100 for v in (m, s, mean))
+            or type(record.get("score")) not in (int, float)):
+        return False
+    expected = (m + s) / 2
+    return (math.isclose(mean, expected, rel_tol=0., abs_tol=1e-10)
+            and _score_matches(record, (expected - 50.) * 10.))
+
+
+def build_record(factor, score, observation, freshness, checked_at, previous=None, validation="VALID", reason=None, *, currency=None):
     """Keep release knowledge independent of unsuccessful observation checks."""
+    if factor == "PMI":
+        checked = timestamp(checked_at)
+        if checked is None:
+            raise ValueError("UTC_CHECK_TIME_REQUIRED")
+        hold = publication_hold(currency, factor)
+        blocked = _blocked_record(factor, hold or "PMI-Paar nicht bestätigt", checked_at)
+        if hold or not isinstance(observation, dict):
+            return blocked
+        if validation == "SOURCE_UNAVAILABLE":
+            # Only a pure transport outage can reuse an eligible pair. Even
+            # a single new component, source or period invalidates fallback.
+            defaults = {"frequency": "monthly", "unit": "index"}
+            if (score is not None or any(v is not None and v != defaults.get(k) for k, v in observation.items())
+                    or not eligible(previous, checked, factor=factor, currency=currency)[0]):
+                return blocked
+        else:
+            observation = dict(observation)
+            if (validation != "VALID" or type(score) not in (int, float)
+                    or freshness not in ("FRESH", "AGING")
+                    or any(observation.pop(k, freshness) != freshness for k in ("m_freshness", "s_freshness"))
+                    or not _public_pmi_fields(observation)):
+                return blocked
+        record = _build_record(factor, score, observation, freshness, checked_at, previous, validation)
+        record.pop("reason", None)
+        return record if eligible(record, checked, factor=factor, currency=currency)[0] else blocked
     record = _build_record(factor, score, observation, freshness, checked_at,
                            previous, validation, reason)
     frontier = None
@@ -1662,14 +1760,16 @@ def collect(app, path=PATH):
                 elif validation == "VALID" and number(observation.get("yield_2y")) is None:
                     reason = "Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar"
             if validation == "VALID":
-                observation.setdefault("unit", "percent per annum" if factor == "Geldpolitik" else "percent YoY" if factor in ("Inflation", "GDP") else "percent of labour force")
+                observation.setdefault("unit", "percent per annum" if factor == "Geldpolitik"
+                                       else "percent YoY" if factor in ("Inflation", "GDP")
+                                       else "index" if factor == "PMI" else "percent of labour force")
                 if factor in ("Arbeitsmarkt", "GDP"):
                     observation.setdefault("seasonal_adjustment", "SA")
                 elif factor == "Inflation":
                     observation.setdefault("seasonal_adjustment", "NSA")
             record = build_record(factor, raw.get(factor), observation,
                 raw.get("_freshness", {}).get(factor, "UNAVAILABLE"), checked_at,
-                previous.get("currencies", {}).get(currency, {}).get(factor), validation, reason)
+                previous.get("currencies", {}).get(currency, {}).get(factor), validation, reason, currency=currency)
             if factor == "Geldpolitik":
                 record = _protect_yield_day(currency, record, prior_records.get(factor), checked_at)
                 if currency == "USD":
@@ -1773,7 +1873,7 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
         for factor in FACTORS:
             record = data.get("currencies", {}).get(currency, {}).get(factor, {})
             record = record if isinstance(record, dict) else {}
-            valid, reason = eligible(record, now, factor=factor, currency=currency)
+            valid, reason = eligible(record, now, factor=factor, currency=currency, batch=data)
             if not completed and valid:
                 valid, reason = False, "Kein abgeschlossener Live-Datensatz"
             if factor == "Geldpolitik" and record.get("last_error") == "POLICY_RECHECK_FAILED":

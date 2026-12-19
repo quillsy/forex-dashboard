@@ -248,6 +248,10 @@ def _validate(documents, now):
                     raise Invalid()
                 for field in (('policy_rate', 'yield_2y') if factor == 'Geldpolitik' else ('value',)):
                     _number(observation.get(field))
+                # Check the claim itself. A wrong score or series must not enter
+                # storage even if the incoming coverage count excludes this row.
+                if factor == 'Inflation' and live_data._macro_validation_error(currency, factor, record, completed):
+                    raise Invalid()
     for field in live_data.BLS_ATTEMPT_FIELDS:
         values = core.get(field, {})
         _keys(values, {'Inflation', 'Arbeitsmarkt'})

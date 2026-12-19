@@ -23,7 +23,7 @@ FUNCTIONS = {
     'compute_currency_professional_score_and_regime_custom', 'get_pair_signal_and_badge',
     'get_surprise_points', 'format_score', 'pair_core_is_complete',
 }
-CONSTANTS = {'CORE_FACTOR_WEIGHTS', 'UNEMP_SERIES', 'GDP_SERIES', 'YIELD_2Y_SERIES', 'CPI_SERIES', 'PMI_SERIES'}
+CONSTANTS = {'CORE_FACTOR_WEIGHTS', 'UNEMP_SERIES', 'GDP_SERIES', 'YIELD_2Y_SERIES', 'CPI_SERIES'}
 
 
 def load_core():
@@ -179,6 +179,39 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-28')[0], 77.5)
         self.assertIsNone(self.core['get_composite_pmi_score']('USD', '2026-09-29')[0])
 
+    def test_pmi_context_uses_only_valid_pairs_and_no_unrelated_proxies(self):
+        from unittest.mock import Mock
+        names = {'detect_market_regime', 'compute_macro_momentum', 'compute_correction_score',
+                 'get_china_pmi_fred', 'get_oil_price', 'get_milk_price'}
+        tree = ast.parse(Path(__file__).with_name('app.py').read_text())
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        ns = self.core
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), '<context>', 'exec'), ns)
+        ns.update(get_vix_value=lambda *_: 18., get_latest_cot_percentile=lambda *_: 50.,
+                  get_cpi_yoy_value=lambda *_: 2., get_gdp_yoy_value=lambda *_: .2,
+                  get_unemployment_value=lambda *_: 6., YIELD_SERIES={'USD': 'DGS2'},
+                  get_fred_data_historical=Mock(return_value=(None, None, False)))
+        row = dict(m_last=44., m_prev=45., m_ref='Aug/26', s_last=46., s_ref='Jul/26')
+        ns['get_all_pmi_data'] = lambda *a, **k: {'USD': row}
+        self.assertEqual(ns['detect_market_regime']('USD', '2026-09-06'), 'Normal')
+        self.assertEqual(ns['compute_macro_momentum']('USD', '2026-09-06'), 0)
+        row['s_ref'] = '2026-08-31'
+        self.assertEqual(ns['detect_market_regime']('USD', '2026-09-06'), 'Growth')
+        obs = ns['_pmi_observation']('USD', '2026-09-06')
+        self.assertEqual((obs['date'], obs['m_ref'], obs['s_ref']), ('2026-08-01',) * 3)
+        self.assertEqual((obs['unit'], obs['frequency']), ('index', 'monthly'))
+        self.assertNotIn('m_prev', obs)
+        ns['get_fred_data_historical'].reset_mock()
+        for code in ('AUD', 'CAD', 'NZD'):
+            self.assertEqual(ns['compute_correction_score'](code, '2026-09-06'), 0)
+        ns['get_fred_data_historical'].assert_not_called()
+        trends = ns['get_series_trend_points'] = Mock(return_value=10.)
+        surprises = ns['get_surprise_points'] = Mock(return_value=5.)
+        details = self.score()[4]
+        self.assertEqual(details['_trend_details']['pmi_trend'], 0)
+        self.assertNotIn('MANEMP', [call.args[0] for call in trends.call_args_list])
+        self.assertNotIn('Wachstum', [call.args[1] for call in surprises.call_args_list])
+
     def test_monthly_age_boundaries_and_badges(self):
         freshness = self.core['observation_freshness']
         self.assertEqual(freshness('Jun/26', '2026-08-14', 45, 90, True), 'FRESH')
@@ -240,6 +273,10 @@ class CoreRegressionTests(unittest.TestCase):
                          'observation': {'date': '2026-09-12', 'value': 2.0,
                                          'policy_rate': 2.0, 'yield_2y': 2.0}}
                 for factor in live.FACTORS}
+            dataset['currencies'][curr]['PMI']['observation'] = dict(
+                m_ref='2026-08-01', s_ref='2026-08-01', date='2026-08-01',
+                m_last=48., s_last=52., value=50., frequency='monthly', unit='index',
+                m_src='Manufacturing fixture', s_src='Services fixture')
         # Match the monetary scores to same-day nominal two-year contracts.
         from official_yields import TREASURY_SOURCE, TREASURY_XML_URL
         dataset['currencies']['USD']['Geldpolitik']['observation'].update(

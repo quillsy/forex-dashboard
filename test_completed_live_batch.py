@@ -212,7 +212,10 @@ class CompletedLiveBatchTests(unittest.TestCase):
     def test_complete_current_batch_can_have_a_genuine_zero_core(self, _licensed):
         data = batch(NOW.isoformat())
         data['currencies']['CHF']['PMI'] = live_data.build_record('PMI', 0.0,
-            {'value': 50.0, 'date': '2026-08-31', 'source': 'Official fixture'}, 'FRESH', NOW.isoformat())
+            dict(value=50., date='2026-08-01', source='Official fixture',
+                 m_last=50., s_last=50., m_ref='2026-08-01', s_ref='2026-08-01',
+                 m_src='Manufacturing fixture', s_src='Services fixture',
+                 frequency='monthly', unit='index'), 'FRESH', NOW.isoformat())
         data['currencies']['CHF']['Geldpolitik']['observation'].update(policy_rate=3.0, yield_2y=3.0)
         for record in data['currencies']['CHF'].values():
             record['score'] = 0.0

@@ -135,7 +135,7 @@ class MonthlyFloorTests(unittest.TestCase):
         docs = snapshot_fixture(NOW)
         core, status = (docs[name] for name in shared.FILES[:2])
         rows = core["currencies"]["EUR"]
-        rows["Inflation"] = record("Inflation")
+        rows["Inflation"] = record("Inflation", value=2.0)  # Matches the fixture's neutral score.
         rows["Arbeitsmarkt"] = record("Arbeitsmarkt", "2026-10", record("Arbeitsmarkt"))
         core.update(status="PARTIAL", eligible_factors=1)
         status["last_run_status"] = "PARTIAL"
@@ -532,6 +532,74 @@ class MacroReadingTests(unittest.TestCase):
             record = batch["currencies"]["CAD"][factor]
             self.assertEqual(record["validation"], "VALID")
             self.assertEqual(record["score"], expected)
+
+
+class InflationBatchTests(unittest.TestCase):
+    def setUp(self):
+        from official_bls import PINNED_DUES, _pdf_url
+        from pair_comparison import CONTRACTS
+
+        # Synthetic observations at a common cut-off, with real series metadata.
+        self.docs = snapshot_fixture(NOW)
+        self.core, status = (self.docs[name] for name in shared.FILES[:2])
+        self.core.update(status="PARTIAL", eligible_factors=8)
+        status["last_run_status"] = "PARTIAL"
+        status["components"]["live_core"].update(status="PARTIAL", eligible_factors=8)
+        rows = self.core["currencies"]
+        rows["EUR"]["Inflation"] = record("Inflation", value=2.0)
+        urls = {
+            "USD": "https://fred.stlouisfed.org/series/CPIAUCNS",
+            "GBP": "https://www.ons.gov.uk/economy/inflationandpriceindices/timeseries/d7g7/mm23/data",
+            "JPY": "https://www.e-stat.go.jp/en/stat-search/database?layout=dataset&statdisp_id=0004052037",
+            "CHF": "https://dam-api.bfs.admin.ch/hub/api/dam/assets/36835032/master",
+            "CAD": "https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=1810000401",
+            "AUD": "https://data.api.abs.gov.au/rest/data/CPI/3.10001.10.50.M",
+            "NZD": "https://www.stats.govt.nz/information-releases/consumers-price-index-september-2026-quarter/",
+        }
+        for code, url in urls.items():
+            source, series = CONTRACTS[code, "Inflation"]
+            obs = dict(source=source, series_id=series, source_url=url, value=2., unit="annual percent change",
+                       seasonal_adjustment="NSA", date="2026-10-31", reference_period="2026-10", frequency="monthly")
+            if code == "NZD":
+                obs.update(date="2026-09-30", reference_period="2026-Q3", frequency="quarterly")
+            if code == "GBP":
+                obs.update(release_date_known="2026-11-18")
+            if code == "USD":
+                due = PINNED_DUES["Inflation"]
+                obs.update(published_at=due["2026-10"], next_due_at=due["2026-11"], bls_release_period="2026-10",
+                           bls_release_url=_pdf_url("Inflation", live.timestamp(due["2026-10"])))
+            rows[code]["Inflation"] = live.build_record("Inflation", 0., obs, "FRESH", NOW.isoformat())
+
+    def test_completed_batches_require_original_series_and_recomputed_score(self):
+        self.assertEqual(shared._validate(self.docs, NOW), NOW)
+        for code in live.CURRENCIES:
+            self.assertEqual(live.details(code, NOW, self.core)["Inflation"], 0.)
+            for field, value in (("score", 101), ("score", -1), ("unit", "index"), ("source", "different"),
+                                 ("series_id", "wrong"), ("source_url", None), ("value", 1.5)):
+                with self.subTest(code=code, field=field, mutation=value):
+                    docs = copy.deepcopy(self.docs)
+                    batch = docs[shared.FILES[0]]
+                    row = batch["currencies"][code]["Inflation"]
+                    (row if field == "score" else row["observation"])[field] = value
+                    self.assertFalse(live.eligible(row, NOW, "Inflation", code, batch=batch)[0])
+                    result = live.details(code, NOW, batch)
+                    self.assertIsNone(result["Inflation"])
+                    self.assertEqual(result["_completeness"], 0)
+                    with self.assertRaises(shared.Invalid):
+                        shared._validate(docs, NOW)
+                    self.assertEqual(row["validation"], "VALID")  # Read-only checks.
+
+    def test_missing_header_cannot_bypass_direct_batch_check(self):
+        row = self.core["currencies"]["USD"]["Inflation"]
+        row["score"] = -1
+        batch = {key: self.core[key] for key in ("currencies", "completed_at")}
+        self.assertIsNone(live.details("USD", NOW, batch)["Inflation"])
+        self.assertEqual(live.details("EUR", NOW, batch)["Inflation"], 0.)
+        with patch.object(live, "load", return_value=batch), patch.object(live, "now_utc", return_value=NOW):
+            rows = live.render_status(MagicMock(), return_rows=True)
+        inflation = {r["Währung"]: r["Wert"] for r in rows if r["Faktor"] == "Inflation"}
+        self.assertIsNone(inflation["USD"])
+        self.assertEqual(inflation["EUR"], 2.)
 
 
 class CompletedReleaseTests(unittest.TestCase):

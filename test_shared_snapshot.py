@@ -230,6 +230,22 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual(result, {'outcome': 'UNAVAILABLE'})
         self.assertEqual(shared.current_shared_directory(self.root), previous)
 
+    def test_expired_inflation_must_still_prove_its_score_when_coverage_is_zero(self):
+        docs = fixture(NOW)
+        observation = dict(source="Statistics Canada", series_id="v41690973",
+                           source_url="https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=1810000401",
+                           value=2., unit="annual percent change", seasonal_adjustment="NSA",
+                           reference_period="2025-12", date="2025-12-31", frequency="monthly")
+        row = live_data.build_record("Inflation", 0., observation, "FRESH", (NOW - timedelta(hours=2)).isoformat())
+        docs[shared.FILES[0]]["currencies"]["CAD"]["Inflation"] = row
+        # A previously valid observation may remain in an archive after the
+        # hourly check expires. It contributes nothing to the declared count.
+        self.assertFalse(live_data.eligible(row, NOW, "Inflation", "CAD")[0])
+        self.assertEqual(shared._validate(docs, NOW), NOW)
+        row["score"] = 1.
+        with self.assertRaises(shared.Invalid):
+            shared._validate(docs, NOW)
+
     def test_display_reuses_in_progress_reader_across_sessions(self):
         poll = shared._DisplayPoll()
         gate = threading.Event()

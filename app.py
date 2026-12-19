@@ -3100,57 +3100,21 @@ def get_house_price_index(target_date=None):
     return 0.0
 
 def get_china_pmi_fred(target_date=None):
-    try:
-        fred_key = FRED_KEY
-        if target_date is None:
-            dt_str = datetime.now().strftime("%Y-%m-%d")
-        else:
-            dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
-            
-        val, _, _ = get_fred_data_historical("CVPMA", dt_str, fred_key)
-        if val is None:
-            return 0.0
-        return float(np.clip(val - 50.0, -5.0, 5.0))
-    except Exception:
-        return 0.0
+    """No verified historical China PMI level is available for this correction."""
+    # A centered change between -5 and 5 cannot be compared to an index of 50.
+    return None
+
 
 def get_oil_price(target_date=None):
-    try:
-        fred_key = FRED_KEY
-        if target_date is None:
-            dt_str = datetime.now().strftime("%Y-%m-%d")
-        else:
-            dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
-            
-        dt_3m_ago = (pd.to_datetime(dt_str) - timedelta(days=90)).strftime("%Y-%m-%d")
-        val_now, _, _ = get_fred_data_historical("DCOILWTICO", dt_str, fred_key)
-        val_3m, _, _ = get_fred_data_historical("DCOILWTICO", dt_3m_ago, fred_key)
-        
-        if val_now is None or val_3m is None or val_3m == 0:
-            return 0.0
-        chg = (val_now - val_3m) / val_3m * 100.0
-        return float(np.clip(chg / 10.0 * 5.0, -5.0, 5.0))
-    except Exception:
-        return 0.0
+    """No qualified dated USD price for the historical level comparison."""
+    # The former clipped three-month return could never reach a USD threshold.
+    return None
+
 
 def get_milk_price(target_date=None):
-    try:
-        fred_key = FRED_KEY
-        if target_date is None:
-            dt_str = datetime.now().strftime("%Y-%m-%d")
-        else:
-            dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
-            
-        dt_3m_ago = (pd.to_datetime(dt_str) - timedelta(days=90)).strftime("%Y-%m-%d")
-        val_now, _, _ = get_fred_data_historical("PRAWINDEXM", dt_str, fred_key)
-        val_3m, _, _ = get_fred_data_historical("PRAWINDEXM", dt_3m_ago, fred_key)
-        
-        if val_now is None or val_3m is None or val_3m == 0:
-            return 0.0
-        chg = (val_now - val_3m) / val_3m * 100.0
-        return float(np.clip(chg / 10.0 * 3.0, -3.0, 3.0))
-    except Exception:
-        return 0.0
+    """A broad agricultural raw-materials index cannot establish a milk price."""
+    return None
+
 
 def get_trade_balance(target_date=None):
     try:
@@ -3301,17 +3265,6 @@ GDP_SERIES = {
     "NZD": "NZLGDPRQPSMEI"
 }
 
-PMI_SERIES = {
-    "USD": "MANEMP",
-    "EUR": "BSPRTE01EZM661S",
-    "GBP": "BSPRTE01GBM661S",
-    "JPY": "BSPRTE01JPM661S",
-    "CHF": "BSPRTE01CHM661S",
-    "CAD": "BSPRTE01CAM661S",
-    "AUD": "BSPRTE01AUM661S",
-    "NZD": "BSPRTE01NZM661S"
-}
-
 def get_vix_value(target_date=None):
     """No live VIX feed. Only an observed historical VIXCLS close can be used."""
     from datetime import date
@@ -3426,6 +3379,11 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
         return (observation.get("value") if detail.get("Inflation") is not None else None,
                 observation.get("date"), "HICP_YOY" if curr in ("EUR", "CHF") else "CPI_YOY", observation.get("source", "UNAVAILABLE"),
                 observation.get("series_id"), detail["_freshness"].get("Inflation", "UNAVAILABLE"))
+    # FRED labels the reference month, not when this vintage became available.
+    # The legacy EUR index also covers EA19 instead of the live EA21 geography.
+    # Do not let unproven historical values or an annual fallback enter CORE.
+    if curr in ("USD", "EUR") and target_date is not None and pd.Timestamp(target_date).date() != datetime.now().date():
+        return None, None, "HICP_YOY" if curr == "EUR" else "CPI_YOY", "UNAVAILABLE", None, "PIT_UNAVAILABLE"
     collector_current = (os.environ.get("FX_COLLECTOR") == "1" and
                          (target_date is None or pd.Timestamp(target_date).date() == datetime.now().date()))
     if curr in ("EUR", "CHF", "JPY", "AUD") and (target_date is None or pd.Timestamp(target_date).date() == datetime.now().date()):
@@ -3734,7 +3692,8 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
                     
                     if not df_filtered.empty:
                         obs_date = df_filtered.iloc[-1]["date"]
-                        is_quarterly = (curr in ["AUD", "NZD"] or series_id.endswith("Q") or "Q" in series_id)
+                        # The historical NZD FRED fallback is monthly, unlike Stats NZ.
+                        is_quarterly = "Q" in series_id
                         threshold = 180 if is_quarterly else 90
                         
                         ref_end = obs_date if is_quarterly else (obs_date + pd.offsets.MonthEnd(0))
@@ -3758,16 +3717,27 @@ def get_cpi_yoy_details(curr: str, target_date=None, official_observation=None):
                             val = round(float(raw_pc1), 1)
                             source = "FRED / BLS"
                         elif series_id in ["CPALTT01CHM657N", "CPALTT01CAM657N"]:
-                            # Compounding last 12 MoM rates
-                            if len(df_filtered) >= 12:
-                                last_12 = df_filtered.tail(12)["value"].astype(float).values
-                                val = (np.prod(1.0 + last_12 / 100.0) - 1.0) * 100.0
+                            # Twelve monthly changes must cover the exact year without gaps.
+                            periods = df_filtered["date"].dt.to_period("M")
+                            window = periods >= periods.iloc[-1] - 11
+                            changes = [finite_number(v) for v in df_filtered.loc[window, "value"]]
+                            if (len(changes) != 12 or periods[window].duplicated().any()
+                                    or any(v is None or v <= -100 for v in changes)):
+                                return None, obs_date.strftime("%Y-%m-%d"), metric_type, source, series_id, "UNAVAILABLE"
+                            val = (np.prod(1.0 + np.asarray(changes) / 100.0) - 1.0) * 100.0
                         else:
-                            periods_offset = 4 if is_quarterly else 12
-                            df_c = df.copy()
-                            df_c["yoy"] = df_c["value"].pct_change(periods=periods_offset) * 100.0
-                            df_f_yoy = df_c[df_c["date"] <= target_dt].sort_values("date")
-                            val = df_f_yoy.iloc[-1]["yoy"] if not df_f_yoy.empty else None
+                            # Missing rows must never shift the comparison to a different period.
+                            periods = df_filtered["date"].dt.to_period("Q" if is_quarterly else "M")
+                            current = periods.iloc[-1]
+                            previous = current - (4 if is_quarterly else 12)
+                            base = df_filtered.loc[periods == previous, "value"]
+                            if len(base) != 1 or (periods == current).sum() != 1:
+                                return None, obs_date.strftime("%Y-%m-%d"), metric_type, source, series_id, "UNAVAILABLE"
+                            denominator = finite_number(base.iloc[0])
+                            numerator = finite_number(df_filtered.iloc[-1]["value"])
+                            if denominator is None or denominator <= 0 or numerator is None or numerator <= 0:
+                                return None, obs_date.strftime("%Y-%m-%d"), metric_type, source, series_id, "UNAVAILABLE"
+                            val = (numerator / denominator - 1.0) * 100.0
                             
                         if val is not None and pd.notna(val):
                             if abs(val) <= 25.0:
@@ -4068,9 +4038,18 @@ def _pmi_observation(curr, target_date=None):
         if (row.get("freshness", expected) == expected and supplied is not None
                 and abs(supplied - average) <= 1e-10):
             status, mean = expected, average
+    if mean is not None:
+        # Keep the reference period separate from any publication timestamp.
+        month = next(iter(periods)) + "-01"
+        row.update(date=month, m_ref=month, s_ref=month, frequency="monthly", unit="index")
     row["freshness"] = status
     row["value"] = mean
-    return row
+    # Previous releases, event labels and raw provider metadata are not part
+    # of the paired observation. Only pass the current public fields onward.
+    allowed = ("value", "date", "frequency", "unit", "m_last", "s_last", "m_ref", "s_ref",
+               "m_src", "s_src", "m_freshness", "s_freshness", "freshness", "source", "series_id",
+               "published_at", "next_due_at", "needs_hourly_check")
+    return {field: row[field] for field in allowed if field in row}
 
 
 def get_composite_pmi_score(curr: str, target_date=None):
@@ -4226,13 +4205,7 @@ def detect_market_regime(curr: str, target_date=None) -> str:
         else:
             dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
             
-        pmi_all = get_all_pmi_data(fred_key, EODHD_KEY, target_date=dt_str)
-        pmi_data = pmi_all.get(curr, {})
-        m_val = pmi_data.get("m_last")
-        s_val = pmi_data.get("s_last")
-        pmi_vals = [v for v in [m_val, s_val] if v is not None and v > 0]
-        pmi_avg = np.mean(pmi_vals) if len(pmi_vals) == 2 else None
-        
+        pmi_avg = _pmi_observation(curr, dt_str)["value"]
         gdp = get_gdp_yoy_value(curr, target_date)
         if pmi_avg is not None and gdp is not None and pmi_avg < 50.0 and gdp < 1.0:
             return "Growth"
@@ -4251,28 +4224,13 @@ def detect_market_regime(curr: str, target_date=None) -> str:
 
 def compute_macro_momentum(curr: str, target_date=None) -> float:
     try:
-        fred_key = FRED_KEY
-        if target_date is None:
-            dt_str = datetime.now().strftime("%Y-%m-%d")
-        else:
-            dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
-            
-        pmi_all = get_all_pmi_data(fred_key, EODHD_KEY, target_date=dt_str)
-        pmi_data = pmi_all.get(curr, {})
-        m_val = pmi_data.get("m_last")
-        m_prev = pmi_data.get("m_prev")
-        
-        pmi_change = (m_val - m_prev) if m_val is not None and m_prev is not None else 0.0
-        
+        dt_str = (pd.to_datetime(target_date) if target_date is not None else datetime.now()).strftime("%Y-%m-%d")
+        # A manufacturer-only "previous" field cannot establish the previous
+        # month's paired survey, its publication time or its vintage.
         unemp_trend = get_series_trend_points(UNEMP_SERIES.get(curr, "UNRATE"), dt_str, reverse=True)
         gdp_trend = get_series_trend_points(GDP_SERIES.get(curr, "GDPC1"), dt_str)
         
         momentum_score = 0.0
-        if pmi_change > 0:
-            momentum_score += 1.0
-        elif pmi_change < 0:
-            momentum_score -= 1.0
-            
         if unemp_trend > 0:
             momentum_score += 1.0
         elif unemp_trend < 0:
@@ -4607,19 +4565,21 @@ def compute_currency_professional_score_and_regime_custom(curr: str, weights: di
 
     dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d") if target_date is not None else datetime.now().strftime("%Y-%m-%d")
     series = {"Geldpolitik": YIELD_2Y_SERIES.get(curr), "Inflation": CPI_SERIES.get(curr),
-              "Arbeitsmarkt": UNEMP_SERIES.get(curr), "PMI": PMI_SERIES.get(curr), "GDP": GDP_SERIES.get(curr)}
+              "Arbeitsmarkt": UNEMP_SERIES.get(curr), "GDP": GDP_SERIES.get(curr)}
     trends, surprises = {}, {}
     for factor in CORE_FACTOR_WEIGHTS:
         trends[factor] = 0.0
         surprises[factor] = 0.0
-        if factor not in missing:
+        # Manufacturing employment, confidence and generic growth surprises
+        # do not provide a history of matched manufacturing and service PMIs.
+        if factor not in missing and factor != "PMI":
             try:
                 trends[factor] = finite_number(get_series_trend_points(series[factor], dt_str, reverse=factor == "Arbeitsmarkt")) or 0.0
             except Exception:
                 pass
             if factor != "GDP":
                 try:
-                    surprises[factor] = finite_number(get_surprise_points(curr, "Wachstum" if factor == "PMI" else factor, dt_str)) or 0.0
+                    surprises[factor] = finite_number(get_surprise_points(curr, factor, dt_str)) or 0.0
                 except Exception:
                     pass
     trend_score = sum(trends[factor] * weight for factor, (_, weight) in active.items()) / total_weight if total_weight > 0 else 0.0

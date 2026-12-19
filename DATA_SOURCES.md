@@ -114,6 +114,24 @@ To enable operator access, configure `DASHBOARD_OPERATOR_PASSWORD` as a long ran
 
 The PMI hold covers historical queries, including the last two days. The dashboard never reconstructs an earlier release from a current country list, generic series aliases or cached event labels. No original survey pair is qualified yet. Historical records on disk are unchanged. Business confidence remains separate.
 
+Stored PMI observations must preserve both source labels, component values,
+the reference month, the equal-weight mean and the matching score. These
+checks do not establish licensing or first availability. A changed component
+prevents reuse during a source outage. Historical regime evaluation requires
+the same qualified pair. A manufacturing change alone, employment proxies
+and generic growth events cannot supply a PMI adjustment.
+
+Historical US and euro area inflation queries without a dated vintage remain
+unavailable. The US reference month does not establish a release date. The
+older EA19 series cannot replace EA21. Index-level comparisons elsewhere
+require a unique matching reference month or quarter a year earlier.
+
+Research corrections for Australia, Canada and New Zealand leave unverified
+commodity and survey levels unavailable. A centered PMI or a clipped oil
+return cannot feed a level threshold. A broad raw materials index cannot
+establish a milk price. These contextual corrections are outside live CORE.
+
+
 ## Historical outcomes
 
 A displayed factor needs an observation date no later than its recorded batch. Where present, publication, embargo and verification timestamps must fit that batch. Expiry is checked at the recorded eligibility check. New currency snapshots preserve the last successful collector check for each available factor separately from publication times and the latest attempt. This clock can mark the start of the collection run. It is not necessarily the instant the source responded. Older records do not always include individual verification times. The archive flags hourly checks without a recorded factor time. Calendar dates without a time zone are not treated as UTC publication timestamps.
