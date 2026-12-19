@@ -730,6 +730,13 @@ h1 {
 [data-testid="stDownloadButton"] button:hover:enabled {
     color:var(--fx-text); border-color:currentColor;
 }
+/* During the Streamlit expander animation, scrolling can move a CSV
+   button between pointerdown and pointerup. Keep its layout space until
+   the container stops clipping its contents. */
+[data-testid="stExpander"] > details[style*="overflow: hidden"] [data-testid="stDownloadButton"] button,
+[data-testid="stExpander"] > details[style*="overflow:hidden"] [data-testid="stDownloadButton"] button {
+    visibility:hidden;
+}
 /* During a rerun Streamlit can retire a media file while its old button
    is still on screen. Preserve its space, but remove it from focus and clicks. */
 [data-stale="true"] [data-testid="stDownloadButton"] {
