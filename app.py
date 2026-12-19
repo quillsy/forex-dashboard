@@ -1237,77 +1237,22 @@ def get_eodhd_batched_economic_events(api_key, start_date=None, end_date=None):
 
 
 def get_eodhd_pmi_fallback(country_code, indicator_keyword, api_key):
-    events = get_eodhd_batched_economic_events(api_key)
-    if not events:
-        return None
-    country_map = {
-        "EUR": ["EMU", "EUR"], "GBP": ["GBR", "UK"], "CHF": ["CHE", "CH"],
-        "CAD": ["CAN", "CA"], "AUD": ["AUS", "AU"], "NZD": ["NZL", "NZ"], "JPY": ["JPN", "JP"]
-    }
-    allowed_countries = country_map.get(country_code, [country_code])
-    matched = []
-    for ev in events:
-        c = ev.get("country", "")
-        name = ev.get("name", "").upper()
-        if (c in allowed_countries or c == country_code) and indicator_keyword.upper() in name:
-            matched.append(ev)
-    if matched:
-        matched.sort(key=lambda x: x.get("date", ""), reverse=True)
-        latest = matched[0]
-        try:
-            last_val = float(latest.get("actual"))
-        except (ValueError, TypeError):
-            last_val = None
-        try:
-            prev_val = float(latest.get("previous"))
-        except (ValueError, TypeError):
-            prev_val = None
-        ref_date = latest.get("date", "")
-        return {
-            "last": last_val,
-            "previous": prev_val,
-            "reference": ref_date
-        }
+    """Keep legacy callers on the same hold as the paired PMI reader.
+
+    The event cache has no verified survey identity, reference month or
+    release stage. A calendar match cannot supply a final PMI component.
+    """
     return None
 
+
 def get_eodhd_pmi_historical(country_code, indicator_keyword, target_date, api_key):
-    target_dt = pd.to_datetime(target_date)
-    start_dt = target_dt - timedelta(days=120)
-    events = get_eodhd_batched_economic_events(api_key, start_date=start_dt.strftime("%Y-%m-%d"), end_date=target_dt.strftime("%Y-%m-%d"))
-    if not events:
-        return None
-    country_map = {
-        "EUR": ["EMU", "EUR"], "GBP": ["GBR", "UK"], "CHF": ["CHE", "CH"],
-        "CAD": ["CAN", "CA"], "AUD": ["AUS", "AU"], "NZD": ["NZL", "NZ"], "JPY": ["JPN", "JP"]
-    }
-    allowed_countries = country_map.get(country_code, [country_code])
-    matched = []
-    target_str = target_dt.strftime("%Y-%m-%d")
-    for ev in events:
-        c = ev.get("country", "")
-        ev_date = str(ev.get("date", ""))
-        name = ev.get("name", "").upper()
-        if (c in allowed_countries or c == country_code) and indicator_keyword.upper() in name:
-            if ev_date[:10] <= target_str:
-                matched.append(ev)
-    if matched:
-        matched.sort(key=lambda x: x.get("date", ""))
-        latest = matched[-1]
-        try:
-            last_val = float(latest.get("actual"))
-        except (ValueError, TypeError):
-            last_val = None
-        try:
-            prev_val = float(latest.get("previous"))
-        except (ValueError, TypeError):
-            prev_val = None
-        ref_date = latest.get("date", "")
-        return {
-            "last": last_val,
-            "previous": prev_val,
-            "reference": ref_date
-        }
+    """No historical PMI vintage can be reconstructed from event dates.
+
+    Even a same-day event with a timestamp does not prove when its value
+    was first available, or that later revisions have been excluded.
+    """
     return None
+
 
 def get_all_pmi_data_historical(fred_key, eodhd_key, target_date):
     """No licensed point-in-time pair of original PMI releases is available."""
@@ -4031,6 +3976,15 @@ def _pmi_observation(curr, target_date=None):
     """Only score the two original indices together for one evidenced month."""
     data = get_all_pmi_data(FRED_KEY, EODHD_KEY, target_date=target_date) or {}
     row = dict(data.get(curr) or {})
+    # Only the normalized pair may enter this calculation. Event metadata
+    # must not be discarded to turn a raw, preliminary or future release
+    # into a usable monthly pair. No provider adapter is currently approved.
+    fields = {"m_last", "s_last", "m_ref", "s_ref", "m_prev", "s_prev",
+              "m_src", "s_src", "m_freshness", "s_freshness", "freshness",
+              "date", "value", "unit", "frequency", "source", "series_id"}
+    if (row.keys() - fields or row.get("frequency", "monthly") != "monthly"
+            or row.get("unit", "index") != "index"):
+        row = {}
     target = target_date if target_date is not None else datetime.now()
     periods = set()
     statuses = []
@@ -4041,6 +3995,9 @@ def _pmi_observation(curr, target_date=None):
         status, period = observation_freshness(
             row.get(f"{component}_ref"), target, 45, 90, monthly=True, with_period=True)
         flag = f"{component}_freshness"
+        # A month still in progress cannot be inferred to be final.
+        if period and period == pd.Timestamp(target).strftime("%Y-%m"):
+            status = "UNAVAILABLE"
         if flag in row and row[flag] != status:
             status = "UNAVAILABLE"
         row[flag] = status
@@ -4070,10 +4027,7 @@ def _pmi_observation(curr, target_date=None):
     row["value"] = mean
     # Previous releases, event labels and raw provider metadata are not part
     # of the paired observation. Only pass the current public fields onward.
-    allowed = ("value", "date", "frequency", "unit", "m_last", "s_last", "m_ref", "s_ref",
-               "m_src", "s_src", "m_freshness", "s_freshness", "freshness", "source", "series_id",
-               "published_at", "next_due_at", "needs_hourly_check")
-    return {field: row[field] for field in allowed if field in row}
+    return {field: value for field, value in row.items() if field not in ("m_prev", "s_prev")}
 
 
 def get_composite_pmi_score(curr: str, target_date=None):
@@ -4149,65 +4103,13 @@ def parse_numeric_calendar_value(val_str):
         return None
 
 def get_surprise_points(curr: str, category: str, target_date=None) -> float:
-    try:
-        keywords = {
-            "Geldpolitik": ["interest rate", "rate decision", "fomc", "policy rate", "discount rate"],
-            "Inflation": ["cpi", "cpi yoy", "inflation", "consumer price index", "retail sales"],
-            "Arbeitsmarkt": ["unemployment", "arbeitslosenquote", "nfp", "non-farm", "nonfarm payrolls", "employment change"],
-            "Wachstum": ["pmi", "gdp", "bip", "gdp growth", "manufacturing pmi", "services pmi", "cli"]
-        }
-        
-        kws = keywords.get(category, [])
-        if not kws:
-            return 0.0
-            
-        country_map = {
-            "USD": ["USA", "US", "UNITED STATES"],
-            "EUR": ["DEU", "FRA", "ITA", "ESP", "EMU", "EUROZONE", "EURO AREA"],
-            "GBP": ["GBR", "UK", "UNITED KINGDOM"],
-            "CHF": ["CHE", "CH", "SWITZERLAND"],
-            "CAD": ["CAN", "CA", "CANADA"],
-            "AUD": ["AUS", "AU", "AUSTRALIA"],
-            "NZD": ["NZL", "NZ", "NEW ZEALAND"],
-            "JPY": ["JPN", "JP", "JAPAN"]
-        }
-        
-        allowed_countries = country_map.get(curr, [curr])
-        
-        global df_cal
-        if df_cal is not None and not df_cal.empty:
-            df_filtered = df_cal[df_cal["country"].str.upper().isin(allowed_countries)]
-            if not df_filtered.empty:
-                matches = []
-                for idx, row in df_filtered.iterrows():
-                    ev_name = str(row["event"]).lower()
-                    if any(kw in ev_name for kw in kws):
-                        act = parse_numeric_calendar_value(row["actual"])
-                        cons = parse_numeric_calendar_value(row["consensus"])
-                        if act is not None and cons is not None:
-                            matches.append((row["time"], ev_name, act, cons))
-                
-                if matches:
-                    matches = sorted(matches, key=lambda x: x[0], reverse=True)
-                    latest_match = matches[0]
-                    ev_name = latest_match[1]
-                    act = latest_match[2]
-                    cons = latest_match[3]
-                    
-                    surprise = act - cons
-                    if "unemployment" in ev_name or "arbeitslosenquote" in ev_name:
-                        surprise = cons - act
-                        
-                    if surprise > 0:
-                        return 20.0
-                    elif surprise < 0:
-                        return -20.0
-                    return 0.0
-    except Exception:
-        pass
-        
-    # No observed release means no surprise contribution; never fabricate data.
+    """The legacy event list proves neither release time nor prior consensus.
+
+    Keep the existing zero contribution even if an old session supplies a
+    calendar. Research observations are evaluated separately from CORE.
+    """
     return 0.0
+
 
 def detect_market_regime(curr: str, target_date=None) -> str:
     try:
@@ -5852,7 +5754,6 @@ if not getattr(st, "_mock_mode", False):
                            "Zugangsdaten für die Datensammlung gehören in die geschützte Konfiguration des Collectors. "
                            "Zugangsdaten für die App nur lokal in .env oder in Streamlit Secrets speichern.")
             
-        df_cal, t_cal, is_live_cal = None, None, False
         st.caption("Automatische Nachrichtenabfragen sind deaktiviert. Amtliche Termine stehen im Kalender.")
     
     # ----------------- 5. HEADER SECTION -----------------

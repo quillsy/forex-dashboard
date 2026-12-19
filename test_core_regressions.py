@@ -159,6 +159,28 @@ class CoreRegressionTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assert_pmi_rejected({**pair, **changes})
 
+    def test_pmi_cannot_silently_strip_unverified_release_metadata(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        for change in ({'stage': 'Flash'}, {'m_stage': 'Flash'}, {'s_stage': 'Composite'},
+                       {'published_at': '2026-09-07T08:00:00Z'},
+                       {'m_published_at': '2026-09-06T20:00:00Z'},
+                       {'s_published_at': '2026-09-07T08:00:00Z'},
+                       {'m_ref': '2026-09', 's_ref': '2026-09'},
+                       {'frequency': 'weekly'}, {'unit': 'percent'}):
+            with self.subTest(fields=list(change)):
+                self.assert_pmi_rejected({**pair, **change})
+
+    def test_legacy_surprises_ignore_unverified_calendar_even_when_populated(self):
+        self.core['parse_numeric_calendar_value'] = float
+        for curr, country in [('USD', 'USA'), ('EUR', 'EMU'), ('GBP', 'GBR'), ('CHF', 'CHE'),
+                              ('CAD', 'CAN'), ('JPY', 'JPN'), ('AUD', 'AUS'), ('NZD', 'NZL')]:
+            for event, category in [('Services PMI Flash', 'Wachstum'), ('CPI', 'Inflation'),
+                                    ('Interest rate', 'Geldpolitik'), ('Unemployment', 'Arbeitsmarkt')]:
+                with self.subTest(currency=curr, event=event):
+                    self.core['df_cal'] = pd.DataFrame([dict(country=country, event=event, actual=2,
+                                                             consensus=1, time='2026-09-07T08:00:00Z')])
+                    self.assertEqual(self.core['get_surprise_points'](curr, category, '2026-09-06'), 0)
+
     def test_pmi_preserves_month_formats_equal_weight_and_age_limits(self):
         pair = self.core['get_all_pmi_data']()['USD']
         for ref in ('Aug/26', 'Aug/2026', 'Aug 2026', '2026-08', '08/2026', '2026-08-31',

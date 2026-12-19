@@ -124,15 +124,29 @@ class EodhdRegressionTests(unittest.TestCase):
         self.assertEqual(len(self.ns['get_eodhd_batched_economic_events']('test-only')), 1)
         self.network.assert_not_called()
 
-    def test_euro_area_has_no_country_proxy_and_same_day_timestamp_counts(self):
+    def test_euro_area_calendar_and_national_proxy_cannot_supply_a_pmi(self):
         self.ns['save_eodhd_events_cache']([
             {'date': '2026-09-05', 'country': 'DEU', 'name': 'Manufacturing PMI', 'actual': 55},
             {'date': '2026-09-04 10:00:00', 'country': 'EMU', 'name': 'Manufacturing PMI', 'actual': 51}
         ])
-        current = self.ns['get_eodhd_pmi_fallback']('EUR', 'Manufacturing PMI', 'test-only')
-        historical = self.ns['get_eodhd_pmi_historical']('EUR', 'Manufacturing PMI', '2026-09-04', 'test-only')
-        self.assertEqual(current['last'], 51)
-        self.assertEqual(historical['last'], 51)
+        self.assertEqual(len(self.ns['load_eodhd_events_cache']()), 2)
+        self.assertIsNone(self.ns['get_eodhd_pmi_fallback']('EUR', 'Manufacturing PMI', None))
+        for target in ('2026-09-04', '2026-09-04T08:00:00Z', '2026-09-05'):
+            self.assertIsNone(self.ns['get_eodhd_pmi_historical']('EUR', 'Manufacturing PMI', target, None))
+        self.network.assert_not_called()
+
+    def test_direct_pmi_readers_never_consult_the_unqualified_calendar(self):
+        read = Mock(side_effect=AssertionError('Calendar has no point-in-time PMI evidence'))
+        self.ns['get_eodhd_batched_economic_events'] = read
+        self.ns['load_eodhd_events_cache'] = read
+        for code in ('USD', 'EUR', 'GBP', 'CHF', 'CAD', 'JPY', 'AUD', 'NZD'):
+            for name in ('Manufacturing PMI', 'Services PMI', 'Composite PMI', 'PSI', ''):
+                with self.subTest(currency=code, indicator=name):
+                    self.assertIsNone(self.ns['get_eodhd_pmi_fallback'](code, name, None))
+                    for target in ('2026-09-04T08:00:00Z', '2026-09-04', None, 'invalid'):
+                        self.assertIsNone(self.ns['get_eodhd_pmi_historical'](code, name, target, None))
+        read.assert_not_called()
+        self.network.assert_not_called()
 
     def test_empty_responses_and_missing_key_are_not_available(self):
         self.network.side_effect = lambda *a, **k: types.SimpleNamespace(status_code=200, json=lambda: [])
