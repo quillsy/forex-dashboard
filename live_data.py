@@ -261,7 +261,44 @@ def _validated_view(data, directory):
                 error = _macro_validation_error(currency, factor, record, completed)
                 if error:
                     record.update(validation="UNVERIFIED", reason=error)
+    if "_treasury_not_found" in batch:
+        batch = dict(batch)
+        batch.pop("_treasury_not_found")
+    if _treasury_not_found(batch, directory):
+        # A view-only hint. Keep the original record and conflict locks intact.
+        batch = dict(batch, _treasury_not_found=True)
     return _explain_bea_denial(batch, directory)
+
+
+_TREASURY_UNVERIFIED = "Amtliche Treasury-Renditereihe widersprüchlich oder ungeprüft"
+_TREASURY_NOT_FOUND = "US-Treasury hat die angeforderten Daten nicht gefunden (Status 404). Die Zweijahresrendite bleibt ungeprüft."
+
+
+def _treasury_not_found(data, directory):
+    """Distinguish one HTTP 404 from a quote conflict in the same completed run."""
+    try:
+        row = data["currencies"]["USD"]["Geldpolitik"]
+        obs = row["observation"]
+        if (row["validation"] != "UNVERIFIED" or row["reason"] != _TREASURY_UNVERIFIED
+                or row["score"] is not None or row.get("last_error")
+                or row["last_attempt_at"] != data["last_attempt_at"]
+                or obs["source"] != "US Treasury: SOURCE_CONFLICT"
+                or any(obs.get(k) is not None for k in ("date", "yield_2y", "series_id", "source_url"))):
+            return False
+        from shared_snapshot import _decode
+        status = _decode((Path(directory) / "data_collection_status.json").read_bytes())
+        core = status["components"]["live_core"]
+        if any(core[k] != data[k] for k in ("completed_at", "status", "eligible_factors")):
+            return False
+        host = status["providers"]["home.treasury.gov"]
+        outcomes = host["outcomes_this_run"]
+        return (host["status"] == "HTTP_404" and type(host["requests_this_run"]) is int
+                and host["requests_this_run"] == 1 and outcomes == {"HTTP_404": 1}
+                and type(outcomes["HTTP_404"]) is int
+                and timestamp(data["last_attempt_at"]) <= timestamp(host["last_attempt_at"])
+                <= timestamp(host["last_checked_at"]) <= timestamp(data["completed_at"]))
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, RecursionError, OverflowError):
+        return False
 
 
 def _explain_bea_denial(data, directory):
@@ -377,7 +414,7 @@ _YIELD_REASONS = (
     "Tägliche 2J-Rendite und Quellenangaben nicht bestätigt",
     "Geldpolitik-Score passt nicht zu Leitzins und 2J-Rendite",
     "2J-Rendite älter als der letzte bestätigte Handelstag oder ungeprüft",
-    "Amtliche Treasury-Renditereihe widersprüchlich oder ungeprüft",
+    _TREASURY_UNVERIFIED,
     "Treasury-Quelle vorübergehend nicht erreichbar",
     "Rendite-Metadatenquelle vorübergehend nicht erreichbar",
     "Rendite-Rohdaten oder Metadaten nicht bestätigt",
@@ -655,6 +692,12 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     monetary = (factor if factor is not None else record.get("factor")) == "Geldpolitik"
     if monetary and (record.get("validation") != "VALID" or number(record.get("score")) is None):
         reason = record.get("reason")
+        if (currency == "USD" and reason == _TREASURY_UNVERIFIED and isinstance(batch, dict)
+                and batch.get("_treasury_not_found") is True and record.get("validation") == "UNVERIFIED"
+                and record.get("score") is None and isinstance(batch.get("currencies"), dict)
+                and isinstance(batch["currencies"].get("USD"), dict)
+                and batch["currencies"]["USD"].get("Geldpolitik") is record):
+            return False, _TREASURY_NOT_FOUND
         if currency == "NZD" and reason == _RBNZ_HOLD:
             return False, _RBNZ_HOLD
         return False, _YIELD_GAPS.get(currency, reason if reason in _YIELD_REASONS else _YIELD_REASONS[0])
@@ -1845,7 +1888,7 @@ def collect(app, path=PATH):
                     validation, reason = "UNVERIFIED", "Aktualität der gespeicherten Rendite nicht erneut bestätigt"
                 elif currency == "USD" and source.startswith("US Treasury"):
                     if source.endswith("SOURCE_CONFLICT"):
-                        validation, reason = "UNVERIFIED", "Amtliche Treasury-Renditereihe widersprüchlich oder ungeprüft"
+                        validation, reason = "UNVERIFIED", _TREASURY_UNVERIFIED
                     elif source.endswith("SOURCE_UNAVAILABLE"):
                         validation, reason = "SOURCE_UNAVAILABLE", "Treasury-Quelle vorübergehend nicht erreichbar"
                 elif currency == "USD":

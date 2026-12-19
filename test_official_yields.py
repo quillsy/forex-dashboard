@@ -19,6 +19,15 @@ Date,1Y,2Y,3Y
 NOW = datetime(2026, 9, 7, 12, tzinfo=timezone.utc)
 
 
+def official_response(url, text, month="202609", **changes):
+    if url in (TREASURY_XML_URL, TREASURY_TEXTVIEW_URL):
+        field = "data" if url == TREASURY_XML_URL else "type"
+        url += f"?{field}=daily_treasury_yield_curve&field_tdr_date_value_month={month}"
+    fields = dict(url=url, text=text, status_code=200, headers={}, history=[])
+    fields.update(changes)
+    return Mock(**fields)
+
+
 class JapanMofYieldTests(unittest.TestCase):
     def parse(self, text=FIXTURE, target="2026-09-07", now=NOW):
         return parse_japan_mof_2y(text, target, now=now)
@@ -81,14 +90,14 @@ class JapanMofYieldTests(unittest.TestCase):
     def test_broken_csv_and_empty_metadata_are_handled(self):
         client = Mock()
         for text in ("\n" + FIXTURE, FIXTURE + '2026/9/7,1.3,"1.7'):
-            client.get.return_value.text = text
+            client.get.return_value = official_response(JAPAN_MOF_CURRENT_URL, text)
             self.assertIsNone(fetch_japan_mof_2y("2026-09-07", client=client, now=NOW))
 
     def test_injected_transport_and_failure(self):
         client = Mock()
-        client.get.return_value.text = FIXTURE
+        client.get.return_value = official_response(JAPAN_MOF_CURRENT_URL, FIXTURE)
         self.assertEqual(fetch_japan_mof_2y("2026-09-07", client=client, now=NOW)["value"], 1.83)
-        client.get.assert_called_once_with(JAPAN_MOF_CURRENT_URL, timeout=15)
+        client.get.assert_called_once_with(JAPAN_MOF_CURRENT_URL, timeout=15, allow_redirects=False)
         client.get.return_value.raise_for_status.side_effect = requests.HTTPError("private details")
         self.assertIsNone(fetch_japan_mof_2y("2026-09-07", client=client, now=NOW))
 
@@ -157,10 +166,61 @@ def sortable_treasury_table():
             '</tbody></table>')
 
 
+class YieldResponseTests(unittest.TestCase):
+    def test_invalid_success_does_not_refresh_or_retry(self):
+        for endpoint, body in ((JAPAN_MOF_CURRENT_URL, FIXTURE),
+                               (TREASURY_XML_URL, treasury_fixture()),
+                               (TREASURY_TEXTVIEW_URL, sortable_treasury_table())):
+            for status in (201, 203, 204, 206, 301, 302, 304, 307, 308, 'history', 'range', 'endpoint', 'extra', 'month'):
+                with self.subTest(endpoint=endpoint, status=status):
+                    response = official_response(endpoint, body)
+                    if status == 'history':
+                        response.history = [Mock()]
+                    elif status == 'range':
+                        response.headers = {'Content-Range': 'bytes 0-20/5000'}
+                    elif status == 'endpoint':
+                        response.url = response.url.replace(endpoint, endpoint + '/different')
+                    elif status == 'extra':
+                        response.url += '&other=1'
+                    elif status == 'month':
+                        response.url = (response.url.replace('202609', '202608') if '?' in response.url
+                                        else response.url + '?month=202608')
+                    else:
+                        response.status_code = status
+                    client = Mock()
+                    backup = endpoint == TREASURY_TEXTVIEW_URL
+                    client.get.side_effect = [requests.Timeout(), response] if backup else [response]
+                    if endpoint == JAPAN_MOF_CURRENT_URL:
+                        self.assertIsNone(fetch_japan_mof_2y(NOW, client, NOW))
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'YIELD_RESPONSE_UNCONFIRMED'):
+                            fetch_treasury_2y(NOW, client, NOW)
+                    self.assertEqual(client.get.call_count, 2 if backup else 1)
+                    for call in client.get.call_args_list:
+                        self.assertIs(call.kwargs['allow_redirects'], False)
+
+    def test_xml_mixed_request_month_rejected_even_if_latest_date_matches(self):
+        mixed = treasury_fixture((('2026-08-31', '4.34'), ('2026-09-04', '4.37')))
+        client = Mock()
+        client.get.return_value = official_response(TREASURY_XML_URL, mixed)
+        with self.assertRaisesRegex(ValueError, 'WRONG_REQUESTED_MONTH'):
+            fetch_treasury_2y(NOW, client=client, now=NOW)
+        client.get.assert_called_once()
+
+    def test_numeric_weekend_is_never_a_new_two_year_close(self):
+        with self.assertRaisesRegex(ValueError, 'NONTRADING_DAY'):
+            parse_japan_mof_2y(FIXTURE.replace('2026/9/4', '2026/9/5'), NOW, NOW)
+        with self.assertRaisesRegex(ValueError, 'NONTRADING_DAY'):
+            parse_treasury_2y(treasury_fixture((('2026-09-05', '3.11'),)), NOW, NOW)
+        with self.assertRaisesRegex(ValueError, 'NONTRADING_DAY'):
+            parse_treasury_textview_2y(sortable_treasury_table().replace('09/04/2026', '09/05/2026'),
+                                        NOW, '202609', NOW)
+
+
 class TreasuryYieldTests(unittest.TestCase):
     def test_sortable_table_after_xml_timeout_preserves_series_and_observation_date(self):
         client = Mock()
-        client.get.side_effect = [requests.Timeout(), Mock(text=sortable_treasury_table())]
+        client.get.side_effect = [requests.Timeout(), official_response(TREASURY_TEXTVIEW_URL, sortable_treasury_table())]
         result = fetch_treasury_2y('2026-09-07', client=client, now=NOW)
         self.assertEqual((result['observation_date'], result['value']), ('2026-09-04', 4.37))
         self.assertEqual(result['series_id'], 'BC_2YEAR')
@@ -229,7 +289,7 @@ class TreasuryYieldTests(unittest.TestCase):
         now = datetime(2026, 9, 23, 9, tzinfo=timezone.utc)
         client = Mock()
         client.get.side_effect = [requests.Timeout('xml timeout'),
-                                  Mock(text=treasury_textview_fixture())]
+                                  official_response(TREASURY_TEXTVIEW_URL, treasury_textview_fixture())]
         result = fetch_treasury_2y('2026-09-23', client=client, now=now)
         self.assertEqual((result['value'], result['observation_date']), (4.71, '2026-09-22'))
         self.assertEqual([call.args[0] for call in client.get.call_args_list],
@@ -244,7 +304,7 @@ class TreasuryYieldTests(unittest.TestCase):
             response = requests.Response()
             response.status_code = status
             error = requests.HTTPError('xml response failed', response=response)
-            client.get.side_effect = [error, Mock(text=treasury_textview_fixture())]
+            client.get.side_effect = [error, official_response(TREASURY_TEXTVIEW_URL, treasury_textview_fixture())]
             with self.subTest(status=status):
                 if fallback:
                     self.assertEqual(fetch_treasury_2y('2026-09-23', client=client, now=now)['value'], 4.71)
@@ -271,7 +331,7 @@ class TreasuryYieldTests(unittest.TestCase):
 
     def test_xml_semantic_failure_never_tries_textview(self):
         client = Mock()
-        client.get.return_value.text = treasury_fixture((('2026-09-22', 'NaN'),))
+        client.get.return_value = official_response(TREASURY_XML_URL, treasury_fixture((('2026-09-22', 'NaN'),)))
         with self.assertRaises(ValueError):
             fetch_treasury_2y('2026-09-23', client=client,
                               now=datetime(2026, 9, 23, 9, tzinfo=timezone.utc))
@@ -280,7 +340,7 @@ class TreasuryYieldTests(unittest.TestCase):
     def test_empty_current_month_does_not_refresh_old_month_late(self):
         client = Mock()
         client.get.side_effect = [requests.Timeout('xml timeout'),
-                                  Mock(text=treasury_textview_fixture(rows=()))]
+                                  official_response(TREASURY_TEXTVIEW_URL, treasury_textview_fixture(rows=()))]
         result = fetch_treasury_2y('2026-09-23', client=client,
                                    now=datetime(2026, 9, 23, 9, tzinfo=timezone.utc))
         self.assertIsNone(result)
@@ -308,14 +368,14 @@ class TreasuryYieldTests(unittest.TestCase):
             with self.assertRaises(ValueError):parse_treasury_2y(text,'2026-09-07',now=NOW)
 
     def test_month_boundary_previous_month_only_when_empty(self):
-        client=Mock();client.get.side_effect=[Mock(text=treasury_fixture(())),Mock(text=treasury_fixture((('2026-08-31','4.34'),)))]
+        client=Mock();client.get.side_effect=[official_response(TREASURY_XML_URL, treasury_fixture(())),official_response(TREASURY_XML_URL, treasury_fixture((('2026-08-31','4.34'),)), month='202608')]
         result=fetch_treasury_2y('2026-09-01',client=client,now=NOW)
         self.assertEqual(result['observation_date'],'2026-08-31')
         self.assertEqual([c.kwargs['params']['field_tdr_date_value_month'] for c in client.get.call_args_list],['202609','202608'])
         for call in client.get.call_args_list:self.assertEqual(call.kwargs['timeout'],20)
 
     def test_invalid_feed_no_backup_and_transport_error(self):
-        client=Mock();client.get.return_value.text=treasury_fixture((('2026-09-04','NaN'),))
+        client=Mock();client.get.return_value=official_response(TREASURY_XML_URL, treasury_fixture((('2026-09-04','NaN'),)))
         with self.assertRaises(ValueError):fetch_treasury_2y('2026-09-07',client=client,now=NOW)
         client.get.assert_called_once()
         client=Mock();client.get.return_value.raise_for_status.side_effect=requests.HTTPError('error')
@@ -335,7 +395,7 @@ Date,10Y,2Y,20Y,5Y
 
     def test_japan_uses_one_response_and_the_eligible_two_year_date(self):
         client = Mock()
-        client.get.return_value.text = self.MOF
+        client.get.return_value = official_response(JAPAN_MOF_CURRENT_URL, self.MOF)
         result = fetch_japan_mof_2y(NOW, client=client, now=NOW)
         client.get.assert_called_once()
         self.assertEqual(result["observation_date"], "2026-09-04")
@@ -361,7 +421,7 @@ Date,10Y,2Y,20Y,5Y
         xml = treasury_fixture().replace(
             "4.37</d:BC_2YEAR>", '4.37</d:BC_2YEAR><d:BC_5YEAR m:type="Edm.Double">0</d:BC_5YEAR>'
             '<d:BC_10YEAR m:type="Edm.Double">4.67</d:BC_10YEAR>')
-        client.get.return_value.text = xml
+        client.get.return_value = official_response(TREASURY_XML_URL, xml)
         result = fetch_treasury_2y(NOW, client=client, now=NOW)
         client.get.assert_called_once()
         self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
@@ -386,7 +446,7 @@ Date,10Y,2Y,20Y,5Y
 
     def test_treasury_textview_uses_exact_legacy_columns_and_one_fallback(self):
         client = Mock()
-        client.get.side_effect = [requests.Timeout(), Mock(text=treasury_textview_fixture())]
+        client.get.side_effect = [requests.Timeout(), official_response(TREASURY_TEXTVIEW_URL, treasury_textview_fixture())]
         result = fetch_treasury_2y("2026-09-23", client=client, now="2026-09-23")
         self.assertEqual(client.get.call_count, 2)
         self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
@@ -407,7 +467,7 @@ Date,10Y,2Y,20Y,5Y
         shifted = html.replace('<td>4.20</td><td>4.37</td><td>5.11</td>',
                                '<td colspan="2">4.20</td><td>5.11</td><td>5.60</td>')
         client = Mock()
-        client.get.side_effect = [requests.Timeout(), Mock(text=shifted)]
+        client.get.side_effect = [requests.Timeout(), official_response(TREASURY_TEXTVIEW_URL, shifted)]
         with self.assertRaises(ValueError):
             fetch_treasury_2y(NOW, client=client, now=NOW)
         self.assertEqual(client.get.call_count, 2)

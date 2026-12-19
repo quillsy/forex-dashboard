@@ -22,6 +22,16 @@ JAPAN_MOF_CURRENT_URL = (
 _CURVE_TENORS = (5, 10)
 
 
+def validate_yield_response(response, endpoint, params=None):
+    """Reject partial or redirected success before interpreting any quoted rates."""
+    response.raise_for_status()
+    expected = requests.Request("GET", endpoint, params=params).prepare().url
+    if (response.status_code != 200 or response.history
+            or not isinstance(response.url, str) or response.url != expected
+            or any(name.lower() == "content-range" for name in response.headers)):
+        raise ValueError("YIELD_RESPONSE_UNCONFIRMED")
+
+
 def _date(value):
     if isinstance(value, datetime):
         return value.date()
@@ -100,6 +110,8 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         if len(row) != len(header):
             raise ValueError("MOF_OBSERVATION_INVALID")
         value = _mof_value(row[index])
+        if value is not None and observed.weekday() >= 5:
+            raise ValueError("MOF_NONTRADING_DAY")
         if observed in observations and observations[observed] != value:
             raise ValueError("MOF_CONFLICTING_OBSERVATION")
         observations[observed] = value
@@ -126,8 +138,8 @@ def fetch_japan_mof_2y(target_date, client=None, now=None, timeout=15):
     return None. Transport errors never expose response bodies or request URLs.
     """
     try:
-        response = (client or requests).get(JAPAN_MOF_CURRENT_URL, timeout=timeout)
-        response.raise_for_status()
+        response = (client or requests).get(JAPAN_MOF_CURRENT_URL, timeout=timeout, allow_redirects=False)
+        validate_yield_response(response, JAPAN_MOF_CURRENT_URL)
         return parse_japan_mof_2y(response.text, target_date, now=now)
     except (requests.RequestException, ValueError, TypeError, AttributeError):
         return None
@@ -284,6 +296,8 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
         observed = datetime.strptime(raw_date, '%m/%d/%Y').date()
         if observed > _date(now or datetime.now(timezone.utc)) or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
+        if observed.weekday() >= 5:
+            raise ValueError('TREASURY_NONTRADING_DAY')
         if observed.strftime('%Y%m') != requested_month:
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
         raw_value = cells[index].get_text(' ', strip=True)
@@ -311,10 +325,9 @@ def _treasury_transport_failure(exc):
 
 
 def _fetch_treasury_textview_2y(target, month, client, now, timeout):
-    response = client.get(TREASURY_TEXTVIEW_URL,
-        params={'type': 'daily_treasury_yield_curve', 'field_tdr_date_value_month': month.strftime('%Y%m')},
-        timeout=timeout)
-    response.raise_for_status()
+    params = {'type': 'daily_treasury_yield_curve', 'field_tdr_date_value_month': month.strftime('%Y%m')}
+    response = client.get(TREASURY_TEXTVIEW_URL, params=params, timeout=timeout, allow_redirects=False)
+    validate_yield_response(response, TREASURY_TEXTVIEW_URL, params)
     return parse_treasury_textview_2y(response.text, target, month.strftime('%Y%m'), now=now)
 
 
@@ -335,7 +348,7 @@ def _xml_curve(properties, ns):
     return fields
 
 
-def parse_treasury_2y(xml_text, target_date, now=None):
+def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
     """Direct nominal Treasury CMT, the underlying definition of FRED DGS2.
 
     FRED DGS2 links H.15 note 9 and Treasury methodology; H.15 note 9 identifies
@@ -379,6 +392,10 @@ def parse_treasury_2y(xml_text, target_date, now=None):
         observed = date.fromisoformat(stamp.text[:10])
         if observed > today or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
+        if observed.weekday() >= 5:
+            raise ValueError('TREASURY_NONTRADING_DAY')
+        if requested_month is not None and observed.strftime('%Y%m') != requested_month:
+            raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
         if node.get('{'+ns['m']+'}type') != 'Edm.Double':
             raise ValueError('TREASURY_OBSERVATION_UNAVAILABLE')
         observations[observed] = _treasury_value(node.text)
@@ -407,15 +424,16 @@ def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):
     transport = client or requests
     for attempt in range(2):
         try:
-            response = transport.get(TREASURY_XML_URL,
-                params={'data': 'daily_treasury_yield_curve', 'field_tdr_date_value_month': month.strftime('%Y%m')}, timeout=timeout)
-            response.raise_for_status()
+            params = {'data': 'daily_treasury_yield_curve', 'field_tdr_date_value_month': month.strftime('%Y%m')}
+            response = transport.get(TREASURY_XML_URL, params=params, timeout=timeout, allow_redirects=False)
+            validate_yield_response(response, TREASURY_XML_URL, params)
         except requests.RequestException as exc:
             if not _treasury_transport_failure(exc):
                 raise
             result = _fetch_treasury_textview_2y(target, month, transport, now, timeout)
         else:
-            result = parse_treasury_2y(response.text, target, now=now)
+            result = parse_treasury_2y(response.text, target, now=now,
+                                       requested_month=month.strftime('%Y%m'))
         if result is not None:
             if result['observation_date'][:7] != month.strftime('%Y-%m'):
                 raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')

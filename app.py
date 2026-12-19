@@ -2294,6 +2294,7 @@ def get_official_2y_data(curr, target_date):
     import csv
     import re
     from source_contracts import publication_hold
+    from official_yields import validate_yield_response
     if publication_hold(curr, "Geldpolitik"):
         return None
     try:
@@ -2303,18 +2304,18 @@ def get_official_2y_data(curr, target_date):
         records = []
         if curr == "EUR":
             series = "BBSSY.D.REN.EUR.A610.000000WT0202.A"
-            response = requests.get(
-                "https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A",
-                params={"format": "csv", "lang": "en", "startPeriod": start.strftime("%Y-%m-%d"),
-                        "endPeriod": end.strftime("%Y-%m-%d")}, timeout=12)
-            response.raise_for_status()
+            endpoint = "https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A"
+            params = {"format": "csv", "lang": "en", "startPeriod": start.strftime("%Y-%m-%d"),
+                      "endPeriod": end.strftime("%Y-%m-%d")}
+            response = requests.get(endpoint, params=params, timeout=12, allow_redirects=False)
+            validate_yield_response(response, endpoint, params)
             # Read raw rows before any padding or missing-value conversion.
             # A missing flags field is different from an explicitly empty one.
             reader = csv.reader(io.StringIO(response.text.lstrip("\ufeff")), strict=True)
             header = next(reader, [])
             if len(header) != 3 or header[1:] != [series, series + "_FLAGS"]:
                 return None
-            units = {}
+            units, day_status = {}, {}
             for row in reader:
                 if not row or not any(field.strip() for field in row):
                     continue
@@ -2330,7 +2331,14 @@ def get_official_2y_data(curr, target_date):
                     continue
                 if len(row) != 3 or datetime.strptime(key, "%Y-%m-%d").date().isoformat() != key:
                     return None
-                if row[2].strip() or row[1].strip() in ("", "."):
+                if key > params["endPeriod"]:
+                    continue
+                # Do not drop a conflicting flag or missing copy before
+                # checking duplicates. Either order must produce the same result.
+                usable = not row[2].strip() and row[1].strip() not in ("", ".")
+                if day_status.setdefault(key, usable) != usable:
+                    return None
+                if not usable:
                     continue
                 records.append({"date": key, "value": row[1]})
             if units != {"unit": "PROZENT", "unit multiplier": "One"}:
@@ -2338,10 +2346,10 @@ def get_official_2y_data(curr, target_date):
             source = f"Bundesbank (Germany 2Y benchmark; {series})"
         elif curr == "CAD":
             series = "BD.CDN.2YR.DQ.YLD"
-            response = requests.get(f"https://www.bankofcanada.ca/valet/observations/{series}/json",
-                                    params={"start_date": start.strftime("%Y-%m-%d"),
-                                            "end_date": end.strftime("%Y-%m-%d")}, timeout=12)
-            response.raise_for_status()
+            endpoint = f"https://www.bankofcanada.ca/valet/observations/{series}/json"
+            params = {"start_date": start.strftime("%Y-%m-%d"), "end_date": end.strftime("%Y-%m-%d")}
+            response = requests.get(endpoint, params=params, timeout=12, allow_redirects=False)
+            validate_yield_response(response, endpoint, params)
             payload = response.json()
             if not isinstance(payload, dict) or not isinstance(payload.get("seriesDetail"), dict):
                 return None

@@ -3,6 +3,7 @@
 No source payload, arbitrary error text, user field, confidence estimate or
 credential-bearing URL from the log belongs in HTML, CSV or JSON downloads.
 """
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 import hashlib
@@ -347,8 +348,14 @@ def _revision(path):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _publication_holds():
+    # A pair may depend on a currency absent from the single-currency rows.
+    return frozenset((code, factor) for code in CURRENCIES for factor in FACTORS
+                     if publication_hold(code, factor))
+
+
 @lru_cache(maxsize=2)
-def _load(path, revision):
+def _load(path, revision, holds):
     # The collector writes atomically. Cache only the public projection and
     # invalidate on replacement, even for equal-length files.
     with path.open(encoding="utf-8") as file:
@@ -357,16 +364,20 @@ def _load(path, revision):
     result = public_history(records, datetime.now(timezone.utc))
     _annotate_checks(result[0], records, _legacy_checks(_CHECKS_FILE))
     points = _yield_points(result[0], records, _legacy_checks(_YIELD_CHECKS, _YIELD_SHA256))
+    _check(_publication_holds() == holds)
     return result, points
 
 
-def load_public_history(path):
+def _public_archive(path):
     path = Path(path)
     _check(not path.is_symlink())
-    return _load(path, _revision(path))[0]
+    return _load(path, _revision(path), _publication_holds())
+
+
+def load_public_history(path):
+    # Protect nested score and status structures shared by repeated renders.
+    return deepcopy(_public_archive(path)[0])
 
 
 def load_yield_points(path):
-    path = Path(path)
-    _check(not path.is_symlink())
-    return dict(_load(path, _revision(path))[1])
+    return dict(_public_archive(path)[1])

@@ -1,12 +1,13 @@
 """Public history projection. All artificial examples stay in the test process."""
 import ast
 import copy
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from signal_history import FACTORS, MODEL, load_public_history, public_history
 
@@ -54,6 +55,19 @@ def pair(direction=1, completed=True):
                 "base_core": 25 * direction, "quote_core": 0, "data_quality": 100, "confidence": PRIVATE},
             "base_currency_details": factors(25 * direction), "quote_currency_details": factors(0),
             "outcomes": outcomes, "outcome_status": "COMPLETED" if completed else "OPEN"}
+
+
+@contextmanager
+def memory_archive(records):
+    """One unchanged synthetic revision for both public readers."""
+    reader = mock_open(read_data=json.dumps(records))
+    with (patch.object(Path, "is_symlink", return_value=False),
+          patch.object(Path, "open", reader),
+          patch("signal_history._revision", return_value=object()),
+          patch("signal_history._legacy_checks", return_value={}),
+          patch("signal_history.datetime", wraps=datetime) as clock):
+        clock.now.return_value = NOW
+        yield Path("synthetic.json"), reader
 
 
 class PublicHistoryTests(unittest.TestCase):
@@ -273,6 +287,20 @@ class PublicHistoryTests(unittest.TestCase):
             ns[name].assert_not_called()
         with patch("signal_history.publication_hold", return_value=None):
             self.assertEqual(public_history(stored, NOW)[1][0]["Status"], "OPEN")
+
+    def test_caller_mutations_do_not_modify_cached_public_history(self):
+        with memory_archive({CURR: currency()}) as (path, reader):
+            rows, pairs, excluded = load_public_history(path)
+            rows[0][1]["factor_scores"]["PMI"] = 25
+            rows[0][1]["missing_factors"].clear()
+            pairs.append(pair())
+            excluded["pair"] = 1
+            rows, pairs, excluded = load_public_history(path)
+            self.assertIsNone(rows[0][1]["factor_scores"]["PMI"])
+            self.assertEqual(rows[0][1]["missing_factors"], ["PMI"])
+            self.assertEqual(pairs, [])
+            self.assertEqual(excluded["pair"], 0)
+            self.assertEqual(reader.call_count, 1)
 
     def test_corruption_and_replacement_never_reuse_cached_rows(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -500,6 +528,30 @@ class YieldComparisonTests(unittest.TestCase):
             item["factor_checked_at"] = dict.fromkeys(item["factor_checked_at"], stamp)
             records[CURR.replace(DAY, when)] = item
         self.assertEqual(self.points(records), {})
+
+    def test_same_archive_revision_rechecks_rights_for_both_sides_and_yields(self):
+        from signal_history import load_yield_points
+        item = self.history()
+        item.update(missing_factors=[], data_quality=100, core_score=5)
+        item["factor_scores"]["PMI"] = 25
+        item["observations"]["PMI"] = {"date": "2026-10-01", "_display_status": "Geprüft"}
+        item["factor_checked_at"]["PMI"] = TIMES["collector_completed_at"]
+        with memory_archive({CURR: item, PAIR: pair()}) as (path, reader):
+            with patch("signal_history.publication_hold", return_value=None):
+                rows, pairs, _ = load_public_history(path)
+                self.assertEqual((len(rows), len(pairs)), (1, 1))
+                self.assertTrue(load_yield_points(path))
+                self.assertEqual(reader.call_count, 1)
+            # The only currency row is USD. A new EUR hold must still revoke the pair.
+            with patch("signal_history.publication_hold",
+                       side_effect=lambda code, factor: (code, factor) == ("EUR", "PMI")):
+                rows, pairs, _ = load_public_history(path)
+                self.assertEqual((len(rows), len(pairs)), (1, 0))
+                self.assertTrue(load_yield_points(path))
+                self.assertEqual(reader.call_count, 2)
+            self.assertFalse(load_yield_points(path))
+            self.assertEqual(load_public_history(path)[:2], ([], []))
+            self.assertEqual(reader.call_count, 3)
 
     def test_reader_keeps_yields_out_of_public_export_and_invalidates_changed_archive(self):
         from signal_history import load_yield_points

@@ -221,6 +221,54 @@ class OfficialDenialTests(unittest.TestCase):
         self.status = dict(components={'live_core':meta},providers={
             'www.bea.gov': self.page, 'apps.bea.gov': dict(status='NOT_REQUESTED',requests_this_run=0)})
 
+    def _treasury_fixture(self):
+        import live_data as live
+        row = dict(score=None, validation='UNVERIFIED', reason=live._TREASURY_UNVERIFIED,
+                   last_attempt_at=self.attempt, observation={'source':'US Treasury: SOURCE_CONFLICT'})
+        self.batch['currencies']['USD'] = {'Geldpolitik': row}
+        provider = dict(status='HTTP_404', requests_this_run=1, outcomes_this_run={'HTTP_404': 1},
+                        last_attempt_at=self.attempt, last_checked_at=self.attempt, error_detail='private-sentinel')
+        self.status['providers'] = {'home.treasury.gov': provider}
+        return row, provider
+
+    def test_treasury_not_found_explains_only_the_matching_missing_record(self):
+        import live_data as live
+        row, provider = self._treasury_fixture()
+        self.path.write_text(self.json.dumps(self.status))
+        before = self.json.dumps(self.batch)
+        view = live._validated_view(self.batch, self.root)
+        self.assertEqual(self.json.dumps(self.batch), before)
+        self.assertEqual(live.eligible(row, factor='Geldpolitik', currency='USD', batch=view),
+                         (False, live._TREASURY_NOT_FOUND))
+        shown = live.details('USD', now=live.timestamp(view['completed_at']), data=view)
+        self.assertIsNone(shown['Geldpolitik'])
+        self.assertIn('404', shown['_blocking_reasons']['Geldpolitik'])
+        self.assertNotIn('private-sentinel', str(shown))
+        self.assertEqual(shown['_observations']['Geldpolitik'], {})
+        self.path.unlink()
+        self.assertNotIn('_treasury_not_found', live._validated_view(view, self.root))
+
+    def test_treasury_not_found_requires_one_same_run_failure_and_no_reading(self):
+        import live_data as live
+        row, provider = self._treasury_fixture()
+        for change in (dict(status='HTTP_403'), dict(requests_this_run=True), dict(requests_this_run=2),
+                       dict(outcomes_this_run={'HTTP_404': True}), dict(outcomes_this_run={'HTTP_404':1,'SUCCESS':1}),
+                       dict(last_attempt_at='2026-12-11T23:59:59Z'), dict(last_checked_at='2026-12-12T00:31:26Z'),
+                       dict(last_checked_at=None)):
+            self.status['providers']['home.treasury.gov'] = dict(provider, **change)
+            self.path.write_text(self.json.dumps(self.status))
+            self.assertFalse(live._treasury_not_found(self.batch, self.root))
+        self.status['providers']['home.treasury.gov'] = provider
+        self.path.write_text(self.json.dumps(self.status))
+        for change in (dict(score=0), dict(reason='other'), dict(last_attempt_at=None), dict(last_error='TIMEOUT'),
+                       dict(validation='VALID'), dict(observation=dict(row['observation'], yield_2y=0))):
+            self.batch['currencies']['USD']['Geldpolitik'] = dict(row, **change)
+            self.assertFalse(live._treasury_not_found(self.batch, self.root))
+        self.batch['currencies']['USD']['Geldpolitik'] = row
+        self.assertFalse(live._treasury_not_found(dict(self.batch, eligible_factors=25), self.root))
+        self.path.write_text('{"providers":{},"providers":{}}')
+        self.assertFalse(live._treasury_not_found(self.batch, self.root))
+
     def test_denial_changes_explanation_only(self):
         import live_data as live
         self.path.write_text(self.json.dumps(self.status))

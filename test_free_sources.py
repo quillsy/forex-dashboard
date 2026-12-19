@@ -279,9 +279,62 @@ class FreeSources(unittest.TestCase):
         self.assertEqual(self.n['requests'].get.call_count, 3)
         self.assertNotIn('NZD_STATS_NZ_CPI_RECORDS', Path(__file__).with_name('app.py').read_text())
 
+    @staticmethod
+    def benchmark_response(code, end="2025-09-05", **kwargs):
+        endpoint = ("https://www.bankofcanada.ca/valet/observations/BD.CDN.2YR.DQ.YLD/json"
+                    if code == "CAD" else "https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A")
+        start = (datetime.fromisoformat(end) - timedelta(days=30)).date().isoformat()
+        query = (f"?start_date={start}&end_date={end}" if code == "CAD" else
+                 f"?format=csv&lang=en&startPeriod={start}&endPeriod={end}")
+        return SimpleNamespace(url=endpoint + query, status_code=200, headers={}, history=[],
+                               raise_for_status=lambda: None, **kwargs)
+
+    @patch("source_contracts.publication_hold", return_value=None)
+    def test_partial_or_redirected_benchmark_never_refreshes_the_series(self, _hold):
+        series = 'BD.CDN.2YR.DQ.YLD'
+        payload = {'seriesDetail': {series: {'label': 'Benchmark bond yield, 2-year'}},
+                   'observations': [{'d': '2025-09-05', series: {'v': '2.10'}}]}
+        self.assertIsNotNone(self.bbk())
+        csv = self.n['requests'].get.return_value.text
+        for code in ('CAD', 'EUR'):
+            for status in (203, 206, 301, 302, 304, 307, 308, 'history', 'range', 'endpoint', 'date', 'extra'):
+                with self.subTest(code=code, status=status):
+                    reply = self.benchmark_response(code, text=csv, json=Mock(return_value=payload))
+                    if status == 'range':
+                        reply.headers = {'content-range': 'bytes 0-100/7000'}
+                    elif status == 'history':
+                        reply.history = [Mock()]
+                    elif status == 'endpoint':
+                        reply.url = reply.url.replace('/rest/', '/other/').replace('/valet/', '/other/')
+                    elif status == 'date':
+                        reply.url = reply.url.replace('2025-09-05', '2025-09-04')
+                    elif status == 'extra':
+                        reply.url += '&other=1'
+                    else:
+                        reply.status_code = status
+                    get = self.n['requests'].get = Mock(return_value=reply)
+                    self.assertIsNone(self.n['get_official_2y_data'](code, '2025-09-05'))
+                    get.assert_called_once()
+                    self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+                    reply.json.assert_not_called()
+
+    def test_flagged_or_missing_duplicate_conflicts_in_both_orders(self):
+        for duplicate in ('2.4,Estimated', '2.1,p', '.,No value available', ','):
+            rows = ['2025-09-05,2.1,', '2025-09-05,' + duplicate]
+            for ordered in (rows, rows[::-1]):
+                with self.subTest(duplicate=duplicate, order=ordered):
+                    self.assertIsNone(self.bbk(extra='\n'.join(ordered)+'\n'))
+        valid = self.bbk(extra='2025-09-05,2.10,\n2025-09-05,2.1,\n')
+        self.assertEqual(valid['value'].tolist(), [-0.2, 2.1])
+
+    def test_conflicts_after_the_historical_cutoff_do_not_change_earlier_days(self):
+        rows = ['2025-09-08,1.2,', '2025-09-08,.,No value available']
+        for ordered in (rows, rows[::-1]):
+            self.assertEqual(self.bbk(extra='\n'.join(ordered)+'\n')['value'].tolist(), [-0.2])
+
     def bbk(self, extra='', unit='PROZENT', series='BBSSY.D.REN.EUR.A610.000000WT0202.A'):
         csv=f'"",{series},{series}_FLAGS\nunit,{unit},\nunit multiplier,One,\n2025-09-03,-0.20,\n2025-09-04,.,No value available\n2099-01-01,9.0,\n'+extra
-        self.n['requests'].get = Mock(return_value=SimpleNamespace(text=csv, raise_for_status=lambda: None))
+        self.n['requests'].get = Mock(return_value=self.benchmark_response("EUR", text=csv))
         return self.n['get_official_2y_data']('EUR','2025-09-05')
 
     def test_bundesbank_keeps_negative_yield_and_rejects_future_and_missing(self):
@@ -306,7 +359,7 @@ class FreeSources(unittest.TestCase):
                     text.replace('2025-09-05', '2025-09-31'), text.replace('2025-09-05', '2025/09/05'),
                     text.replace('2.18,', '"2.18,')):
             with self.subTest(text=bad):
-                self.n['requests'].get = Mock(return_value=SimpleNamespace(text=bad, raise_for_status=lambda: None))
+                self.n['requests'].get = Mock(return_value=self.benchmark_response("EUR", text=bad))
                 self.assertIsNone(self.n['get_genuine_2y_yield_historical']('EUR', '2025-09-05')[0])
 
     def test_bundesbank_only_plain_decimal_values_or_explicit_missing(self):
@@ -320,7 +373,7 @@ class FreeSources(unittest.TestCase):
         series = 'BD.CDN.2YR.DQ.YLD'
         row = {'d': '2025-09-05', series: {'v': '0.00'}}
         payload = {'seriesDetail': {series: {'label': 'Benchmark bond yield, 2-year'}}, 'observations': [row]}
-        self.n['requests'].get = Mock(return_value=SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None))
+        self.n['requests'].get = Mock(return_value=self.benchmark_response("CAD", end="2025-09-07", json=lambda: payload))
         read = self.n['get_official_2y_data']
         self.assertEqual(read('CAD', '2025-09-07')['value'].tolist(), [0.0])
         for day, raw in [('2025-09-06', '0'), ('2025-09-07', '3.2'), ('2025-09-04', '1_2')]:
@@ -346,7 +399,7 @@ class FreeSources(unittest.TestCase):
         series='BD.CDN.2YR.DQ.YLD'
         payload={'seriesDetail':{series:{'label':'Benchmark bond yield: 2 year'}},
                  'observations':[{'d':'2025-09-04',series:{'v':'3.1'}},{'d':'2025-09-03',series:{'v':'3.0'}}]}
-        self.n['requests'].get=Mock(return_value=SimpleNamespace(json=lambda:payload,raise_for_status=lambda:None))
+        self.n['requests'].get=Mock(return_value=self.benchmark_response("CAD", json=lambda: payload))
         frame=self.n['get_official_2y_data']('CAD','2025-09-05')
         self.assertEqual(frame.iloc[-1]['value'],3.1)
         # Current official metadata changed its label but not series/tenor.
@@ -374,7 +427,7 @@ class FreeSources(unittest.TestCase):
             cases.append({'seriesDetail': details, 'observations': [valid, broken]})
         for payload in cases:
             with self.subTest(payload=payload):
-                response = SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None)
+                response = self.benchmark_response("CAD", json=lambda: payload)
                 self.n['requests'].get = Mock(return_value=response)
                 self.assertIsNone(self.n['get_official_2y_data']('CAD', '2025-09-05'))
                 self.n['requests'].get.assert_called_once()
@@ -399,12 +452,12 @@ class FreeSources(unittest.TestCase):
         series = "BD.CDN.2YR.DQ.YLD"
         source = f"Bank of Canada (2Y benchmark; {series})"
         details = {series: {"label": "Benchmark bond yield: 2 year"}}
-        def response(items):
+        def response(items, end):
             payload = dict(seriesDetail=details, observations=items)
-            return SimpleNamespace(json=lambda: payload, raise_for_status=lambda: None)
+            return self.benchmark_response("CAD", end=end, json=lambda: payload)
         get = self.n["requests"].get = Mock(side_effect=[
-            response([{"d": "2025-09-05", series: {"v": "2.00"}}]),
-            response([]), response([])])
+            response([{"d": "2025-09-05", series: {"v": "2.00"}}], "2025-09-07"),
+            response([], "2025-08-29"), response([], "2025-08-06")])
         row = self.n["get_yield_details"]("CAD")
         self.assertEqual(row, dict(value=2., date="2025-09-05", series_id=series, source=source,
                                    chg_1w=None, chg_1m=None, trend="N/A"))
