@@ -69,7 +69,10 @@ class VintageTests(unittest.TestCase):
         data['observation_age_days'] = 999
         head = self.append(data, offset=3)
         self.assertEqual(head['event_count'], 1)
-        self.assertEqual(self.path.read_bytes(), original)
+        # The event log remains unchanged. The confirmation advances.
+        self.assertEqual(self.load()['events'], json.loads(original)['events'])
+        self.assertEqual(self.load()['latest_confirmation']['observed_at'],
+                         (BASE + timedelta(seconds=3)).isoformat())
         self.assertEqual(journal._number(-0.0, 'bis_nz_policy'), 0)
 
     def test_reversion_and_older_revision_preserved(self):
@@ -162,6 +165,88 @@ class VintageTests(unittest.TestCase):
         absent=saved_artifact(source,now=BASE+timedelta(seconds=8))
         journal.append_vintage(path,'ec_industry',absent,BASE+timedelta(seconds=9))
         self.assertEqual(json.loads(path.read_text())['events'][-1]['snapshot']['absent_calendar_periods'],['2026-07'])
+
+    def test_later_confirmation_is_a_floor_for_both_clocks(self):
+        for source, make in [('bis_nz_policy', bis), ('ec_industry', ec)]:
+            path = self.path.with_name(source + '_vintages.json')
+            def add(start, end, changed=False):
+                data = make(offset=start, value=4) if changed else make(offset=start)
+                return journal.append_vintage(path, source, data, BASE + timedelta(seconds=end))
+            add(0, 1)
+            add(10, 12)
+            retained = path.read_bytes()
+            for start, end, changed in [(5, 8, True), (5, 13, True), (10, 12, True),
+                                         (11, 13, True), (9, 14, False), (10, 11, False)]:
+                with self.subTest(source=source, start=start, end=end, changed=changed):
+                    with self.assertRaises(ValueError):
+                        add(start, end, changed)
+                    self.assertEqual(path.read_bytes(), retained)
+            self.assertEqual(add(10, 12)['event_count'], 1)
+            self.assertEqual(path.read_bytes(), retained)
+            self.assertEqual(add(12, 13, True)['event_count'], 2)
+
+    def test_read_and_upgrade_legacy_archive_only_on_a_real_confirmation(self):
+        self.append()
+        original = self.load()
+        old = dict(original, schema='research-vintages-v1')
+        old.pop('latest_confirmation')
+        self.path.write_text(json.dumps(old))
+        prior = self.path.read_bytes()
+        self.assertEqual(journal.inspect_vintage(self.path, 'bis_nz_policy')['event_count'], 1)
+        self.assertEqual(self.path.read_bytes(), prior)
+        self.append(bis(offset=3), offset=4)
+        current = self.load()
+        self.assertEqual(current['schema'], journal.SCHEMA)
+        self.assertEqual(current['events'], old['events'])
+        self.assertEqual(current['latest_confirmation']['observed_at'],
+                         (BASE + timedelta(seconds=4)).isoformat())
+
+    def test_unverified_or_damaged_confirmation_cannot_advance_clock(self):
+        self.append()
+        original = self.load()
+        for key in ('observed_at', 'request_started_at', 'event_hash', 'checksum', 'extra'):
+            damaged = copy.deepcopy(original)
+            damaged['latest_confirmation'][key] = 'unexpected'
+            self.path.write_text(json.dumps(damaged))
+            prior = self.path.read_bytes()
+            with self.assertRaises(ValueError):
+                self.append(bis(offset=2), offset=3)
+            self.assertEqual(self.path.read_bytes(), prior)
+        self.path.write_text(json.dumps(original))
+        prior = self.path.read_bytes()
+        with patch('research_vintages.os.replace', side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.append(bis(offset=2), offset=3)
+        self.assertEqual(self.path.read_bytes(), prior)
+        self.assertFalse(list(self.path.parent.glob('*.tmp')))
+
+    def test_collector_guard_does_not_depend_on_one_restored_file(self):
+        from collect_research import archive_guard
+        first = self.append()
+        old_head = journal.inspect_vintage(self.path, 'bis_nz_policy')
+        self.append(bis(offset=86400), offset=86401)
+        head = journal.inspect_vintage(self.path, 'bis_nz_policy')
+        self.assertEqual(head['event_hash'], first['event_hash'])
+        for interval in (timedelta(days=1), timedelta(hours=1)):
+            status = dict(schema='sample', status='success', last_attempt_at=BASE.isoformat(),
+                          next_attempt_at=(BASE+interval).isoformat(),
+                          archive_confirmed_at=old_head['last_confirmed_at'])
+            latest = BASE+timedelta(days=1)
+            for prior in ({}, status):
+                result = archive_guard(prior, head, latest+timedelta(seconds=2), 'sample', interval)
+                self.assertEqual(result['collection_action'], 'not_due')
+                self.assertNotEqual(result['status'], 'success')
+                self.assertIsNone(archive_guard(prior, head, latest+interval, 'sample', interval))
+            current = dict(status, last_attempt_at=latest.isoformat(),
+                           next_attempt_at=(latest+interval).isoformat(),
+                           archive_confirmed_at=head['last_confirmed_at'])
+            with self.assertRaises(ValueError):
+                archive_guard(current, old_head, latest+interval, 'sample', interval)
+            with self.assertRaises(ValueError):
+                archive_guard(current, head, latest, 'sample', interval)
+            with self.assertRaises(ValueError):
+                archive_guard(dict(current, last_success_at=(latest+interval).isoformat()),
+                              head, latest+timedelta(minutes=1), 'sample', interval)
 
     def test_wrong_source_and_fixed_path_rejected(self):
         self.append()

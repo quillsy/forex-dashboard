@@ -147,7 +147,16 @@ class CompletedLiveBatchTests(unittest.TestCase):
         for name in ('load_live_signals', 'save_live_signals', 'get_cpi_yoy_details', 'get_verified_policy_rate'):
             ns[name].assert_not_called()
 
-    def test_historical_currency_snapshot_does_not_require_live_batch(self):
+    def test_nonlive_snapshot_cannot_be_backdated_from_current_values(self):
+        ns = writer()
+        ns['use_live_core_cache'] = lambda *args: False
+        for day in ('2026-09-03', '2026-09-05', None, 'invalid'):
+            with self.subTest(day=day), self.assertRaisesRegex(ValueError, 'CURRENCY_REQUIRES_HISTORICAL_BATCH'):
+                ns['save_currency_snapshot']('CHF', None, None, 0, 'Normal', {}, {}, day)
+        for name in (*PROVIDER_READERS, 'load_live_signals', 'save_live_signals'):
+            ns[name].assert_not_called()
+
+    def test_same_day_nonlive_diagnostic_does_not_require_live_batch(self):
         ns = harness()
         ns['use_live_core_cache'] = lambda *args: False
         ns['load_live_signals'] = lambda: {}

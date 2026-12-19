@@ -142,6 +142,7 @@ class StatCanCpiContractTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in client.post.call_args_list],
                          [STATCAN_BASE + s for s in ('getDataFromVectorsAndLatestNPeriods', 'getSeriesInfoFromVector', 'getCubeMetadata')])
         self.assertTrue(all(c.kwargs['timeout'] == 15 for c in client.post.call_args_list))
+        self.assertTrue(all(c.kwargs['allow_redirects'] is False for c in client.post.call_args_list))
         ps = self.fixture(); ps[1][0]['object']['vectorId'] = 62305752
         loader, _ = self.loader(ps)
         self.assertFalse(loader(propagate_transport=True)[-1])
@@ -800,8 +801,23 @@ class StatcanLabourTests(unittest.TestCase):
             data=statcan_fixture();data[0]=payload
             with self.assertRaises(ValueError):parse_statcan_labour(*data,now=NOW)
 
+    def test_non_200_never_delivers_statcan_content(self):
+        for fetch, fixture in ((fetch_statcan_labour, statcan_fixture), (fetch_statcan_gdp, statcan_gdp_fixture)):
+            for code in (201, 206, 301, 302, 307, 308):
+                for failed_index in range(3):
+                    with self.subTest(loader=fetch.__name__, code=code, stage=failed_index):
+                        replies = [Mock(status_code=200, json=Mock(return_value=p)) for p in fixture()]
+                        replies[failed_index].status_code = code
+                        session = Mock()
+                        session.post.side_effect = replies
+                        with self.assertRaises(ValueError):
+                            fetch(now=NOW, session=session)
+                        self.assertEqual(session.post.call_count, failed_index + 1)
+                        replies[failed_index].json.assert_not_called()
+                        self.assertTrue(all(c.kwargs['allow_redirects'] is False for c in session.post.call_args_list))
+
     def test_three_keyless_bounded_requests_and_failed_fetch(self):
-        session=Mock();session.post.side_effect=[Mock(json=Mock(return_value=p)) for p in statcan_fixture()]
+        session=Mock();session.post.side_effect=[Mock(status_code=200, json=Mock(return_value=p)) for p in statcan_fixture()]
         self.assertEqual(fetch_statcan_labour(now=NOW,session=session)['value'],6.4)
         self.assertEqual(session.post.call_count,3)
         for call in session.post.call_args_list:self.assertEqual(call.kwargs['timeout'],20)
@@ -1030,12 +1046,13 @@ class StatCanGDPTests(unittest.TestCase):
 
     def test_keyless_fetch_and_json_contract_failure(self):
         import requests
-        session=Mock();session.post.side_effect=[Mock(json=Mock(return_value=p)) for p in statcan_gdp_fixture()]
+        session=Mock();session.post.side_effect=[Mock(status_code=200, json=Mock(return_value=p)) for p in statcan_gdp_fixture()]
         self.assertAlmostEqual(fetch_statcan_gdp(now=NOW,session=session)['value'],1.127895912418997)
         self.assertEqual(session.post.call_count,3)
         self.assertEqual(session.post.call_args_list[1].kwargs['json'][0]['latestN'],5)
         self.assertTrue(all(c.kwargs['timeout']==20 for c in session.post.call_args_list))
-        session=Mock();session.post.return_value.json.side_effect=requests.exceptions.JSONDecodeError('bad','x',0)
+        session=Mock();session.post.return_value.status_code=200
+        session.post.return_value.json.side_effect=requests.exceptions.JSONDecodeError('bad','x',0)
         with self.assertRaisesRegex(ValueError,'STATCAN_GDP_JSON_INVALID') as caught:fetch_statcan_gdp(now=NOW,session=session)
         self.assertNotIsInstance(caught.exception,requests.RequestException)
         session=Mock();session.post.side_effect=requests.Timeout('offline')
@@ -1118,7 +1135,7 @@ class StatCanReleaseTimeTests(unittest.TestCase):
             self.assertTrue(live_data.eligible(prior,self.clock,factor=factor,currency='CAD')[0])
             bad = self.release_payload(factor, fixture, '2026-11-01T01:30')
             session = Mock()
-            session.post.side_effect = [Mock(json=Mock(return_value=p)) for p in bad]
+            session.post.side_effect = [Mock(status_code=200, json=Mock(return_value=p)) for p in bad]
             with self.subTest(factor=factor), self.assertRaisesRegex(ValueError, 'release time'):
                 fetch(now=self.clock,session=session)
             self.assertEqual(session.post.call_count,3)

@@ -34,9 +34,11 @@ class TestECIndustryCollection(unittest.TestCase):
         self.assertEqual(collect(self.directory, now=NOW)['status'], 'success')
         self.assertEqual(collect(self.directory, now=NOW + timedelta(minutes=59))['collection_action'], 'not_due')
         self.assertEqual(self.fetcher.call_count, 1)
+        later = dict(RESULT, retrieved_at=(NOW + timedelta(hours=1)).isoformat())
+        self.fetcher.return_value = later
         collect(self.directory, now=NOW + timedelta(hours=1))
         self.assertEqual(self.fetcher.call_count, 2)
-        self.assertEqual(json.loads((self.directory / DATA_NAME).read_text()), RESULT)
+        self.assertEqual(json.loads((self.directory / DATA_NAME).read_text()), later)
 
     def test_failure_preserves_artifact_and_success_time(self):
         collect(self.directory, now=NOW)
@@ -95,7 +97,7 @@ class TestECIndustryCollection(unittest.TestCase):
             self.assertEqual(collect(self.directory, now=NOW)['status'], 'success')
         self.assertEqual((self.directory / 'status.json').read_text(), 'BIS status unchanged')
 
-    def test_corrupt_status_rejected_future_and_foreign_rechecked(self):
+    def test_corrupt_status_rejected_foreign_rechecked_and_newer_archive_protected(self):
         for value in ('bad json', json.dumps({'schema': 'bis-research-collection-v1',
                 'last_attempt_at': NOW.isoformat(), 'next_attempt_at': (NOW + timedelta(hours=1)).isoformat()}),
                 json.dumps({'schema': 'ec-industry-research-collection-v1',
@@ -104,11 +106,12 @@ class TestECIndustryCollection(unittest.TestCase):
             with self.subTest(value=value):
                 (self.directory / STATUS_NAME).write_text(value)
                 result = collect(self.directory, now=NOW)
-                self.assertEqual(result['status'], 'failed' if value == 'bad json' else 'success')
-                if value == 'bad json':
+                failed = value == 'bad json' or 'ec-industry-research' in value
+                self.assertEqual(result['status'], 'failed' if failed else 'success')
+                if failed:
                     self.assertEqual((self.directory / STATUS_NAME).read_text(), value)
                     self.assertEqual(result['error_code'], 'RESEARCH_ARCHIVE_INVALID')
-        self.assertEqual(self.fetcher.call_count, 2)
+        self.assertEqual(self.fetcher.call_count, 1)
 
     def test_naive_now_rejected_without_request(self):
         with self.assertRaises(ValueError):
@@ -127,6 +130,7 @@ class TestECIndustryCollection(unittest.TestCase):
         self.assertEqual(len(journal['events']), 1)
         event = journal['events'][0]
         self.assertEqual(event['first_observed_at'], (NOW + timedelta(seconds=1)).isoformat())
+        self.fetcher.return_value = dict(RESULT, retrieved_at=(NOW + timedelta(hours=1)).isoformat())
         result2 = collect(self.directory, now=NOW + timedelta(hours=1))
         self.assertEqual(result2['archive_head'], result['archive_head'])
         self.assertEqual(result2['archive_event_count'], 1)
@@ -166,6 +170,7 @@ class TestECIndustryCollection(unittest.TestCase):
         actual_write = collector_module.atomic_json
         for boundary in ('latest', 'final_status'):
             with self.subTest(boundary=boundary):
+                self.fetcher.return_value = RESULT
                 for path in self.directory.glob('*.json'):
                     path.unlink()
                 def interrupted(path, value):
@@ -179,10 +184,27 @@ class TestECIndustryCollection(unittest.TestCase):
                         collect(self.directory, now=NOW)
                 self.assertTrue((self.directory / ARCHIVE_NAME).exists())
                 self.assertEqual(json.loads((self.directory / STATUS_NAME).read_text())['status'], 'attempt_started')
+                self.fetcher.return_value = dict(RESULT, retrieved_at=(NOW + timedelta(hours=1)).isoformat())
                 state = collect(self.directory, now=NOW + timedelta(hours=1))
                 self.assertEqual(state['status'], 'success')
                 self.assertEqual(state['archive_event_count'], 1)
                 self.assertEqual(state['archive_head']['sequence'], 1)
+
+    def test_rollback_after_unchanged_check_is_blocked_before_network(self):
+        directory = self.directory
+        def run(instant):
+            return collect(directory, now=instant)
+        run(NOW)
+        self.fetcher.return_value = dict(RESULT, retrieved_at=(NOW + timedelta(hours=1)).isoformat())
+        self.assertEqual(run(NOW + timedelta(hours=1))['status'], 'success')
+        tracked = [directory / name for name in (ARCHIVE_NAME, DATA_NAME, STATUS_NAME)]
+        before = [p.read_bytes() for p in tracked]
+        self.assertEqual(len(json.loads(before[0])['events']), 1)
+        with patch('collect_ec_industry.fetch') as network:
+            result = run(NOW + timedelta(minutes=5))
+            self.assertEqual(result['error_code'], 'RESEARCH_ARCHIVE_INVALID')
+            network.assert_not_called()
+        self.assertEqual(before, [p.read_bytes() for p in tracked])
 
     def test_regressed_postfetch_clock_preserves_latest_and_history(self):
         collect(self.directory, now=NOW)

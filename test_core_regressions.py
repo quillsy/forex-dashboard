@@ -69,7 +69,13 @@ class CoreRegressionTests(unittest.TestCase):
         self.core = load_core()
 
     def score(self, weights=None):
-        return self.core['compute_currency_professional_score_and_regime_custom']('USD', weights, '2026-09-06')
+        # Exercise the collector on the fixture's actual decision day.
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 9, 6, 12, tzinfo=tz)
+        with patch.dict(self.core, datetime=Clock):
+            return self.core['compute_currency_professional_score_and_regime_custom']('USD', weights, '2026-09-06')
 
     def test_frozen_formulas_and_weights_ignore_custom_context(self):
         final, _, base, _, details = self.score({'PMI': 1000, 'EconomicSurprises': 1000, 'Correction': 500})
@@ -388,32 +394,89 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertEqual(result['source'], 'UNAVAILABLE')
         self.assertEqual(result['freshness'], 'UNAVAILABLE')
 
-    def test_macro_date_and_value_come_from_same_observation(self):
+    def test_historical_period_is_not_a_release_or_a_policy_decision(self):
+        from unittest.mock import Mock
+        self.actual_macro_loader()
+        names = ('get_fred_data', 'get_worldbank_data_historical', 'get_verified_policy_rate',
+                 'get_genuine_2y_yield_historical')
+        for name in names:
+            self.core[name] = Mock(side_effect=AssertionError('No current input for a historical date'))
+        factors = ('Arbeitsmarkt', 'GDP', 'Geldpolitik')
+        for curr in self.core['GDP_SERIES']:
+            for day in ('2020-07-02', '2020-07-31', '2020-10-01', '2099-01-01'):
+                with self.subTest(currency=curr, target=day):
+                    row = self.core['compute_currency_details'](
+                        curr, day, include_context=False, factors_to_refresh=factors)
+                    self.assertEqual(row['_completeness'], 0)
+                    for factor in factors:
+                        self.assertIsNone(row[factor])
+                        self.assertEqual(row['_freshness'][factor], 'PIT_UNAVAILABLE')
+        for name in names:
+            self.core[name].assert_not_called()
+
+    def test_historical_trends_and_scalars_cannot_restore_the_revision(self):
+        from unittest.mock import Mock
+        tree = ast.parse(Path(__file__).with_name('app.py').read_text())
+        names = {'get_series_trend_points', 'get_fred_data_historical', 'compute_macro_momentum'}
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        for node in nodes:
+            node.decorator_list = []
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), '<macro-trends>', 'exec'), self.core)
+        self.core['get_fred_data'] = Mock()
+        for series in ('UNRATE', 'GDPC1'):
+            for day in ('2020-07-02', datetime.now().date().isoformat()):
+                self.assertEqual(self.core['get_fred_data_historical'](series, day, 'offline'),
+                                 (None, None, False))
+        for curr in self.core['GDP_SERIES']:
+            for key in ('GDP_SERIES', 'UNEMP_SERIES'):
+                self.assertIsNone(self.core['get_series_trend_points'](self.core[key][curr], '2020-07-02'))
+            self.assertEqual(self.core['compute_macro_momentum'](curr, '2020-07-02'), 0.0)
+        self.core['get_fred_data'].assert_not_called()
+
+    def test_forward_requires_matched_discount_factors_and_no_policy_proxy(self):
+        tree = ast.parse(Path(__file__).with_name('app.py').read_text())
+        names = {'get_forward_rates_data', 'get_forward_rate_signal', 'get_historical_forward_rates'}
+        nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
+        scope = dict(pd=pd)
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), '<forward>', 'exec'), scope)
+        for day in (None, '2020-07-02', 'invalid'):
+            row = scope['get_forward_rates_data']('USD', day)
+            for field in ('policy_rate', 'y2_yield', 'ois_rate', 'implied_forward', 'expected_change'):
+                self.assertIsNone(row[field])
+            self.assertEqual(scope['get_forward_rate_signal']('EUR', 'USD', day)[:2], ('N/A', None))
+        self.assertTrue(scope['get_historical_forward_rates']('USD').empty)
+
+    def test_retrospective_age_cannot_supply_a_live_value(self):
         loader = self.actual_macro_loader()
-        self.core['get_fred_data'] = lambda *args: (pd.DataFrame({'date': pd.to_datetime(['2020-01-01']), 'value': [4.0]}), None, True)
-        result = loader('USD', 'Arbeitsmarkt', '2026-09-06')
+        data = pd.DataFrame({'date': pd.to_datetime(['2020-01-01']), 'value': [4.0]})
+        result = loader('USD', 'Arbeitsmarkt', '2026-09-06', research_frame=data)
         self.assertIsNone(result['value'])
+        self.assertIsNone(result['retrospective_value'])
         self.assertEqual(result['date'], '2020-01-01')
-        self.assertEqual(result['source'], 'FRED')
-        self.assertEqual(result['freshness'], 'STALE')
+        self.assertEqual(result['source'], 'Offline')
+        self.assertEqual(result['reference_freshness'], 'STALE')
+        with self.assertRaises(ValueError):
+            loader('USD', 'Arbeitsmarkt', research_frame=data)
 
     def test_gdp_yoy_uses_matching_year_not_four_unordered_rows(self):
         loader = self.actual_macro_loader()
         data = pd.DataFrame({'date': pd.to_datetime(['2026-04-01', '2025-07-01', '2025-04-01', '2026-01-01', '2025-10-01']), 'value': [103, 100, 100, 102, 101]})
-        self.core['get_fred_data'] = lambda *args: (data, None, True)
-        result = loader('USD', 'GDP', '2026-09-06')
-        self.assertAlmostEqual(result['value'], 3)
-        self.assertEqual(result['date'], '2026-04-01')  # Preserve existing historical research date semantics.
-        self.assertEqual(result['freshness'], 'AGING')
+        result = loader('USD', 'GDP', '2026-09-06', research_frame=data)
+        self.assertAlmostEqual(result['retrospective_value'], 3)
+        self.assertIsNone(result['value'])
+        self.assertEqual(result['date'], '2026-04-01')
+        self.assertEqual(result['reference_freshness'], 'AGING')
+        self.assertEqual(result['freshness'], 'PIT_UNAVAILABLE')
         data.drop(data[data['date'] == pd.Timestamp('2025-04-01')].index, inplace=True)
-        self.assertIsNone(loader('USD', 'GDP', '2026-09-06')['value'])
+        self.assertIsNone(loader('USD', 'GDP', '2026-09-06', research_frame=data)['retrospective_value'])
 
-    def test_nzd_historical_gdp_keeps_fred_yoy_route(self):
+    def test_nzd_historical_gdp_keeps_yoy_arithmetic_offline_only(self):
         loader = self.actual_macro_loader()
-        self.core['get_fred_data'] = lambda *args: (pd.DataFrame({'date': pd.to_datetime(['2026-04-01']), 'value': [2.1]}), None, True)
-        result = loader('NZD', 'GDP', '2026-09-06')
-        self.assertEqual(result['source'], 'FRED')
-        self.assertAlmostEqual(result['value'], 2.1)
+        data = pd.DataFrame({'date': pd.to_datetime(['2026-04-01']), 'value': [2.1]})
+        result = loader('NZD', 'GDP', '2026-09-06', research_frame=data)
+        self.assertEqual(result['source'], 'Offline')
+        self.assertIsNone(result['value'])
+        self.assertAlmostEqual(result['retrospective_value'], 2.1)
         self.assertEqual(result['date'], '2026-04-01')
 
     def test_no_fabricated_backtest_or_stale_version_ui(self):

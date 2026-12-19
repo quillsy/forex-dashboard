@@ -12,7 +12,7 @@ RESEARCH_WARNING_DAYS = 14
 def render_archive_summary(st, directory, source_id):
     """Show verified archive metadata only; never display unvalidated events."""
     from research_vintages import inspect_vintage
-    from collect_research import read_archive_status
+    from collect_research import read_archive_status, validate_archive_confirmation
     directory = Path(directory)
     if source_id not in ('bis_nz_policy', 'ec_industry'):
         raise ValueError('Unknown research source')
@@ -26,6 +26,7 @@ def render_archive_summary(st, directory, source_id):
             st.warning('Research-Historie: Integritäts- oder Schreibfehler. Der letzte Abruf wurde nicht als neuer verlässlicher Datenstand übernommen.')
         result = inspect_vintage(directory / (source_id + '_vintages.json'),
                                  source_id, anchor=status.get('archive_head'))
+        confirmed = validate_archive_confirmation(status, result)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('Research-Historie nicht verlässlich lesbar. Frühere Informationsstände können derzeit nicht bestätigt werden.')
         return
@@ -33,7 +34,9 @@ def render_archive_summary(st, directory, source_id):
         st.caption('Research-Historie: noch kein tatsächlich erfasster Datenstand archiviert.')
     else:
         st.caption(f"Research-Historie: {result['event_count']} erfasste Datenstände · letzter neuer Stand erkannt: {result['first_observed_at']}")
-        st.caption('Erfasst seit Beginn dieser Historie, keine rekonstruierte Erstveröffentlichung. Unveränderte Folgeabrufe erzeugen keinen neuen Eintrag; Revisionen bleiben nachvollziehbar.')
+        if confirmed and confirmed.isoformat() != result['first_observed_at']:
+            st.caption(f"Zuletzt unverändert bestätigt am {confirmed:%d.%m.%Y um %H:%M:%S} UTC.")
+        st.caption('Die Historie zeigt, wann wir eine Änderung erstmals erfasst haben. Der Veröffentlichungszeitpunkt kann früher liegen. Unveränderte Folgeabrufe erzeugen keinen neuen Eintrag.')
 
 
 def _date(value):

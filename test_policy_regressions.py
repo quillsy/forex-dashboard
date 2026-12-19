@@ -511,6 +511,22 @@ class PolicyRegressions(unittest.TestCase):
             if url.endswith('~a.en.html') else html(currency, url))
         self.assertIn('error', self.p['fetch_official_policy_rate_live']('EUR'))
 
+    def test_ecb_api_contract_rejects_partial_and_redirect_before_fallback(self):
+        url = "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV"
+        self.p['_policy_html'] = Mock(side_effect=AssertionError('Unexpected fallback'))
+        for code, end in [(n, url) for n in (201, 204, 206, 301, 302, 304, 307, 308)] + [(200, url + '/other')]:
+            with self.subTest(status=code):
+                response = Mock(status_code=code, url=end)
+                get = self.p['requests'].get = Mock(return_value=response)
+                self.assertIn('error', self.p['fetch_official_policy_rate_live']('EUR'))
+                self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+                get.assert_called_once()
+                response.json.assert_not_called()
+                self.p['_policy_html'].assert_not_called()
+        ok = Mock(status_code=200, url=url + '?format=jsondata')
+        self.p['requests'].get = Mock(return_value=ok)
+        self.assertIs(self.p['_policy_request']('EUR', url), ok)
+
     def test_ecb_api_invalid_json_schema_or_http_error_cannot_use_fallback(self):
         import requests
         for failure in (requests.exceptions.JSONDecodeError('bad JSON', 'x', 0), KeyError('dataSets')):

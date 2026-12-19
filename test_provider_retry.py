@@ -103,6 +103,57 @@ class ProviderRetryTests(unittest.TestCase):
                 self.assertEqual(transport.usage["opendata.swiss"]["outcomes_this_run"], {"TIMEOUT": 1})
                 self.assertNotIn("private", self.path.read_text())
 
+    def test_timeout_labels_distinguish_official_sources_without_request_content(self):
+        cases = [
+            ("get", "data-api.ecb.europa.eu", "/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV", {}, "ECB_DEPOSIT_RATE"),
+            ("get", "data-api.ecb.europa.eu", "/other", {}, "ECB_API"),
+        ]
+        for group, product in (("CPI", 18100004), ("GDP", 36100104), ("LABOUR", 14100287)):
+            vector = group == "CPI"
+            for operation, suffix in [
+                ("getSeriesInfoFromVector" if vector else "getSeriesInfoFromCubePidCoord", "SERIES"),
+                ("getDataFromVectorsAndLatestNPeriods" if vector else "getDataFromCubePidCoordAndLatestNPeriods", "VALUES"),
+                ("getCubeMetadata", "TABLE"),
+            ]:
+                body = {"vectorId": 41690973} if vector and suffix != "TABLE" else {"productId": product}
+                cases.append(("post", "www150.statcan.gc.ca", "/t1/wds/rest/" + operation,
+                              {"json": [body]}, "STATCAN_" + group + "_" + suffix))
+        for invalid in (None, "private-value", [{"productId": ["private-value"]}]):
+            cases.append(("post", "www150.statcan.gc.ca", "/t1/wds/rest/getCubeMetadata",
+                          {"json": invalid}, "STATCAN"))
+        for method, host, path, kwargs, label in cases:
+            for err, phase in ((requests.exceptions.ReadTimeout, "READ"),
+                               (requests.exceptions.ConnectTimeout, "CONNECT"),
+                               (requests.exceptions.Timeout, "UNSPECIFIED")):
+                with self.subTest(label=label, phase=phase), patch("builtins.print") as log:
+                    transport = self.transport(durable=True)
+                    client = getattr(self.client, method)
+                    client.reset_mock()
+                    client.side_effect = err("private-detail")
+                    for attempt in range(2):
+                        with self.assertRaises(requests.RequestException):
+                            transport.request(method, "https://" + host + path + "?private-input", **kwargs)
+                    log.assert_called_once_with("Provider timeout", label, phase)
+                    self.assertEqual(transport.usage[host]["outcomes_this_run"], {"TIMEOUT": 1})
+                    self.assertNotIn("private", self.path.read_text())
+                    client.assert_called_once()
+
+    def test_wrapped_body_timeout_is_labelled_only_by_exception_type(self):
+        from urllib3.exceptions import ReadTimeoutError
+        host = "data-api.ecb.europa.eu"
+        for detail in (ReadTimeoutError(None, "private-url", "private-detail"), "Read timed out"):
+            self.client.get.side_effect = requests.exceptions.ConnectionError(detail)
+            with patch("builtins.print") as output:
+                transport = self.transport(durable=True)
+                with self.assertRaises(requests.exceptions.ConnectionError):
+                    transport.get("https://" + host + "/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV")
+                if isinstance(detail, ReadTimeoutError):
+                    output.assert_called_once_with("Provider timeout", "ECB_DEPOSIT_RATE", "READ")
+                else:
+                    output.assert_not_called()
+                self.assertEqual(transport.usage[host]["outcomes_this_run"], {"CONNECTION_ERROR": 1})
+                self.assertNotIn("private", self.path.read_text())
+
     def test_timeout_never_logs_unknown_hosts_or_noncollector_calls(self):
         self.client.get.side_effect = requests.exceptions.ReadTimeout("private-detail")
         with patch("builtins.print") as output:

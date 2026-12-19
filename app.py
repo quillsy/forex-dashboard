@@ -149,8 +149,14 @@ def _policy_request(currency, url, params=None):
     if not _policy_url_allowed(currency, url):
         raise ValueError("UNAPPROVED_POLICY_SOURCE")
     headers = {"User-Agent": "ForexDashboard/2.6 official policy verification"} if currency == "GBP" else {}
-    response = requests.get(url, params=params, timeout=(5, 15), headers=headers)
+    deposit_api = (currency == "EUR" and url ==
+                   "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV")
+    options = {"allow_redirects": False} if deposit_api else {}
+    response = requests.get(url, params=params, timeout=(5, 15), headers=headers, **options)
     response.raise_for_status()
+    if deposit_api and (response.status_code != 200 or response.url.split("?", 1)[0] != url):
+        # A partial or redirected response is not a transport outage.
+        raise ValueError("INVALID_ECB_API_RESPONSE")
     if not _policy_url_allowed(currency, response.url):
         raise ValueError("UNAPPROVED_POLICY_REDIRECT")
     return response
@@ -1499,7 +1505,7 @@ def get_statcan_cpi_data(*, propagate_transport=False, latest_periods=300):
         metadata = []
         for method, body in (("getSeriesInfoFromVector", [{"vectorId": 41690973}]),
                              ("getCubeMetadata", [{"productId": 18100004}])):
-            response = requests.post(STATCAN_BASE + method, json=body, timeout=15)
+            response = requests.post(STATCAN_BASE + method, json=body, timeout=15, allow_redirects=False)
             response.raise_for_status()
             metadata.append(_statcan_response_json(response, requests))
         vector_data = validate_statcan_cpi(metadata[0], data, metadata[1],
@@ -2024,6 +2030,10 @@ def fetch_fred_history_full(series_id, target_date, key):
 
 @st.cache_data(ttl=86400, show_spinner=False)
 def get_fred_data_historical(series_id, target_date, fred_key=FRED_KEY):
+    # A cached result could cross midnight before a date guard is run again.
+    # These series require the release-aware BLS and BEA readers at all times.
+    if series_id in ("UNRATE", "GDPC1"):
+        return None, None, False
     if not fred_key:
         return None, None, False
 
@@ -2031,7 +2041,7 @@ def get_fred_data_historical(series_id, target_date, fred_key=FRED_KEY):
         df, _, is_live = get_fred_data(series_id, fred_key)
         if df is not None and not df.empty:
             target_dt = pd.to_datetime(target_date)
-            # strictly point-in-time filter (no look-ahead)
+            # Only a reference-date filter. It cannot establish release time.
             df_past = df[df["date"] <= target_dt]
             if not df_past.empty:
                 closest_row = df_past.sort_values("date", ascending=False).iloc[0]
@@ -3192,21 +3202,8 @@ UNEMP_SERIES = {
 }
 
 def get_unemp_rate_value(curr, target_date=None):
-    """Use the published live observation; retain the historical reader for past dates."""
-    if use_live_core_cache(target_date):
-        return get_macro_observation_details(curr, "Arbeitsmarkt", target_date).get("value")
-    try:
-        series_id = UNEMP_SERIES.get(curr)
-        if not series_id:
-            return None
-        if target_date is None:
-            target_date = datetime.now().strftime("%Y-%m-%d")
-        val, _, _ = get_fred_data_historical(series_id, target_date, FRED_KEY)
-        if val is not None:
-            return float(val)
-    except Exception:
-        pass
-    return None
+    """Use the same release and vintage checks as the labour factor."""
+    return get_macro_observation_details(curr, "Arbeitsmarkt", target_date).get("value")
 
 
 def get_live_labour_display_row(curr, info, target_date=None):
@@ -3800,12 +3797,19 @@ def observation_freshness(reference, target_date, fresh_days, max_days, monthly=
         return unavailable
 
 
-def get_macro_observation_details(curr, category, target_date=None):
-    """Keep a labour/GDP value attached to the source and date used to judge it.
+def get_macro_observation_details(curr, category, target_date=None, *, research_frame=None):
+    """Read live labour/GDP. Past reference dates do not prove availability.
 
-    Annual World Bank observations remain historical research only. They cannot
-    stand in for the current monthly labour or quarterly GDP observation.
+    A supplied offline frame is solely for studying retrospective arithmetic.
+    It cannot provide a score, trigger a provider request or change live data.
     """
+    historical = target_date is not None and pd.Timestamp(target_date).date() != datetime.now().date()
+    if historical and research_frame is None:
+        return {"value": None, "date": None, "source": "UNAVAILABLE", "series_id": None,
+                "freshness": "PIT_UNAVAILABLE", "_validation": "UNVERIFIED",
+                "_reason": "Zum Stichtag fehlt ein geprüfter Veröffentlichungsstand."}
+    if not historical and research_frame is not None:
+        raise ValueError("Retrospective input cannot replace live data")
     if use_live_core_cache(target_date):
         detail = live_data.details(curr)
         observation = dict(detail["_observations"].get(category, {}))
@@ -3915,8 +3919,13 @@ def get_macro_observation_details(curr, category, target_date=None):
     result = {"value": None, "date": None, "source": "UNAVAILABLE", "series_id": series_id,
               "freshness": "UNAVAILABLE", "frequency": "monthly" if category == "Arbeitsmarkt" else "quarterly"}
     try:
-        df, _, is_live = get_fred_data(series_id, FRED_KEY)
-        if df is not None and not df.empty and is_live:
+        if historical:
+            df, is_live = research_frame, False
+            result.update(freshness="PIT_UNAVAILABLE", retrospective_value=None,
+                          reference_freshness="UNAVAILABLE")
+        else:
+            df, _, is_live = get_fred_data(series_id, FRED_KEY)
+        if df is not None and not df.empty and (historical or is_live):
             frame = df.copy()
             frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
             frame["value"] = pd.to_numeric(frame["value"], errors="coerce")
@@ -3937,6 +3946,12 @@ def get_macro_observation_details(curr, category, target_date=None):
                                                   90 if category == "Arbeitsmarkt" else 180,
                                                   monthly=category == "Arbeitsmarkt")
                 valid_range = value is not None and (0 <= value <= 25 if category == "Arbeitsmarkt" else abs(value) <= 25)
+                if historical:
+                    result.update(date=observed.strftime("%Y-%m-%d"), source="Offline",
+                                  reference_freshness=freshness if valid_range else "FAILED")
+                    if valid_range and freshness in ("FRESH", "AGING"):
+                        result["retrospective_value"] = value
+                    return result
                 result.update(date=age_observed.strftime("%Y-%m-%d"), source="FRED",
                               freshness=freshness if valid_range else "FAILED")
                 if curr == "USD" and category == "Arbeitsmarkt" and series_id == "UNRATE" and is_live:
@@ -3947,20 +3962,6 @@ def get_macro_observation_details(curr, category, target_date=None):
     except Exception:
         result["freshness"] = "UNAVAILABLE"
 
-    # Preserve the research fallback, explicitly identified as annual and never
-    # eligible for the live CORE. Do not relabel it FRESH from an empty FRED fetch.
-    if (pd.Timestamp(datetime.now().date()) - target_dt).days > 365:
-        try:
-            indicator = "SL.UEM.TOTL.ZS" if category == "Arbeitsmarkt" else "NY.GDP.MKTP.KD.ZG"
-            value, observed, is_live = get_worldbank_data_historical(CURRENCIES[curr]["wb_code"], indicator, target_dt)
-            value = finite_number(value)
-            freshness = observation_freshness(observed, target_dt, 730, 730)
-            if value is not None and abs(value) <= 25 and freshness == "FRESH" and is_live:
-                result.update(value=value, date=pd.to_datetime(observed).strftime("%Y-%m-%d"),
-                              source="World Bank (Historical Annual)", series_id=indicator,
-                              freshness="HISTORICAL_ANNUAL", frequency="annual")
-        except Exception:
-            pass
     return result
 
 
@@ -4050,6 +4051,9 @@ def get_series_trend_points(series_id: str, target_date=None, reverse=False):
             target_dt = datetime.now()
         else:
             target_dt = pd.to_datetime(target_date)
+            if (target_dt.date() != datetime.now().date()
+                    and (series_id in UNEMP_SERIES.values() or series_id in GDP_SERIES.values())):
+                return None
             
         df, _, _ = get_fred_data(series_id, fred_key)
         if df is not None and not df.empty:
@@ -4149,6 +4153,8 @@ def detect_market_regime(curr: str, target_date=None) -> str:
     return "Normal"
 
 def compute_macro_momentum(curr: str, target_date=None) -> float:
+    if target_date is not None and pd.Timestamp(target_date).date() != datetime.now().date():
+        return 0.0  # No adjustment from later revisions.
     try:
         dt_str = (pd.to_datetime(target_date) if target_date is not None else datetime.now()).strftime("%Y-%m-%d")
         # A manufacturer-only "previous" field cannot establish the previous
@@ -4309,7 +4315,13 @@ def compute_currency_details(curr: str, target_date=None, include_context=True, 
     freshness = {factor: "UNAVAILABLE" for factor in CORE_FACTOR_WEIGHTS}
     observations = {}
 
-    if 'Geldpolitik' in requested_factors:
+    # Today's policy decision must never be paired with a past bond yield.
+    if 'Geldpolitik' in requested_factors and pd.Timestamp(dt_str).date() != datetime.now().date():
+        freshness["Geldpolitik"] = "PIT_UNAVAILABLE"
+        observations["Geldpolitik"] = {"policy_rate": None, "yield_2y": None, "date": None,
+                                       "source": "UNAVAILABLE", "_validation": "UNVERIFIED",
+                                       "_reason": "Zum Stichtag fehlt ein geprüftes Zins- und Renditepaar."}
+    elif 'Geldpolitik' in requested_factors:
         try:
             policy = get_verified_policy_rate(curr)
             policy_rate = finite_number(policy.get("rate")) if policy_rate_is_usable(policy) else None
@@ -5900,103 +5912,23 @@ def get_yield_details(curr, series_map=None, fred_key=None):
 
 
 def get_forward_rates_data(curr, target_date=None):
-    if target_date is None:
-        dt_str = datetime.now().strftime("%Y-%m-%d")
-    else:
-        try:
-            dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
-        except Exception:
-            dt_str = datetime.now().strftime("%Y-%m-%d")
-        
-    fred_key = FRED_KEY
-    
-    # Get Current Policy Rate
-    info = CURRENCIES.get(curr, {})
-    wb_code = info.get("wb_code", "USA")
-    policy_rate, _, _ = get_country_rate(wb_code, fred_key)
-    
-    # Get 2Y Yield
-    y2_val, _, _ = get_genuine_2y_yield_historical(curr, dt_str, fred_key, EODHD_KEY)
-        
-    # Get OIS / Swap Rate (or proxy)
-    swap_series = {
-        "USD": "ISASOFRRATE1Y",
-        "EUR": "ISAEURIBOR1Y",
-        "GBP": "ISAGBPLIBOR1Y"
-    }
-    ois_val = None
-    swap_id = swap_series.get(curr)
-    if swap_id and fred_key:
-        ois_val, _, _ = get_fred_data_historical(swap_id, dt_str, fred_key)
-        
-    # Calculate implied forward rate: f_1_1
-    implied_forward = None
-    expected_change = None
-    
-    if y2_val is not None and policy_rate is not None:
-        try:
-            y1_dec = policy_rate / 100.0
-            y2_dec = y2_val / 100.0
-            # Formula: f = (1 + y2)^2 / (1 + y1) - 1
-            f11_dec = ((1.0 + y2_dec) ** 2) / (1.0 + y1_dec) - 1.0
-            implied_forward = float(f11_dec * 100.0)
-            expected_change = implied_forward - policy_rate
-        except Exception:
-            pass
-            
-    return {
-        "policy_rate": policy_rate,
-        "y2_yield": y2_val,
-        "ois_rate": ois_val,
-        "implied_forward": implied_forward,
-        "expected_change": expected_change,
-        "date": dt_str,
-        "source": "FRED / Yield Curve Implied"
-    }
+    """An overnight policy rate and a two-year bond cannot establish a 1y1y forward.
+
+    Keep the legacy interface closed until a same-date pair of 1Y and 2Y
+    discount factors with matching conventions and vintage is available.
+    """
+    return {"policy_rate": None, "y2_yield": None, "ois_rate": None,
+            "implied_forward": None, "expected_change": None,
+            "date": None, "source": "UNAVAILABLE"}
+
 
 def get_forward_rate_signal(base, quote, target_date=None):
-    fd_base = get_forward_rates_data(base, target_date)
-    fd_quote = get_forward_rates_data(quote, target_date)
-    
-    chg_b = fd_base.get("expected_change")
-    chg_q = fd_quote.get("expected_change")
-    
-    if chg_b is None or chg_q is None:
-        return "Neutral 🟡", 0.0, "N/A"
-        
-    expect_diff = chg_b - chg_q
-    
-    if expect_diff >= 1.5:
-        sig = "Strong Bullish 🟢🟢"
-    elif 0.5 <= expect_diff < 1.5:
-        sig = "Bullish 🟢"
-    elif -0.5 < expect_diff < 0.5:
-        sig = "Neutral 🟡"
-    elif -1.5 < expect_diff <= -0.5:
-        sig = "Bearish 🔴"
-    else:
-        sig = "Strong Bearish 🔴🔴"
-        
-    return sig, expect_diff, f"{chg_b:+.2f}% vs {chg_q:+.2f}%"
+    return "N/A", None, "Keine geprüften Terminzinssätze"
+
 
 def get_historical_forward_rates(curr, days=180, step=30):
-    series_data = []
-    end_date = datetime.now()
-    for d in range(days, -1, -step):
-        t_date = end_date - timedelta(days=d)
-        t_date_str = t_date.strftime("%Y-%m-%d")
-        try:
-            fd = get_forward_rates_data(curr, t_date_str)
-            if fd["implied_forward"] is not None:
-                series_data.append({
-                    "Datum": t_date,
-                    "2Y Yield": fd["y2_yield"],
-                    "Implied Forward": fd["implied_forward"],
-                    "Policy Rate": fd["policy_rate"]
-                })
-        except Exception:
-            pass
-    return pd.DataFrame(series_data)
+    return pd.DataFrame(columns=["Datum", "2Y Yield", "Implied Forward", "Policy Rate"])
+
 
 def get_inflation_expectations_data(curr, target_date=None):
     if target_date is None:
@@ -6498,6 +6430,9 @@ def update_open_outcomes():
 def save_currency_snapshot(curr, total_score, core_score, corr_score, regime, details, model_weights, today_str):
     details = details or {}
     live_mode = use_live_core_cache(today_str)
+    if not live_mode and today_str != datetime.now().date().isoformat():
+        # Never manufacture a past snapshot from today's raw observations.
+        raise ValueError("CURRENCY_REQUIRES_HISTORICAL_BATCH")
     if live_mode:
         if details.get('_live_checked') is not True:
             raise ValueError('CURRENCY_REQUIRES_COMPLETED_LIVE_BATCH')

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import requests
 from research_vintages import inspect_vintage, append_vintage
-from collect_research import atomic_json, read_archive_status, timestamp
+from collect_research import atomic_json, read_archive_status, timestamp, archive_guard
 from ec_industry_research import fetch
 
 DATA_NAME = 'ec_industry.json'
@@ -37,8 +37,6 @@ def collect(output_dir, *, now=None, session=None, clock=None):
             # Preserve malformed bytes: overwriting could destroy a recoverable head.
             return {'status': 'failed', 'mode': 'research_only', 'core_eligible': False,
                     'error_code': 'RESEARCH_ARCHIVE_INVALID'}
-        attempted = timestamp(previous.get('last_attempt_at'))
-        due = timestamp(previous.get('next_attempt_at'))
         previous_success = timestamp(previous.get('last_success_at'))
         state = {
             'schema': 'ec-industry-research-collection-v1', 'mode': 'research_only',
@@ -58,15 +56,17 @@ def collect(output_dir, *, now=None, session=None, clock=None):
         try:
             if previous.get('archive_event_count', 0) and anchor is None:
                 raise ValueError('Recorded archive is missing its anchor')
-            inspect_vintage(archive_path, SOURCE_ID, anchor=anchor)
+            head = inspect_vintage(archive_path, SOURCE_ID, anchor=anchor)
+            skip = archive_guard(previous, head, now, state['schema'], timedelta(hours=1))
+            if skip:
+                return skip
+            if head.get('last_confirmed_at'):
+                state['archive_confirmed_at'] = head['last_confirmed_at']
         except (ValueError, OSError, TypeError, KeyError, OverflowError):
+            # A reversed clock may also make the last archived check look
+            # future-dated. Never move the persisted attempt back on error.
             state.update(status='failed', error_code='RESEARCH_ARCHIVE_INVALID')
-            atomic_json(status_path, state)
             return state
-        # A saved attempt (including failure) prevents duplicate requests after restart.
-        if (previous.get('schema') == 'ec-industry-research-collection-v1' and attempted and due
-                and attempted <= now < due <= attempted + timedelta(hours=1)):
-            return {**previous, 'collection_action': 'not_due'}
         # Persist before the network call: crashes must not produce an unbounded retry loop.
         atomic_json(status_path, state)
         try:
@@ -95,6 +95,7 @@ def collect(output_dir, *, now=None, session=None, clock=None):
                 # A crash here leaves a validated journal prefix for the next attempt.
                 atomic_json(output_dir / DATA_NAME, result)
                 state.update(status='success', last_success_at=now.isoformat(),
+                             archive_confirmed_at=observed_at.astimezone(timezone.utc).isoformat(),
                              archive_head={key: head[key] for key in ('sequence', 'event_hash')},
                              archive_event_count=head['event_count'])
         atomic_json(status_path, state)

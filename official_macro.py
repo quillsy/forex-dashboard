@@ -442,6 +442,8 @@ def _statcan_response_json(response, client):
     Only the exact public outage notice is a source failure. Unknown HTML or
     malformed JSON remains a contract failure, so it cannot keep a prior value.
     """
+    if response.status_code != 200:
+        raise ValueError('STATCAN_INVALID_HTTP_STATUS')
     from collections.abc import Mapping
     headers = getattr(response, 'headers', None)
     content_type = headers.get('Content-Type', '') if isinstance(headers, Mapping) else ''
@@ -729,7 +731,7 @@ def fetch_statcan_labour(*, now=None, session=None):
     for method, body in [('getSeriesInfoFromCubePidCoord', [identity]),
                          ('getDataFromCubePidCoordAndLatestNPeriods', [dict(identity, latestN=3)]),
                          ('getCubeMetadata', [{'productId': 14100287}])]:
-        response = client.post(STATCAN_BASE + method, json=body, timeout=20)
+        response = client.post(STATCAN_BASE + method, json=body, timeout=20, allow_redirects=False)
         response.raise_for_status()
         payloads.append(_statcan_response_json(response, client))
     return parse_statcan_labour(*payloads, now=checked)
@@ -1097,7 +1099,7 @@ def fetch_statcan_gdp(*, now=None, session=None):
     for method, body in [('getSeriesInfoFromCubePidCoord', [identity]),
                          ('getDataFromCubePidCoordAndLatestNPeriods', [dict(identity, latestN=5)]),
                          ('getCubeMetadata', [{'productId': 36100104}])]:
-        response = client.post(STATCAN_BASE + method, json=body, timeout=20)
+        response = client.post(STATCAN_BASE + method, json=body, timeout=20, allow_redirects=False)
         response.raise_for_status()
         try:
             payloads.append(_statcan_response_json(response, client))

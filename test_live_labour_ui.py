@@ -24,11 +24,14 @@ class LiveLabourUITests(unittest.TestCase):
         ns['get_fred_data_historical']=Mock(side_effect=AssertionError('unexpected legacy request'))
         self.assertEqual(ns['get_unemp_rate_value']('GBP'),4.9)
         ns['get_fred_data_historical'].assert_not_called()
-    def test_historical_scalar_keeps_old_reader(self):
-        ns=functions();ns['use_live_core_cache']=lambda *args:False
-        ns['get_fred_data_historical']=Mock(return_value=(4.5,None,None))
-        self.assertEqual(ns['get_unemp_rate_value']('GBP','2024-01-01'),4.5)
-        ns['get_fred_data_historical'].assert_called_once_with('old-id','2024-01-01','unused')
+    def test_historical_scalar_respects_release_guard(self):
+        ns = functions()
+        ns['get_macro_observation_details'] = Mock(return_value={'value': None})
+        ns['get_fred_data_historical'] = Mock(return_value=(4.5, None, None))
+        self.assertIsNone(ns['get_unemp_rate_value']('GBP', '2024-01-01'))
+        ns['get_macro_observation_details'].assert_called_once_with('GBP', 'Arbeitsmarkt', '2024-01-01')
+        ns['get_fred_data_historical'].assert_not_called()
+
     def test_view_preserves_rolling_metadata_and_missing_status(self):
         ns=functions(); observation={'value':4.9,'source':'ONS','reference_period':'2026-04-01/2026-06-30',
             'period_label':'Rollierende 3-Monats-Quote','freshness':'AGING'}

@@ -15,7 +15,8 @@ from pathlib import Path
 from research_panel import validate_research_artifact
 from ec_industry_research import validate_artifact
 
-SCHEMA = 'research-vintages-v1'
+LEGACY_SCHEMA = 'research-vintages-v1'
+SCHEMA = 'research-vintages-v2'
 DEFINITIONS = {
     'bis_nz_policy': {
         'source': 'BIS; underlying national source Reserve Bank of New Zealand',
@@ -200,6 +201,29 @@ def _validate_anchor(anchor, events):
         raise ValueError('Archive anchor missing from prefix')
 
 
+def _confirmation(event, started, observed):
+    # A repeated state is not a revision. Retain only the most recent
+    # successful check alongside the historical events, in one atomic write.
+    body = {'event_hash': event['event_hash'], 'request_started_at': started.isoformat(),
+            'observed_at': observed.isoformat()}
+    return dict(body, checksum=_digest(body))
+
+
+def _confirmed_times(journal):
+    last = journal['events'][-1]
+    start = _timestamp(last['request_started_at'])
+    seen = _timestamp(last['first_observed_at'])
+    if journal['schema'] == LEGACY_SCHEMA:
+        return start, seen
+    proof = journal['latest_confirmation']
+    _keys(proof, {'event_hash', 'request_started_at', 'observed_at', 'checksum'})
+    requested, confirmed = _timestamp(proof['request_started_at']), _timestamp(proof['observed_at'])
+    if (requested < start or confirmed < seen or requested > confirmed or confirmed > _now()
+            or proof != _confirmation(last, requested, confirmed)):
+        raise ValueError('Invalid latest confirmation')
+    return requested, confirmed
+
+
 def _read(path, source_id, anchor):
     path = _path(path, source_id)
     try:
@@ -209,8 +233,11 @@ def _read(path, source_id, anchor):
         return None
     journal = json.loads(raw, object_pairs_hook=_object,
                          parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Nonfinite JSON constant')))
-    _keys(journal, ENVELOPE_FIELDS)
-    if (journal['schema'] != SCHEMA or journal['source_id'] != source_id or journal['mode'] != 'research_only'
+    if not isinstance(journal, dict):
+        raise ValueError('Invalid archive envelope')
+    legacy = journal.get('schema') == LEGACY_SCHEMA
+    _keys(journal, ENVELOPE_FIELDS if legacy else ENVELOPE_FIELDS | {'latest_confirmation'})
+    if (journal['schema'] not in (LEGACY_SCHEMA, SCHEMA) or journal['source_id'] != source_id or journal['mode'] != 'research_only'
             or journal['core_eligible'] is not False or journal['signal'] is not None):
         raise ValueError('Invalid journal identity')
     events = journal['events']
@@ -244,13 +271,18 @@ def _read(path, source_id, anchor):
         previous_hash, previous_state = event['event_hash'], event['state_sha256']
         previous_observed, previous_request = observed, request_started
     _validate_anchor(anchor, events)
+    _confirmed_times(journal)
     return journal
 
 
 def inspect_vintage(path, source_id, anchor=None):
     """Validate before fetching; a missing anchored archive is an error."""
     journal = _read(path, source_id, anchor)
-    return _head(journal['events'] if journal else [])
+    result = _head(journal['events'] if journal else [])
+    if journal:
+        started, confirmed = _confirmed_times(journal)
+        result.update(last_request_at=started.isoformat(), last_confirmed_at=confirmed.isoformat())
+    return result
 
 
 def _atomic_write(path, journal):
@@ -287,17 +319,22 @@ def append_vintage(path, source_id, artifact, observed_at, anchor=None):
     state_hash = _digest(snapshot)
     events = journal['events'] if journal else []
     last = events[-1] if events else None
-    if last:
-        last_observed, last_request = _timestamp(last['first_observed_at']), _timestamp(last['request_started_at'])
-        if observed_at < last_observed or request_started < last_request:
-            raise ValueError('Clock or request chronology regressed')
-        if state_hash == last['state_sha256']:
-            return _head(events)
-        if observed_at <= last_observed:
-            raise ValueError('Changed event requires a later observation time')
     response_hash = artifact.get('payload_sha256')
     if not _hash(response_hash):
         raise ValueError('Missing response digest')
+    if last:
+        prior_start, prior_seen = _confirmed_times(journal)
+        if observed_at < prior_seen or request_started < prior_start:
+            raise ValueError('Clock or request chronology regressed')
+        if request_started < prior_seen and (request_started, observed_at) != (prior_start, prior_seen):
+            raise ValueError('Request overlaps the previous confirmation')
+        if state_hash == last['state_sha256']:
+            proof = _confirmation(last, request_started, observed_at)
+            if proof != journal.get('latest_confirmation'):
+                _atomic_write(path, dict(journal, schema=SCHEMA, latest_confirmation=proof))
+            return _head(events)
+        if observed_at <= prior_seen:
+            raise ValueError('Changed event overlaps a prior confirmation')
     updated = artifact.get('dataset_updated_at') if source_id == 'ec_industry' else None
     event = {
         'sequence': len(events)+1, 'previous_event_hash': last['event_hash'] if last else None,
@@ -307,6 +344,7 @@ def append_vintage(path, source_id, artifact, observed_at, anchor=None):
     }
     event['event_hash'] = _digest(event)
     journal = {'schema': SCHEMA, 'source_id': source_id, 'mode': 'research_only',
-               'core_eligible': False, 'signal': None, 'events': events + [event]}
+               'core_eligible': False, 'signal': None, 'events': events + [event],
+               'latest_confirmation': _confirmation(event, request_started, observed_at)}
     _atomic_write(path, journal)
     return _head(journal['events'])

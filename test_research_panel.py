@@ -56,6 +56,27 @@ class ResearchPanelTests(unittest.TestCase):
             self.assertNotIn('INVALID_PRIVATE_EXCEPTION_TEXT', str(st.messages))
             self.assertTrue(any(name == 'warning' for name, _ in st.messages))
 
+    def test_unchanged_confirmation_and_restored_journal_in_panel(self):
+        from research_vintages import append_vintage
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'bis_nz_policy_vintages.json'
+            sample = dict(artifact(), missing_observation_dates=[])
+            append_vintage(path, 'bis_nz_policy', sample, self.now)
+            original = path.read_bytes()
+            later = self.now.replace(hour=14)
+            sample.update(retrieved_at=self.now.replace(hour=13).isoformat())
+            head = append_vintage(path, 'bis_nz_policy', sample, later)
+            status = dict(archive_confirmed_at=later.isoformat(),
+                          archive_head={k: head[k] for k in ('sequence', 'event_hash')})
+            Path(tmp, 'status.json').write_text(json.dumps(status))
+            st = FakeStreamlit()
+            render_archive_summary(st, tmp, 'bis_nz_policy')
+            self.assertIn('unverändert bestätigt am 12.09.2026 um 14:00:00 UTC', str(st.messages))
+            path.write_bytes(original)
+            st = FakeStreamlit()
+            render_archive_summary(st, tmp, 'bis_nz_policy')
+            self.assertEqual([name for name, _ in st.messages], ['warning'])
+
     def setUp(self):
         self.now = datetime(2026, 9, 12, 12, tzinfo=timezone.utc)
 

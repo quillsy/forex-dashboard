@@ -173,6 +173,21 @@ class TestCollection(unittest.TestCase):
                 self.assertEqual(state['archive_event_count'], 1)
                 self.assertEqual(state['archive_head']['sequence'], 1)
 
+    def test_rollback_after_unchanged_check_is_blocked_before_network(self):
+        directory = self.directory
+        def run(instant):
+            return collect(directory, now=instant, session=session())
+        run(NOW)
+        self.assertEqual(run(NOW + timedelta(days=1))['status'], 'success')
+        tracked = [directory / name for name in (ARCHIVE_NAME, DATA_NAME, STATUS_NAME)]
+        before = [p.read_bytes() for p in tracked]
+        self.assertEqual(len(json.loads(before[0])['events']), 1)
+        with patch('collect_research.fetch') as network:
+            result = run(NOW + timedelta(minutes=5))
+            self.assertEqual(result['error_code'], 'RESEARCH_ARCHIVE_INVALID')
+            network.assert_not_called()
+        self.assertEqual(before, [p.read_bytes() for p in tracked])
+
     def test_regressed_postfetch_clock_preserves_latest_and_history(self):
         collect(self.directory, now=NOW, session=session())
         old_data = (self.directory / DATA_NAME).read_bytes()

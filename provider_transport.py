@@ -9,6 +9,7 @@ import re
 from urllib.parse import parse_qsl, urlparse
 
 import requests as http
+from urllib3.exceptions import ReadTimeoutError
 
 
 # Fixed public labels only. The shared snapshot retains the existing TIMEOUT
@@ -17,11 +18,40 @@ _TIMEOUT_LABELS = {
     "opendata.swiss": "CH_CATALOG",
     "dam-api.bfs.admin.ch": "CH_FILE",
     "www150.statcan.gc.ca": "STATCAN",
+    "data-api.ecb.europa.eu": "ECB_API",
     "data.api.abs.gov.au": "ABS",
     "home.treasury.gov": "TREASURY",
     "api.statistiken.bundesbank.de": "BUNDESBANK",
     "www.mof.go.jp": "JP_MOF",
 }
+
+
+def _timeout_label(parsed, method, options):
+    """Identify known public operations without printing request material."""
+    host = parsed.hostname
+    if (host == "data-api.ecb.europa.eu" and method == "get"
+            and parsed.path == "/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV"):
+        return "ECB_DEPOSIT_RATE"
+    if host == "www150.statcan.gc.ca" and method == "post":
+        body = options.get("json")
+        if type(body) is list and len(body) == 1 and type(body[0]) is dict:
+            row = body[0]
+            vector, product = row.get("vectorId"), row.get("productId")
+            group = None
+            if type(vector) is int and vector == 41690973 and product is None:
+                group = "CPI"
+            elif type(product) is int and vector is None:
+                group = {18100004: "CPI", 36100104: "GDP", 14100287: "LABOUR"}.get(product)
+            operation = {
+                "/t1/wds/rest/getDataFromVectorsAndLatestNPeriods": "VALUES",
+                "/t1/wds/rest/getDataFromCubePidCoordAndLatestNPeriods": "VALUES",
+                "/t1/wds/rest/getSeriesInfoFromVector": "SERIES",
+                "/t1/wds/rest/getSeriesInfoFromCubePidCoord": "SERIES",
+                "/t1/wds/rest/getCubeMetadata": "TABLE",
+            }.get(parsed.path)
+            if group and operation:
+                return "STATCAN_" + group + "_" + operation
+    return _TIMEOUT_LABELS[host]
 
 
 COMPROMISED_PROVIDER_HOSTS = frozenset({
@@ -339,14 +369,19 @@ class CollectorTransport:
             # alternate transport. Never carry request/response objects or URLs.
             if isinstance(error, http.exceptions.SSLError):
                 raise http.RequestException("PROVIDER_REQUEST_FAILED") from None
+            # Requests wraps a timeout while consuming the body as a
+            # ConnectionError. Keep that public category and all retry rules.
+            body_timeout = (type(error) is http.exceptions.ConnectionError
+                            and len(error.args) == 1 and isinstance(error.args[0], ReadTimeoutError))
+            if (self.durable and host in _TIMEOUT_LABELS
+                    and (body_timeout or isinstance(error, http.exceptions.Timeout))):
+                phase = ("CONNECT" if isinstance(error, http.exceptions.ConnectTimeout) else
+                         "READ" if body_timeout or isinstance(error, http.exceptions.ReadTimeout) else "UNSPECIFIED")
+                try:
+                    print("Provider timeout", _timeout_label(parsed, method, kwargs), phase)
+                except (OSError, ValueError):
+                    pass  # A closed log must not change provider failure handling.
             if isinstance(error, http.exceptions.Timeout):
-                if self.durable and host in _TIMEOUT_LABELS:
-                    phase = ("CONNECT" if isinstance(error, http.exceptions.ConnectTimeout) else
-                             "READ" if isinstance(error, http.exceptions.ReadTimeout) else "UNSPECIFIED")
-                    try:
-                        print("Provider timeout", _TIMEOUT_LABELS[host], phase)
-                    except (OSError, ValueError):
-                        pass  # A closed log must not change provider failure handling.
                 raise http.exceptions.Timeout("PROVIDER_REQUEST_FAILED") from None
             if isinstance(error, http.exceptions.ConnectionError):
                 raise http.exceptions.ConnectionError("PROVIDER_REQUEST_FAILED") from None

@@ -68,6 +68,43 @@ def timestamp(value):
         return None
 
 
+def validate_archive_confirmation(status, head):
+    """An unchanged event hash cannot rule out a restored, older confirmation."""
+    confirmed = timestamp(head.get('last_confirmed_at'))
+    saved = timestamp(status.get('archive_confirmed_at'))
+    if 'archive_confirmed_at' in status and (not saved or not confirmed or saved > confirmed):
+        raise ValueError('Missing or rolled-back archive confirmation')
+    return confirmed
+
+
+def archive_guard(status, head, now, schema, interval):
+    """Respect both the last attempt and the journal after partial recovery."""
+    attempted = timestamp(status.get('last_attempt_at'))
+    due = timestamp(status.get('next_attempt_at'))
+    confirmed = validate_archive_confirmation(status, head)
+    requested = timestamp(head.get('last_request_at'))
+    # The v1 status may record a later successful *request* than the last
+    # change. It is not proof that the final response was seen at that time.
+    if status.get('schema') == schema:
+        success = timestamp(status.get('last_success_at'))
+        if (success and success > now) or (attempted and attempted > now):
+            raise ValueError('Clock earlier than saved collector attempt')
+    if confirmed and confirmed > now:
+        raise ValueError('Clock earlier than saved confirmation')
+    if status.get('schema') == schema and attempted and now < attempted + interval:
+        if due == attempted + interval and (not requested or requested <= attempted):
+            return {**status, 'collection_action': 'not_due'}
+        # An invalid deadline cannot shorten the normal wait.
+        return {'status': 'skipped', 'mode': 'research_only', 'core_eligible': False,
+                'collection_action': 'not_due'}
+    if requested and now < requested + interval:
+        # A retained journal is sufficient to suppress a duplicate request,
+        # but it cannot prove that the latest artifact was also published.
+        return {'status': 'skipped', 'mode': 'research_only', 'core_eligible': False,
+                'collection_action': 'not_due'}
+    return None
+
+
 def collect(output_dir, *, now=None, session=None, clock=None):
     clock = clock or (lambda: datetime.now(timezone.utc))
     now = now or clock()
@@ -88,8 +125,6 @@ def collect(output_dir, *, now=None, session=None, clock=None):
             # Preserve malformed bytes: overwriting could destroy a recoverable head.
             return {'status': 'failed', 'mode': 'research_only', 'core_eligible': False,
                     'error_code': 'RESEARCH_ARCHIVE_INVALID'}
-        attempted = timestamp(previous.get('last_attempt_at'))
-        due = timestamp(previous.get('next_attempt_at'))
         previous_success = timestamp(previous.get('last_success_at'))
         state = {
             'schema': 'bis-research-collection-v1', 'mode': 'research_only',
@@ -109,15 +144,17 @@ def collect(output_dir, *, now=None, session=None, clock=None):
         try:
             if previous.get('archive_event_count', 0) and anchor is None:
                 raise ValueError('Recorded archive is missing its anchor')
-            inspect_vintage(archive_path, SOURCE_ID, anchor=anchor)
+            head = inspect_vintage(archive_path, SOURCE_ID, anchor=anchor)
+            skip = archive_guard(previous, head, now, state['schema'], timedelta(days=1))
+            if skip:
+                return skip
+            if head.get('last_confirmed_at'):
+                state['archive_confirmed_at'] = head['last_confirmed_at']
         except (ValueError, OSError, TypeError, KeyError, OverflowError):
+            # A reversed clock may also make the last archived check look
+            # future-dated. Never move the persisted attempt back on error.
             state.update(status='failed', error_code='RESEARCH_ARCHIVE_INVALID')
-            atomic_json(status_path, state)
             return state
-        # A saved attempt (including failure) prevents duplicate requests after restart.
-        if (previous.get('schema') == 'bis-research-collection-v1' and attempted and due
-                and attempted <= now < due <= attempted + timedelta(days=1)):
-            return {**previous, 'collection_action': 'not_due'}
         # Persist before the network call: crashes must not produce an unbounded retry loop.
         atomic_json(status_path, state)
         try:
@@ -141,6 +178,7 @@ def collect(output_dir, *, now=None, session=None, clock=None):
                 # A crash here leaves a validated journal prefix for the next attempt.
                 atomic_json(output_dir / DATA_NAME, result)
                 state.update(status='success', last_success_at=now.isoformat(),
+                             archive_confirmed_at=observed_at.astimezone(timezone.utc).isoformat(),
                              archive_head={key: head[key] for key in ('sequence', 'event_hash')},
                              archive_event_count=head['event_count'])
         atomic_json(status_path, state)
