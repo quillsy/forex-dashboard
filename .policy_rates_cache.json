@@ -8,7 +8,7 @@
     "central_bank": "Federal Reserve",
     "rate_effective_date": "2026-12-10",
     "last_policy_decision_date": "2026-12-09",
-    "verified_at": "2026-12-28T12:41:24.363483+00:00",
+    "verified_at": "2026-12-28T13:16:40.783282+00:00",
     "primary_source": "https://fred.stlouisfed.org/series/DFEDTARL",
     "secondary_source": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm",
     "verification_evidence": [
@@ -17,23 +17,23 @@
         "instrument": "Federal Funds Target Range (Lower Bound)",
         "source_url": "https://fred.stlouisfed.org/series/DFEDTARL",
         "rate": 4.0,
-        "retrieved_at": "2026-12-28T12:41:24.867520+00:00",
+        "retrieved_at": "2026-12-28T13:16:41.098601+00:00",
         "rate_effective_date": "2026-12-10",
         "previous_rate": 3.75,
-        "observation_date": "2026-12-27"
+        "observation_date": "2026-12-28"
       },
       {
         "currency": "USD",
         "instrument": "Federal Funds Target Range (Lower Bound)",
         "source_url": "https://www.federalreserve.gov/newsevents/pressreleases/monetary20261209a.htm",
         "rate": 4.0,
-        "retrieved_at": "2026-12-28T12:41:25.373008+00:00",
+        "retrieved_at": "2026-12-28T13:16:41.509552+00:00",
         "upper_bound": 4.25,
         "last_policy_decision_date": "2026-12-09"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:24.363483+00:00"
+    "last_attempt_at": "2026-12-28T13:16:40.783282+00:00"
   },
   "EUR": {
     "currency": "EUR",
@@ -44,35 +44,33 @@
     "central_bank": "European Central Bank",
     "rate_effective_date": "2026-12-23",
     "last_policy_decision_date": "2026-12-17",
-    "verified_at": "2026-12-28T12:41:25.373945+00:00",
-    "primary_source": "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV",
-    "secondary_source": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html",
+    "verified_at": "2026-12-28T13:16:41.510373+00:00",
+    "primary_source": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html",
+    "secondary_source": "https://www.ecb.europa.eu/press/pr/date/2026/html/ecb.mp261217~97b834c192.en.html",
     "verification_evidence": [
-      {
-        "currency": "EUR",
-        "instrument": "ECB Deposit Facility Rate",
-        "source_url": "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV",
-        "rate": 2.75,
-        "retrieved_at": "2026-12-28T12:41:33.083281+00:00",
-        "rate_effective_date": "2026-12-23",
-        "previous_rate": 2.5,
-        "observation_date": "2026-12-23"
-      },
       {
         "currency": "EUR",
         "instrument": "ECB Deposit Facility Rate",
         "source_url": "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html",
         "rate": 2.75,
-        "retrieved_at": "2026-12-28T12:41:33.764803+00:00",
+        "retrieved_at": "2026-12-28T13:16:57.716012+00:00",
         "rate_effective_date": "2026-12-23",
         "previous_rate": 2.5,
         "observation_date": "2026-12-23",
         "last_policy_decision_date": "2026-12-17",
         "decision_source": "https://www.ecb.europa.eu/press/pr/date/2026/html/ecb.mp261217~97b834c192.en.html"
+      },
+      {
+        "currency": "EUR",
+        "instrument": "ECB Deposit Facility Rate",
+        "source_url": "https://www.ecb.europa.eu/press/pr/date/2026/html/ecb.mp261217~97b834c192.en.html",
+        "rate": 2.75,
+        "retrieved_at": "2026-12-28T13:16:59.662171+00:00",
+        "last_policy_decision_date": "2026-12-17"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:25.373945+00:00"
+    "last_attempt_at": "2026-12-28T13:16:41.510373+00:00"
   },
   "GBP": {
     "currency": "GBP",
@@ -83,7 +81,7 @@
     "central_bank": "Bank of England",
     "rate_effective_date": "2026-11-05",
     "last_policy_decision_date": "2026-12-17",
-    "verified_at": "2026-12-28T12:41:35.205092+00:00",
+    "verified_at": "2026-12-28T13:16:59.662411+00:00",
     "primary_source": "https://www.bankofengland.co.uk/boeapps/database/Bank-Rate.asp",
     "secondary_source": "https://www.bankofengland.co.uk/monetary-policy/the-interest-rate-bank-rate",
     "verification_evidence": [
@@ -92,7 +90,7 @@
         "instrument": "Bank of England Official Bank Rate",
         "source_url": "https://www.bankofengland.co.uk/boeapps/database/Bank-Rate.asp",
         "rate": 4.0,
-        "retrieved_at": "2026-12-28T12:41:35.977511+00:00",
+        "retrieved_at": "2026-12-28T13:16:59.891799+00:00",
         "rate_effective_date": "2026-11-05",
         "previous_rate": 3.75,
         "observation_date": "2026-11-05"
@@ -102,12 +100,12 @@
         "instrument": "Bank of England Official Bank Rate",
         "source_url": "https://www.bankofengland.co.uk/monetary-policy/the-interest-rate-bank-rate",
         "rate": 4.0,
-        "retrieved_at": "2026-12-28T12:41:36.209510+00:00",
+        "retrieved_at": "2026-12-28T13:17:00.649875+00:00",
         "last_policy_decision_date": "2026-12-17"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:35.205092+00:00"
+    "last_attempt_at": "2026-12-28T13:16:59.662411+00:00"
   },
   "CAD": {
     "currency": "CAD",
@@ -118,7 +116,7 @@
     "central_bank": "Bank of Canada",
     "rate_effective_date": "2026-12-10",
     "last_policy_decision_date": "2026-12-09",
-    "verified_at": "2026-12-28T12:41:36.209701+00:00",
+    "verified_at": "2026-12-28T13:17:00.650068+00:00",
     "primary_source": "https://www.bankofcanada.ca/valet/observations/V39079/json",
     "secondary_source": "https://www.bankofcanada.ca/2026/12/fad-press-release-2026-12-09/",
     "verification_evidence": [
@@ -127,7 +125,7 @@
         "instrument": "Target for the Overnight Rate",
         "source_url": "https://www.bankofcanada.ca/valet/observations/V39079/json",
         "rate": 2.75,
-        "retrieved_at": "2026-12-28T12:41:36.923535+00:00",
+        "retrieved_at": "2026-12-28T13:17:00.826439+00:00",
         "rate_effective_date": "2026-12-10",
         "previous_rate": 2.5,
         "observation_date": "2026-12-23"
@@ -137,12 +135,12 @@
         "instrument": "Target for the Overnight Rate",
         "source_url": "https://www.bankofcanada.ca/2026/12/fad-press-release-2026-12-09/",
         "rate": 2.75,
-        "retrieved_at": "2026-12-28T12:41:37.099075+00:00",
+        "retrieved_at": "2026-12-28T13:17:01.054692+00:00",
         "last_policy_decision_date": "2026-12-09"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:36.209701+00:00"
+    "last_attempt_at": "2026-12-28T13:17:00.650068+00:00"
   },
   "CHF": {
     "currency": "CHF",
@@ -153,7 +151,7 @@
     "central_bank": "Swiss National Bank",
     "rate_effective_date": "2025-06-20",
     "last_policy_decision_date": "2026-12-10",
-    "verified_at": "2026-12-28T12:41:37.099910+00:00",
+    "verified_at": "2026-12-28T13:17:01.055263+00:00",
     "primary_source": "https://www.snb.ch/en/the-snb/mandates-goals/statistics/statistics-pub/current_interest_exchange_rates",
     "secondary_source": "https://www.snb.ch/en/publications/communication/press-releases-restricted/pre_20261210",
     "verification_evidence": [
@@ -162,7 +160,7 @@
         "instrument": "SNB Policy Rate",
         "source_url": "https://www.snb.ch/en/the-snb/mandates-goals/statistics/statistics-pub/current_interest_exchange_rates",
         "rate": 0.0,
-        "retrieved_at": "2026-12-28T12:41:38.109168+00:00",
+        "retrieved_at": "2026-12-28T13:17:02.169912+00:00",
         "rate_effective_date": "2025-06-20"
       },
       {
@@ -170,12 +168,12 @@
         "instrument": "SNB Policy Rate",
         "source_url": "https://www.snb.ch/en/publications/communication/press-releases-restricted/pre_20261210",
         "rate": 0.0,
-        "retrieved_at": "2026-12-28T12:41:39.625979+00:00",
+        "retrieved_at": "2026-12-28T13:17:03.929908+00:00",
         "last_policy_decision_date": "2026-12-10"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:37.099910+00:00"
+    "last_attempt_at": "2026-12-28T13:17:01.055263+00:00"
   },
   "AUD": {
     "currency": "AUD",
@@ -186,7 +184,7 @@
     "central_bank": "Reserve Bank of Australia",
     "rate_effective_date": "2026-11-04",
     "last_policy_decision_date": "2026-12-08",
-    "verified_at": "2026-12-28T12:41:39.626173+00:00",
+    "verified_at": "2026-12-28T13:17:03.930100+00:00",
     "primary_source": "https://www.rba.gov.au/statistics/cash-rate/",
     "secondary_source": "https://www.rba.gov.au/media-releases/2026/mr-26-33.html",
     "verification_evidence": [
@@ -195,7 +193,7 @@
         "instrument": "Cash Rate Target",
         "source_url": "https://www.rba.gov.au/statistics/cash-rate/",
         "rate": 4.85,
-        "retrieved_at": "2026-12-28T12:41:40.159616+00:00",
+        "retrieved_at": "2026-12-28T13:17:04.556482+00:00",
         "rate_effective_date": "2026-11-04",
         "previous_rate": 4.6,
         "observation_date": "2026-12-09"
@@ -205,12 +203,12 @@
         "instrument": "Cash Rate Target",
         "source_url": "https://www.rba.gov.au/media-releases/2026/mr-26-33.html",
         "rate": 4.85,
-        "retrieved_at": "2026-12-28T12:41:40.449809+00:00",
+        "retrieved_at": "2026-12-28T13:17:04.843175+00:00",
         "last_policy_decision_date": "2026-12-08"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:39.626173+00:00"
+    "last_attempt_at": "2026-12-28T13:17:03.930100+00:00"
   },
   "NZD": {
     "currency": "NZD",
@@ -226,7 +224,7 @@
     "secondary_source": null,
     "verification_evidence": [],
     "verification_status": "🔴 OFFICIAL SOURCE UNAVAILABLE",
-    "last_attempt_at": "2026-12-28T12:41:40.449963+00:00",
+    "last_attempt_at": "2026-12-28T13:17:04.843353+00:00",
     "last_attempt_error": "RequestException"
   },
   "JPY": {
@@ -238,7 +236,7 @@
     "central_bank": "Bank of Japan",
     "rate_effective_date": "2026-12-21",
     "last_policy_decision_date": "2026-12-18",
-    "verified_at": "2026-12-28T12:41:40.450410+00:00",
+    "verified_at": "2026-12-28T13:17:04.844020+00:00",
     "primary_source": "https://www.boj.or.jp/en/mopo/measures/term_cond/yoryo36.htm",
     "secondary_source": "https://www.boj.or.jp/en/mopo/mpmdeci/mpr_2026/k261218a.pdf",
     "verification_evidence": [
@@ -247,7 +245,7 @@
         "instrument": "Short-Term Policy Interest Rate",
         "source_url": "https://www.boj.or.jp/en/mopo/measures/term_cond/yoryo36.htm",
         "rate": 1.5,
-        "retrieved_at": "2026-12-28T12:41:41.046670+00:00",
+        "retrieved_at": "2026-12-28T13:17:05.096709+00:00",
         "rate_effective_date": "2026-12-21",
         "effective_date_source": "https://www.boj.or.jp/en/mopo/mpmdeci/mpr_2026/k261218a.pdf"
       },
@@ -256,11 +254,11 @@
         "instrument": "Short-Term Policy Interest Rate",
         "source_url": "https://www.boj.or.jp/en/mopo/mpmdeci/mpr_2026/k261218a.pdf",
         "rate": 1.5,
-        "retrieved_at": "2026-12-28T12:41:42.017173+00:00",
+        "retrieved_at": "2026-12-28T13:17:05.716596+00:00",
         "last_policy_decision_date": "2026-12-18"
       }
     ],
     "verification_status": "🟢 VERIFIED_UNCHANGED",
-    "last_attempt_at": "2026-12-28T12:41:40.450410+00:00"
+    "last_attempt_at": "2026-12-28T13:17:04.844020+00:00"
   }
 }
