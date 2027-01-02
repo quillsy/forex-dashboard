@@ -142,3 +142,6 @@ def render_national_ppi(ui, now):
 
     from ca_ippi_panel import render_ca_ippi
     render_ca_ippi(ui, DATA, now)
+
+    from eu_ppi_panel import render_eu_ppi
+    render_eu_ppi(ui, DATA, now)

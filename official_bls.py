@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+from research_clock import SYSTEM_CLOCK, instant, stamp
+
 
 EASTERN = ZoneInfo("America/New_York")
 REPORTS = {
@@ -130,10 +132,33 @@ def _eastern(year, month, day, hour, minute):
 
 def _parse_aware(value):
     try:
-        parsed = datetime.fromisoformat(value)
-        return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
-    except (TypeError, ValueError):
+        return stamp(value)
+    except ValueError:
         return None
+
+
+def _clock(value, reason="BLS_CLOCK_INVALID"):
+    try:
+        return instant(value)
+    except ValueError:
+        raise BlsInvalid(reason) from None
+
+
+def _attempt(value, now, kind):
+    reason = "BLS_" + kind + "_ATTEMPT_STATE_INVALID"
+    previous = _clock(value, reason)
+    if previous > now:
+        raise BlsInvalid(reason)
+    return previous
+
+
+def _matches_schedule(factor, period, published, due):
+    """Apply the same known deadlines to cached evidence and displayed releases."""
+    pinned = PINNED_DUES[factor]
+    successor = _successor(period)
+    return (published < due
+            and (period not in pinned or pinned[period] == published.isoformat())
+            and (successor not in pinned or pinned[successor] == due.isoformat()))
 
 
 def parse_schedule(html, factor):
@@ -197,6 +222,7 @@ def parse_schedule(html, factor):
 def parse_pdf_release(text, factor, now):
     """Bind a DOL-hosted BLS bulletin to its heading, embargo and next month."""
     report = REPORTS[factor]
+    now = _clock(now)
     clean = " ".join(text.split())
     heading = re.findall(rf"\b{re.escape(report['release_title'])}\s*[–—-]\s*{_MONTH}\s+(\d{{4}})\b", clean, re.I)
     embargo = _EMBARGO.findall(clean)
@@ -428,14 +454,12 @@ def _verified_previous(factor, state):
     period = state["period"]
     if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period):
         return None
-    published = _parse_aware(state.get("embargo_ends_at") or state.get("published_at"))
+    legacy = state.get("published_at") if state.get("proof_source") is None else None
+    published = _parse_aware(state.get("embargo_ends_at", legacy))
     due = _parse_aware(state.get("next_due_at"))
-    if published is None or due is None or published >= due:
+    if published is None or due is None or not _matches_schedule(factor, period, published, due):
         return None
     pinned = PINNED_DUES[factor]
-    if ((period in pinned and pinned[period] != published.isoformat())
-            or (_successor(period) in pinned and pinned[_successor(period)] != due.isoformat())):
-        return None
     if state.get("proof_source") == "BLS_API_V1":
         first = _parse_aware(state.get("first_observed_at"))
         if (period not in pinned or _successor(period) not in pinned
@@ -457,7 +481,7 @@ def _verified_previous(factor, state):
     return period, published, due
 
 
-def fetch_release_state(factor, *, session=requests, now=None, previous_state=None,
+def fetch_release_state(factor, *, session=requests, now=SYSTEM_CLOCK, previous_state=None,
                         last_pdf_attempt=None, last_api_attempt=None, api_budget_blocked=False,
                         pdf_budget_blocked=False, diagnostics=None, attempt_recorder=None):
     """Confirm the report from DOL, its verified BLS PDF or bounded API v1.
@@ -470,10 +494,7 @@ def fetch_release_state(factor, *, session=requests, now=None, previous_state=No
     Neither a planned date nor old FRED data proves publication.
     """
     report = REPORTS[factor]
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        raise BlsInvalid("BLS_CLOCK_INVALID")
-    now = now.astimezone(timezone.utc)
+    now = _clock(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     previous = _verified_previous(factor, previous_state)
     if (previous is not None and previous_state.get("proof_source") == "BLS_API_V1"
             and _parse_aware(previous_state.get("first_observed_at")) > now):
@@ -495,8 +516,7 @@ def fetch_release_state(factor, *, session=requests, now=None, previous_state=No
     url = _pdf_url(factor, published)
     if pdf_budget_blocked:
         raise BlsInvalid("BLS_PDF_ATTEMPT_STATE_INVALID")
-    if (last_pdf_attempt is not None and
-            timedelta(0) <= now - last_pdf_attempt < timedelta(hours=1)):
+    if last_pdf_attempt is not None and now - _attempt(last_pdf_attempt, now, "PDF") < timedelta(hours=1):
         raise BlsInvalid("BLS_PDF_RECHECK_COOLDOWN")
     try:
         response = _request_pdf(session, url, now, diagnostics, "pdf_status", attempt_recorder)
@@ -525,7 +545,7 @@ def fetch_release_state(factor, *, session=requests, now=None, previous_state=No
             raise BlsInvalid("BLS_API_WAIT_24H") from error
         if api_budget_blocked:
             raise BlsInvalid("BLS_API_ATTEMPT_STATE_INVALID") from error
-        if last_api_attempt is not None and last_api_attempt.date() == now.date():
+        if last_api_attempt is not None and _attempt(last_api_attempt, now, "API").date() == now.date():
             raise BlsInvalid("BLS_API_DAILY_LIMIT") from error
         api_url = _api_url(factor)
         usage = getattr(session, "usage", None)
@@ -549,10 +569,11 @@ def fetch_release_state(factor, *, session=requests, now=None, previous_state=No
                 diagnostics["api_attempted"] = True
         api_response.raise_for_status()
         raw_value = parse_api_latest(api_response.json(), factor, period)
-        observed = (_parse_aware(usage.get("api.bls.gov", {}).get("last_checked_at"))
-                    if isinstance(usage, dict) else None) or now
+        # A tracked response must have its own valid receipt, never the start clock.
+        observed = (_parse_aware(usage["api.bls.gov"].get("last_checked_at"))
+                    if isinstance(usage, dict) and "api.bls.gov" in usage else now)
         next_due = _parse_aware(PINNED_DUES[factor][_successor(period)])
-        if not published + timedelta(hours=24) <= observed < next_due:
+        if observed is None or not now <= observed < next_due:
             raise BlsInvalid("BLS_API_OBSERVATION_TIME_INVALID")
         return {"period": period, "embargo_ends_at": published.isoformat(),
                 "next_due_at": next_due.isoformat(),

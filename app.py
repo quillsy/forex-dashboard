@@ -608,7 +608,7 @@ def fetch_official_policy_rate_live(currency, fred_key=None):
 
         elif currency == "CHF":
             # The monthly cube does not identify the exact effective day.
-            url = "https://www.snb.ch/en/the-snb/mandates-goals/statistics/statistics-pub/current_interest_exchange_rates"
+            url = "https://www.snb.ch/en/srv/current_interest_exchange_rates"
             text = _policy_text(_policy_html(currency, url))
             match = re.search(r"SNB policy rate\s+" + number + r"\s*%\s+valid from\s+(\d{2}\.\d{2}\.\d{4})", text, re.I)
             if not match:

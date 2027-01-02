@@ -512,3 +512,42 @@ explanation and cannot authorize a prior or a replacement observation.
 A public check on 2 January 2027 matched the latest quarterly ILO
 publication, the publisher, the series definition and the OPEN-BY licence.
 The asset is rediscovered on each scheduled check.
+
+### Euro area domestic industrial producer prices
+
+The [Eurostat dataset STS_INPPD_M](https://doi.org/10.2908/STS_INPPD_M)
+covers domestic industrial producer prices. For EA21 the dashboard shows
+total industry (B through D and E36) and industry excluding energy
+(B_C_X_MIG_NRG). The figures exclude imports and have no seasonal or calendar
+adjustment. The index base is 2021 = 100. Both rates come directly from
+Eurostat. The energy exclusion has its own label. Neither row changes CORE.
+
+The [October release](https://ec.europa.eu/eurostat/en/web/products-euro-indicators/w/4-03122026-ap)
+and two API responses were checked on 2 January 2027. All 36 cells covering
+six months matched the release. Ten of the 30 cells that overlap with the
+[September release](https://ec.europa.eu/eurostat/en/web/products-euro-indicators/w/4-05112026-ap)
+changed between releases. An empty later month in the API is never a new
+observation. The [reuse notice](https://ec.europa.eu/eurostat/help/copyright-notice)
+permits these Eurostat data with attribution. Both the table and the CSV
+identify the dataset, retrieval date, selection and responsibility for
+the presentation. Only six licensed figures and their evidence are stored.
+
+The initial check has its own fixed digest and no automated reservation.
+The following issue time comes from the previous release and the
+[11 a.m. Luxembourg schedule](https://ec.europa.eu/eurostat/cache/metadata/en/sts_esms.htm).
+The existing PPI job waits at least 15 minutes. A successful current host
+check and a published reservation permit at most two GETs, first the
+release, then a targeted API request. The monthly reservation is separate
+from the daily euro yield curve. Neither an unverified calendar nor a failed
+transfer extends the old issue. After a failed attempt, the next publication
+must be established independently before the sequence can resume.
+
+### Swiss policy rate
+
+The [SNB current rates page](https://www.snb.ch/en/srv/current_interest_exchange_rates)
+provides the policy rate and the day from which it applies. The latest
+[monetary policy decision](https://www.snb.ch/en/the-snb/mandates-goals/monetary-policy/decisions)
+must independently confirm the rate. The former address returned HTTP 301 on
+2 January 2027. The collector requests the replacement directly and still
+refuses redirects. A verified zero is a value. A missing two-year yield
+continues to block the combined Swiss monetary score.

@@ -84,6 +84,54 @@ def api_state(factor):
 
 
 class BlsBulletinTests(unittest.TestCase):
+    def test_explicit_invalid_clock_neither_reuses_evidence_nor_starts_a_request(self):
+        client = Mock()
+        for value in (None, False, 0, "", "invalid", NOW.replace(tzinfo=None),
+                      NOW.astimezone(timezone(timedelta(hours=15)))):
+            with self.subTest(value=value), self.assertRaisesRegex(BlsInvalid, "BLS_CLOCK_INVALID"):
+                fetch_release_state("Inflation", session=client, now=value,
+                                    previous_state=states()["Inflation"])
+        client.get.assert_not_called()
+
+    def test_corrupt_offset_never_grants_a_budget_or_reuses_a_cached_release(self):
+        factor = "Inflation"
+        prior = states()[factor]
+        embargo = prior["embargo_ends_at"]
+        bad = (None, "", embargo.replace("+00:00", "-00:00"),
+               embargo.replace("12:30:00+00:00", "13:30:00+00:60"))
+        for value in bad:
+            self.assertIsNone(_verified_previous(factor, dict(prior, embargo_ends_at=value,
+                                                              published_at=embargo)))
+            for kind in ("pdf", "api"):
+                for slot in ("attempts", "reservations"):
+                    field = "bls_" + kind + "_" + slot
+                    data = live_data.merge_bls_attempts({}, {field: {factor: value}})
+                    self.assertEqual(live_data._bls_budget_marker(data, kind, factor, NOW), (None, True))
+
+    def test_attempt_clocks_use_utc_and_reject_future_markers(self):
+        at = NOW.replace(hour=1)
+        client = Mock()
+        for value in (at + timedelta(seconds=1), at.replace(tzinfo=None)):
+            with self.assertRaisesRegex(BlsInvalid, "BLS_PDF_ATTEMPT_STATE_INVALID"):
+                fetch_release_state("Inflation", session=client, now=at, last_pdf_attempt=value)
+        client.get.assert_not_called()
+        earlier = (at - timedelta(minutes=10)).astimezone(timezone(-timedelta(hours=4)))
+        for value, code in ((earlier, "BLS_API_DAILY_LIMIT"),
+                            (at + timedelta(days=1), "BLS_API_ATTEMPT_STATE_INVALID")):
+            client = Mock()
+            client.get.side_effect = [pdf_response(403), api_response("Inflation")]
+            with self.assertRaisesRegex(BlsInvalid, code):
+                fetch_release_state("Inflation", session=client, now=at, last_api_attempt=value)
+            self.assertEqual(client.get.call_count, 1)
+
+    def test_tracked_api_receipt_must_be_valid_and_cannot_precede_the_check(self):
+        for value in (None, "", NOW.isoformat().replace("+00:00", "-00:00"),
+                      (NOW - timedelta(seconds=1)).isoformat()):
+            client = Mock(usage={"api.bls.gov": {"last_checked_at": value}})
+            client.get.side_effect = [pdf_response(403), api_response("Inflation")]
+            with self.assertRaisesRegex(BlsInvalid, "BLS_API_OBSERVATION_TIME_INVALID"):
+                fetch_release_state("Inflation", session=client, now=NOW)
+
     def test_heading_embargo_and_successor_are_distinct(self):
         state = parse_pdf_release(bulletin("Arbeitsmarkt"), "Arbeitsmarkt", NOW)
         self.assertEqual(state["period"], "2026-08")
@@ -883,6 +931,30 @@ class BlsPdfFallbackTests(unittest.TestCase):
 
 
 class BlsCollectorTests(unittest.TestCase):
+    def test_dol_rows_bind_both_pinned_instants_without_breaking_legacy_rows(self):
+        for factor, state in states().items():
+            due = datetime.fromisoformat(state["next_due_at"])
+            original = self.record(factor, NOW, state["next_due_at"])
+            original["observation"].pop("bls_embargo_ends_at", None)
+            self.assertTrue(live_data.eligible(original, due - timedelta(microseconds=1), factor, "USD")[0])
+            self.assertFalse(live_data.eligible(original, due, factor, "USD")[0])
+            original["observation"]["bls_embargo_ends_at"] = None
+            self.assertTrue(live_data.eligible(original, NOW, factor, "USD")[0])
+            for value in ("", None, state["embargo_ends_at"].replace("+00:00", "-00:00")):
+                row = copy.deepcopy(original)
+                row["observation"].update(bls_proof_source="DOL_PDF", bls_embargo_ends_at=value)
+                self.assertFalse(live_data.eligible(row, NOW, factor, "USD")[0])
+            for field, stamp in (("published_at", state["embargo_ends_at"]),
+                                 ("next_due_at", state["next_due_at"])):
+                for targets in (("record",), ("observation",), ("record", "observation")):
+                    row = copy.deepcopy(original)
+                    shifted = (datetime.fromisoformat(stamp) + timedelta(minutes=1)).isoformat()
+                    for key in targets:
+                        (row if key == "record" else row["observation"])[field] = shifted
+                    with self.subTest(factor=factor, field=field, targets=targets):
+                        self.assertFalse(live_data.eligible(row, NOW, factor, "USD")[0])
+                        self.assertFalse(live_data.eligible(row, due, factor, "USD")[0])
+
     def test_fred_comparison_accepts_timestamp_date_but_rejects_bad_period(self):
         observation = {"date": pd.Timestamp("2026-08-01"), "source": "FRED", "value": 4.1}
         self.assertEqual(live_data._fred_raw_for_bls(Mock(), "Arbeitsmarkt", observation, "2026-08"), "4.1")

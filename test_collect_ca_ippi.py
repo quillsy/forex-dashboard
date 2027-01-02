@@ -204,7 +204,7 @@ class Collection(unittest.TestCase):
         with sandbox() as folder, patch("requests.Session") as network:
             collect.reserve(folder, START)
             with patch.dict(os.environ, {"FX_COLLECTOR": "1"}), patch.object(
-                    collect.subprocess, "run", side_effect=OSError):
+                    collect.transfer.subprocess, "run", side_effect=OSError):
                 with self.assertRaises(OSError):
                     collect.refresh(folder, START, clock=lambda: START)
             base._pending(folder, "CAD").unlink()

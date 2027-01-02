@@ -1100,6 +1100,47 @@ class PolicyRegressions(unittest.TestCase):
             self.p['_policy_boj_latest_decision']()
         self.assertEqual(self.p['_policy_html'].call_count, 2)
 
+    def test_swiss_rate_uses_the_dated_page_directly_and_still_refuses_redirects(self):
+        import requests
+
+        host = "https://www.snb.ch"
+        current = host + "/en/srv/current_interest_exchange_rates"
+        decisions = host + "/en/the-snb/mandates-goals/monetary-policy/decisions"
+        statement = host + "/en/pub/pre_20260618"
+        documents = {
+            current: "SNB policy rate 0.00% valid from 03.04.2026",
+            decisions: '<a href="/en/pub/pre_20260618">Decision</a>',
+            statement: "The SNB policy rate remains at 0.00%",
+        }
+        seen = []
+
+        def respond(url, **options):
+            self.assertIs(options["allow_redirects"], False)
+            seen.append(url)
+            response = requests.Response()
+            response.url = url
+            response.status_code = 301 if url == moved else 200
+            response._content = documents[url].encode()
+            if url == moved:
+                response.headers["Location"] = host + "/en/"
+            return response
+
+        self.p["requests"].get.side_effect = respond
+        for moved in (None, current, decisions, statement):
+            with self.subTest(moved=moved):
+                seen.clear()
+                result = self.p["fetch_official_policy_rate_live"]("CHF")
+                if moved is None:
+                    self.assertEqual(seen, list(documents))
+                    self.assertNotIn("error", result)
+                    first, second = result["evidence"]
+                    self.assertEqual((first["rate"], second["rate"]), (0, 0))
+                    self.assertEqual(first["rate_effective_date"], "2026-04-03")
+                    self.assertEqual(second["last_policy_decision_date"], "2026-06-18")
+                else:
+                    self.assertIn("error", result)
+                    self.assertEqual(seen, list(documents)[:list(documents).index(moved) + 1])
+
     def test_all_eight_parsers_with_official_document_formats(self):
         # Synthetic fixtures deliberately include hold rows, competing instruments,
         # a non-English ECB link and BOJ PDF word splitting seen in real responses.

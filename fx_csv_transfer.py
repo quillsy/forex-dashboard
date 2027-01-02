@@ -16,6 +16,7 @@ _CHECK_BY_TABLE = {
     'fx_table_ppi_gbp': _PPI_CHECK,
     'fx_table_ppi_chf': _PPI_CHECK,
     'fx_table_ppi_cad': _PPI_CHECK,
+    'fx_table_ppi_eur': _PPI_CHECK,
 }
 
 _WINDOW = ContextVar('fx_csv_deadlines', default=None)

@@ -315,7 +315,7 @@ def _proof(currency, period, start):
 
 
 def _pending(folder, currency):
-    require(currency in FILES or currency in ("EUR", "CAD"))
+    require(currency in FILES or currency in ("EUR", "CAD", "EURPPI"))
     return folder / f".attempt-{currency}.ready.json"
 
 
@@ -461,17 +461,26 @@ def main():
                 due.append("CAD")
         except Exception:
             print("CAD IPPI reservation unavailable.", file=sys.stderr)
+        try:
+            from collect_eu_ppi import reserve as reserve_eu
+            if reserve_eu(DATA, now):
+                due.append("EUR")
+        except Exception:
+            print("EUR PPI reservation unavailable.", file=sys.stderr)
         print(" ".join(due))
         return
     require(len(sys.argv) >= 3 and sys.argv[1] == "refresh")
     currencies = sys.argv[2:]
-    require(len(set(currencies)) == len(currencies) and set(currencies) <= set(FILES) | {"CAD"})
+    require(len(set(currencies)) == len(currencies) and set(currencies) <= set(FILES) | {"CAD", "EUR"})
     success = True
     for currency in currencies:
         try:
             if currency == "CAD":
                 from collect_ca_ippi import refresh as refresh_ca
                 refresh_ca(DATA, datetime.now(timezone.utc))
+            elif currency == "EUR":
+                from collect_eu_ppi import refresh as refresh_eu
+                refresh_eu(DATA, datetime.now(timezone.utc))
             else:
                 refresh(DATA, currency, datetime.now(timezone.utc))
         except Exception:

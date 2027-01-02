@@ -913,7 +913,7 @@ def merge_bls_attempts(data, *states):
             for factor in ("Inflation", "Arbeitsmarkt"):
                 if factor not in incoming:
                     continue
-                candidate, previous = timestamp(incoming[factor]), timestamp(merged.get(factor))
+                candidate, previous = _strict_stamp(incoming[factor]), _strict_stamp(merged.get(factor))
                 if candidate is None or (factor in merged and previous is None):
                     merged[factor] = "INVALID"
                 elif previous is None or candidate > previous:
@@ -922,11 +922,19 @@ def merge_bls_attempts(data, *states):
     return data
 
 
+def _bls_embargo(observation, published):
+    # The legacy projector emitted null placeholders for missing fields.
+    value = observation.get("bls_embargo_ends_at")
+    if value is None and observation.get("bls_proof_source") is None:
+        return published
+    return value
+
+
 def _bls_budget_marker(data, kind, factor, now):
     candidates = [data["bls_" + kind + "_" + state][factor]
                   for state in ("attempts", "reservations")
                   if factor in data["bls_" + kind + "_" + state]]
-    parsed = [timestamp(value) for value in candidates]
+    parsed = [_strict_stamp(value) for value in candidates]
     invalid = any(value is None or value > now for value in parsed)
     return (None if invalid else max(parsed, default=None)), invalid
 
@@ -1086,20 +1094,23 @@ def _source_record_check(record, now, factor, currency, batch, *, prior_day):
                 or observation.get("next_due_precision") is not None):
             return False, "Eurostat-GDP: Veröffentlichungstermin nicht belegt"
     if currency == "USD" and factor in ("Inflation", "Arbeitsmarkt"):
-        from official_bls import PINNED_DUES, _api_url, _bls_pdf_url, _pdf_url, _raw_decimal, _successor, BlsInvalid
+        from official_bls import (PINNED_DUES, _api_url, _bls_pdf_url, _matches_schedule, _pdf_url,
+                                  _raw_decimal, _successor, BlsInvalid)
         series = "CPIAUCNS" if factor == "Inflation" else "UNRATE"
-        published = timestamp(record.get("published_at"))
-        embargo = timestamp(observation.get("bls_embargo_ends_at")) if observation.get("bls_embargo_ends_at") else published
+        published = _strict_stamp(record.get("published_at"))
+        due = _strict_stamp(record.get("next_due_at"))
+        embargo = _strict_stamp(_bls_embargo(observation, record.get("published_at")))
         proof_url = observation.get("bls_release_url")
         api_proof = observation.get("bls_proof_source") == "BLS_API_V1"
         if (observation.get("series_id") != series
                 or observation.get("bls_release_period") != reference.strftime("%Y-%m")
-                or timestamp(record.get("next_due_at")) is None
-                or published is None or embargo is None):
+                or due is None or published is None or embargo is None
+                or (observation.get("published_at") is not None and _strict_stamp(observation["published_at"]) != published)
+                or (observation.get("next_due_at") is not None and _strict_stamp(observation["next_due_at"]) != due)):
             return False, "Amtlicher BLS-Veröffentlichungsstand oder nächste Fälligkeit fehlt"
         if api_proof:
             period = observation["bls_release_period"]
-            first = timestamp(observation.get("bls_first_observed_at"))
+            first = _strict_stamp(observation.get("bls_first_observed_at"))
             planned = timestamp(PINNED_DUES[factor].get(period))
             next_due = timestamp(PINNED_DUES[factor].get(_successor(period)))
             try:
@@ -1110,7 +1121,7 @@ def _source_record_check(record, now, factor, currency, batch, *, prior_day):
             except BlsInvalid:
                 matched = False
             if (planned is None or next_due is None or embargo != planned
-                    or timestamp(record.get("next_due_at")) != next_due
+                    or due != next_due
                     or first is None or first != published or first > now
                     or not planned + timedelta(hours=24) <= first < next_due
                     or proof_url != _api_url(factor) or not matched
@@ -1122,11 +1133,12 @@ def _source_record_check(record, now, factor, currency, batch, *, prior_day):
             next_due = timestamp(PINNED_DUES[factor].get(_successor(period)))
             if (factor != "Arbeitsmarkt" or proof_url != _bls_pdf_url(factor)
                     or planned is None or next_due is None or embargo != planned
-                    or published != embargo or timestamp(record.get("next_due_at")) != next_due
+                    or published != embargo or due != next_due
                     or observation.get("source") != "FRED"):
                 return False, "Amtlicher BLS-PDF-Beleg oder Veröffentlichungstermin ungültig"
         elif (observation.get("bls_proof_source") not in (None, "DOL_PDF")
-              or embargo != published or proof_url != _pdf_url(factor, embargo)):
+              or embargo != published or proof_url != _pdf_url(factor, embargo)
+              or not _matches_schedule(factor, observation["bls_release_period"], embargo, due)):
             return False, "Amtlicher BLS-Veröffentlichungsstand oder nächste Fälligkeit fehlt"
     from source_contracts import KNOWN_RELEASES, KNOWN_SOURCE_CONFLICTS, eurostat_period_floors, scheduled_releases
     conflict = KNOWN_SOURCE_CONFLICTS.get((currency, factor, reference.strftime("%Y-%m")))
@@ -2238,7 +2250,7 @@ def collect(app, path=PATH):
         confirmed_period = verified_state.get("period") or (prior_obs.get("bls_release_period")
             if prior.get("validation") == "VALID" else None)
         previous_state = (verified_state if verified_state else
-            {"period": confirmed_period, "embargo_ends_at": prior_obs.get("bls_embargo_ends_at") or prior.get("published_at"),
+            {"period": confirmed_period, "embargo_ends_at": _bls_embargo(prior_obs, prior.get("published_at")),
              "next_due_at": prior.get("next_due_at"), "release_url": prior_obs.get("bls_release_url"),
              "proof_source": prior_obs.get("bls_proof_source")})
         diagnostic = {}

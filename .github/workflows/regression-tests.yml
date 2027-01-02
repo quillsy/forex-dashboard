@@ -51,6 +51,7 @@ jobs:
           test_treasury_month_start test_yield_direction test_german_curve_receipt test_macro_precision test_nominal_precision
           test_bond_storage_precision test_policy_clock_display test_archived_pmi_status test_ch_labour_evidence
           test_abs_plan_display test_archived_gap_labels
+          test_eu_ppi_source test_eu_ppi test_eu_ppi_panel test_collect_eu_ppi test_ppi_five_panels
           """.split()
           violations = Counter()
 

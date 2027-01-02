@@ -8,7 +8,7 @@ from research_clock import instant, stamp
 # Only these three panels share the headline/core receipt parser.
 TABLES = {"fx_table_us_ppi": "USD", "fx_table_ppi_gbp": "GBP", "fx_table_ppi_chf": "CHF"}
 
-EXPORT_TABLES = {**TABLES, "fx_table_ppi_cad": "CAD"}
+EXPORT_TABLES = {**TABLES, "fx_table_ppi_cad": "CAD", "fx_table_ppi_eur": "EUR"}
 
 ATTEMPTS = "ppi_attempts.json"
 RELEASE_WAIT = timedelta(minutes=15)
