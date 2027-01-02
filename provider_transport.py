@@ -409,6 +409,18 @@ class CollectorTransport:
             clean.status_code = response.status_code
             clean._content = b""
             clean.url = "https://" + host
+            # Keep the verified year only. A host-level 404 alone cannot prove
+            # that the BOJ's new calendar has not been published yet.
+            if (host == "www.boj.or.jp" and method == "get" and not private
+                    and response.status_code == 404 and kwargs.get("allow_redirects") is False
+                    and not kwargs.get("params") and getattr(response, "history", None) == []
+                    and getattr(response, "url", None) == url
+                    and isinstance(getattr(response, "headers", None), (dict, http.structures.CaseInsensitiveDict))
+                    and not any(not isinstance(k, str) or k.lower() in ("location", "retry-after", "content-range")
+                                for k in response.headers)):
+                index = re.fullmatch(r"https://www[.]boj[.]or[.]jp/en/mopo/mpmdeci/mpr_([0-9]{4})/index[.]htm", url)
+                if index:
+                    clean._boj_missing_index_year = index[1]
             if response.status_code < 400:
                 raise http.RequestException("PROVIDER_REDIRECT_REFUSED")
             response = clean

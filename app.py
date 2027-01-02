@@ -151,9 +151,15 @@ def _policy_request(currency, url, params=None):
     headers = {"User-Agent": "ForexDashboard/2.6 official policy verification"} if currency == "GBP" else {}
     deposit_api = (currency == "EUR" and url ==
                    "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV")
-    options = {"allow_redirects": False} if deposit_api else {}
+    options = {"allow_redirects": False} if deposit_api or currency == "JPY" else {}
     response = requests.get(url, params=params, timeout=(5, 15), headers=headers, **options)
     response.raise_for_status()
+    if currency == "JPY":
+        from collections.abc import Mapping
+        if (response.status_code != 200 or getattr(response, "history", None) != []
+                or response.url != url or not isinstance(getattr(response, "headers", None), Mapping)
+                or any(not isinstance(k, str) or k.lower() == "content-range" for k in response.headers)):
+            raise ValueError("INVALID_POLICY_RESPONSE")
     if deposit_api and (response.status_code != 200 or response.url.split("?", 1)[0] != url):
         # A partial or redirected response is not a transport outage.
         raise ValueError("INVALID_ECB_API_RESPONSE")
@@ -335,7 +341,13 @@ def _policy_boj_latest_decision():
         except HTTPError as exc:
             response = exc.response
             if (year != today.year or response is None or response.status_code != 404
-                    or response.url != index):
+                    or getattr(response, "history", None) != []
+                    or any(not isinstance(k, str) or k.lower() in ("location", "retry-after", "content-range")
+                           for k in response.headers)):
+                raise
+            if response.url != index and not (
+                    response.url == "https://www.boj.or.jp"
+                    and getattr(response, "_boj_missing_index_year", None) == str(year)):
                 raise
             indexes[index] = None
             continue

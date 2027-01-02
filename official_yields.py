@@ -6,7 +6,7 @@ A missing or invalid optional field is omitted independently.
 """
 
 import csv
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import io
 import math
 import re
@@ -150,6 +150,49 @@ TREASURY_TEXTVIEW_URL = 'https://home.treasury.gov/resource-center/data-chart-ce
 TREASURY_SOURCE = 'US Treasury nominal 2Y constant maturity'
 
 
+def _treasury_day(value):
+    """Keep explicit calendar dates. Resolve qualified instants in New York."""
+    from zoneinfo import ZoneInfo
+
+    try:
+        if type(value) is date:
+            return value
+        if isinstance(value, str):
+            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                return date.fromisoformat(value)
+            if value.endswith("-00:00") or not re.fullmatch(
+                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:[.][0-9]{1,6})?)?"
+                    r"(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value):
+                raise ValueError
+            # Python 3.10 accepts three or six fractional digits.
+            value = re.sub(r"[.]([0-9]+)", lambda match: "." + match[1].ljust(6, "0"), value)
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            raise ValueError
+        offset = value.utcoffset()
+        if offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1):
+            raise ValueError
+        utc = value.astimezone(timezone.utc)
+        if utc.astimezone(value.tzinfo).replace(tzinfo=None) != value.replace(tzinfo=None):
+            raise ValueError
+        return utc.astimezone(ZoneInfo("America/New_York")).date()
+    except (KeyError, OverflowError, TypeError, ValueError):
+        raise ValueError("TREASURY_DATE_INVALID") from None
+
+
+def _treasury_bounds(target_date, now):
+    # Pin a single cut-off across XML, TextView and a possible second month.
+    today = _treasury_day(datetime.now(timezone.utc) if now is None else now)
+    return today, min(today, _treasury_day(target_date))
+
+
+def _possible_treasury_day(day):
+    # H.15 holidays, https://www.federalreserve.gov/aboutthefed/k8.htm
+    # Exclude only the fixed New Year's closure and weekends. Do not infer
+    # substitute holidays, an intraday publication or a successful close.
+    return day.weekday() < 5 and (day.month, day.day) != (1, 1)
+
+
 def _treasury_value(text):
     # float() alone silently accepts corrupted numbers such as "4.7_4".
     if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', (text or '').strip()):
@@ -256,7 +299,7 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
     different bond, maturity, or estimator. HTML structure/identity drift fails
     closed. The page's update date is not an observation publication timestamp.
     """
-    target = min(_date(target_date), _date(now or datetime.now(timezone.utc)))
+    today, target = _treasury_bounds(target_date, now)
     requested_month = str(month)
     if not re.fullmatch(r'\d{6}', requested_month):
         raise ValueError('TREASURY_MONTH_INVALID')
@@ -294,9 +337,9 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
         if not re.fullmatch(r'\d{2}/\d{2}/\d{4}', raw_date):
             raise ValueError('TREASURY_DATE_INVALID')
         observed = datetime.strptime(raw_date, '%m/%d/%Y').date()
-        if observed > _date(now or datetime.now(timezone.utc)) or observed in observations:
+        if observed > today or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
-        if observed.weekday() >= 5:
+        if not _possible_treasury_day(observed):
             raise ValueError('TREASURY_NONTRADING_DAY')
         if observed.strftime('%Y%m') != requested_month:
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
@@ -367,7 +410,7 @@ def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
         raise ValueError('TREASURY_NOMINAL_FEED_REQUIRED')
     if root.findall('a:link[@rel="next"]', ns):
         raise ValueError('TREASURY_INCOMPLETE_PAGINATED_FEED')
-    today, target = _date(now or datetime.now(timezone.utc)), _date(target_date)
+    today, target = _treasury_bounds(target_date, now)
     observations = {}
     curve_rows = {}
     for entry in root.findall('a:entry', ns):
@@ -392,7 +435,7 @@ def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
         observed = date.fromisoformat(stamp.text[:10])
         if observed > today or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
-        if observed.weekday() >= 5:
+        if not _possible_treasury_day(observed):
             raise ValueError('TREASURY_NONTRADING_DAY')
         if requested_month is not None and observed.strftime('%Y%m') != requested_month:
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
@@ -418,9 +461,16 @@ def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):
     Invalid or null XML observations raise, never trigger HTML or older-month
     fallback. A TextView schema/value conflict also raises and fails closed.
     """
-    from datetime import timedelta
-    target = min(_date(target_date), _date(now or datetime.now(timezone.utc)))
-    month = target.replace(day=1)
+    today, target = _treasury_bounds(target_date, now)
+    # Before the first possible trading day, the new file may not exist.
+    # Choose the period up front. A 404 is still terminal for either period.
+    latest = target
+    while not _possible_treasury_day(latest):
+        if latest == date.min:
+            return None
+        latest -= timedelta(days=1)
+    before_first_session = latest.month != target.month
+    month = latest.replace(day=1)
     transport = client or requests
     for attempt in range(2):
         try:
@@ -430,17 +480,19 @@ def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):
         except requests.RequestException as exc:
             if not _treasury_transport_failure(exc):
                 raise
-            result = _fetch_treasury_textview_2y(target, month, transport, now, timeout)
+            result = _fetch_treasury_textview_2y(target, month, transport, today, timeout)
         else:
-            result = parse_treasury_2y(response.text, target, now=now,
+            result = parse_treasury_2y(response.text, target, now=today,
                                        requested_month=month.strftime('%Y%m'))
         if result is not None:
             if result['observation_date'][:7] != month.strftime('%Y-%m'):
                 raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
+            if before_first_session and result['observation_date'] != latest.isoformat():
+                return None
             return result
-        if attempt == 0 and target.day > 5:
-            # A blank current month well after its first business day cannot
-            # justify silently refreshing from last month's observations.
+        if before_first_session or attempt or target.day > 5 or month == date.min:
+            # Only a validated empty current month in the first five days
+            # permits a second period. Never step back two months.
             return None
         month = (month - timedelta(days=1)).replace(day=1)
     return None

@@ -1,8 +1,8 @@
 """Offline checks for Japan MOF and US Treasury identity, date and failure handling."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import requests
 
@@ -380,6 +380,175 @@ class TreasuryYieldTests(unittest.TestCase):
         client.get.assert_called_once()
         client=Mock();client.get.return_value.raise_for_status.side_effect=requests.HTTPError('error')
         with self.assertRaises(requests.HTTPError):fetch_treasury_2y('2026-09-07',client=client,now=NOW)
+
+
+def month_start_xml(rows, month="202612", **changes):
+    return official_response(TREASURY_XML_URL, treasury_fixture(rows), month=month, **changes)
+
+
+def month_start_table(day):
+    return treasury_textview_fixture(headers=("Date", "2 Yr", "5 Yr", "10 Yr"),
+                                     rows=((day, "3.60", "3.75", "4.00"),))
+
+
+class TreasuryMonthStartTests(unittest.TestCase):
+    """Synthetic rates only. No external requests or archived data in tests."""
+
+    def test_only_the_last_possible_close_before_the_opening_session(self):
+        for target, close in (
+            ("2027-01-01", "2026-12-31"), ("2027-01-02", "2026-12-31"),
+            ("2027-01-03", "2026-12-31"), ("2029-01-01", "2028-12-29"),
+            ("2026-08-01", "2026-07-31"), ("2026-08-02", "2026-07-31"),
+        ):
+            with self.subTest(target=target):
+                client = Mock()
+                month = close[:7].replace("-", "")
+                client.get.return_value = month_start_xml(((close, "3.60"),), month)
+                result = fetch_treasury_2y(target, client=client, now=target)
+                client.get.assert_called_once_with(TREASURY_XML_URL, params={
+                    "data": "daily_treasury_yield_curve", "field_tdr_date_value_month": month,
+                }, timeout=20, allow_redirects=False)
+                self.assertEqual(result["observation_date"], close)
+                self.assertEqual(result["series_id"], "BC_2YEAR")
+                self.assertEqual(result["value"], 3.6)
+                self.assertIsNone(result["published_at"])
+
+    def test_empty_or_incomplete_december_cannot_reach_an_older_close(self):
+        for rows in ((), (("2026-12-30", "3.60"),)):
+            client = Mock()
+            client.get.return_value = month_start_xml(rows)
+            self.assertIsNone(fetch_treasury_2y("2027-01-02", client=client, now="2027-01-02"))
+            client.get.assert_called_once()
+
+    def test_bad_december_response_is_never_an_alternate_source_trigger(self):
+        for response in (
+            month_start_xml((("2026-11-30", "3.60"),)), month_start_xml((("2026-12-31", "NaN"),)),
+            month_start_xml((("2026-12-31", "3.60"),), status_code=206),
+            month_start_xml((("2026-12-31", "3.60"),), month="202701"),
+        ):
+            client = Mock()
+            client.get.return_value = response
+            with self.assertRaises(ValueError):
+                fetch_treasury_2y("2027-01-03", client=client, now="2027-01-03")
+            client.get.assert_called_once()
+
+    def test_404_is_terminal_including_the_first_possible_new_york_session(self):
+        for instant, month in (
+            ("2027-01-04T04:59:59.999999Z", "202612"),
+            ("2027-01-04T05:00:00Z", "202701"),
+            ("2027-01-04T05:59:59.9+01:00", "202612"),
+            ("2027-01-03T22:00:00-07:00", "202701"),
+            ("2026-08-03T03:59:59Z", "202607"),
+            ("2026-08-03T04:00:00Z", "202608"),
+        ):
+            with self.subTest(instant=instant):
+                client = Mock()
+                response = requests.Response()
+                response.status_code = 404
+                client.get.return_value = response
+                with self.assertRaises(requests.HTTPError):
+                    fetch_treasury_2y("2028-01-01", client=client, now=instant)
+                client.get.assert_called_once()
+                self.assertEqual(client.get.call_args.kwargs["params"]["field_tdr_date_value_month"], month)
+
+    def test_invalid_instants_never_select_a_month(self):
+        from zoneinfo import ZoneInfo
+
+        for invalid in ("", "2027-01-04invalid", "2027-01-04T00:00",
+                        "2027-01-04T00:00:00-00:00", "2027-01-04T00:00:00+01:60",
+                        "2027-01-04T25:00:00Z", "2027-02-29", False,
+                        datetime(2027, 1, 4), datetime(2027, 3, 14, 2, 30,
+                                                     tzinfo=ZoneInfo("America/New_York"))):
+            for target, now in ((invalid, "2027-01-04"), ("2027-01-04", invalid)):
+                client = Mock()
+                with self.subTest(target=target, now=now), self.assertRaisesRegex(ValueError, "TREASURY_DATE_INVALID"):
+                    fetch_treasury_2y(target, client=client, now=now)
+                client.get.assert_not_called()
+
+    def test_midnight_during_transfer_cannot_advance_the_cutoff(self):
+        class Clock(datetime):
+            reads = 0
+
+            @classmethod
+            def now(cls, tz):
+                cls.reads += 1
+                return cls(2027, 1, 4, 4, 59, 59, tzinfo=tz) + timedelta(seconds=cls.reads - 1)
+
+        client = Mock()
+        client.get.side_effect = [requests.Timeout(), official_response(
+            TREASURY_TEXTVIEW_URL, month_start_table("12/31/2026"), month="202612")]
+        with patch("official_yields.datetime", Clock):
+            result = fetch_treasury_2y("2027-01-04", client=client)
+        self.assertEqual(Clock.reads, 1)
+        self.assertEqual(result["observation_date"], "2026-12-31")
+        self.assertEqual([x.kwargs["params"]["field_tdr_date_value_month"]
+                          for x in client.get.call_args_list], ["202612", "202612"])
+
+    def test_new_york_day_controls_both_formats_and_the_saved_floor(self):
+        import live_data as live
+        day = "2027-01-04"
+        local_start = datetime(2027, 1, 4, 5, tzinfo=timezone.utc)
+        just_before = local_start - timedelta(microseconds=1)
+        xml = treasury_fixture(((day, "3.60"),))
+        table = month_start_table("01/04/2027")
+        for parser, args in ((parse_treasury_2y, (xml, day)),
+                             (parse_treasury_textview_2y, (table, day, "202701"))):
+            with self.assertRaisesRegex(ValueError, "TREASURY_FUTURE_OR_DUPLICATE_DATE"):
+                parser(*args, now=just_before)
+            self.assertEqual(parser(*args, now=local_start)["observation_date"], day)
+        self.assertIsNone(live._yield_frontier("USD", day, just_before))
+        self.assertIsNone(live._yield_frontier("USD", day, local_start.replace(tzinfo=None)))
+        self.assertEqual(live._yield_frontier("USD", day, local_start)["date"], day)
+
+    def test_only_a_transport_failure_can_use_same_month_textview(self):
+        for day in ("12/30/2026", "12/31/2026"):
+            client = Mock()
+            client.get.side_effect = [requests.Timeout(), official_response(
+                TREASURY_TEXTVIEW_URL, month_start_table(day), month="202612")]
+            result = fetch_treasury_2y("2027-01-03", client=client, now="2027-01-03")
+            self.assertEqual([x.kwargs["params"]["field_tdr_date_value_month"]
+                              for x in client.get.call_args_list], ["202612", "202612"])
+            if day == "12/30/2026":
+                self.assertIsNone(result)
+            else:
+                self.assertEqual(result["observation_date"], "2026-12-31")
+                self.assertEqual((result["value"], result["yield_5y"], result["yield_10y"]),
+                                 (3.6, 3.75, 4.0))
+
+    def test_neither_representation_nor_storage_accepts_a_new_year_quote(self):
+        now = datetime(2027, 1, 4, 17, tzinfo=timezone.utc)
+        with self.assertRaisesRegex(ValueError, "TREASURY_NONTRADING_DAY"):
+            parse_treasury_2y(treasury_fixture((("2027-01-01", "3.60"),)), now, now=now)
+        with self.assertRaisesRegex(ValueError, "TREASURY_NONTRADING_DAY"):
+            parse_treasury_textview_2y(month_start_table("01/01/2027"), now, "202701", now=now)
+        import live_data as live
+        self.assertIsNone(live._yield_frontier("USD", "2027-01-01", now))
+
+    def test_prior_close_does_not_extend_rate_or_policy_deadlines(self):
+        now = datetime(2027, 1, 2, 17, tzinfo=timezone.utc)
+        client = Mock()
+        client.get.return_value = month_start_xml((("2026-12-31", "3.60"),))
+        quote = fetch_treasury_2y(now, client=client, now=now)
+        obs = dict(policy_rate=3.6, yield_2y=quote["value"], date=quote["observation_date"],
+                   frequency="daily", unit="percent per annum", source=quote["source"],
+                   source_url=quote["source_url"], series_id="BC_2YEAR (FRED equivalent DGS2)",
+                   policy_verified_at=now.isoformat())
+        import live_data as live
+        record = live.build_record("Geldpolitik", 20, obs, "FRESH", now.isoformat())
+        self.assertEqual(record["expires_at"], "2027-01-15T00:00:00+00:00")
+        due = now + timedelta(hours=1)
+        self.assertTrue(live.eligible(record, due - timedelta(microseconds=1), "Geldpolitik", "USD")[0])
+        self.assertFalse(live.eligible(record, due, "Geldpolitik", "USD")[0])
+        self.assertFalse(live._verified_2y("USD", dict(obs, date="2027-01-01")))
+
+        # A fresh XML read cannot resolve a stored dispute for that same day.
+        prior = dict(validation="UNVERIFIED", score=None, observation={},
+                     release_frontier=live._yield_frontier("USD", obs["date"], now),
+                     treasury_conflict={"date": obs["date"], "tenors": [2]})
+        blocked = live._protect_treasury_quotes(record, prior, now.isoformat(), obs)
+        self.assertEqual(blocked["treasury_conflict"], prior["treasury_conflict"])
+        self.assertIsNone(blocked["score"])
+        self.assertFalse(live.eligible(blocked, now, "Geldpolitik", "USD")[0])
 
 
 class SameRowCurveTests(unittest.TestCase):

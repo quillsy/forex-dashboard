@@ -510,6 +510,8 @@ def _verified_2y(currency, observation):
     series = observation.get("series_id")
     url = observation.get("source_url")
     if currency == "USD" and series == "BC_2YEAR (FRED equivalent DGS2)":
+        if (day.month, day.day) == (1, 1):
+            return False
         return ((source == TREASURY_SOURCE and url == TREASURY_XML_URL + "?data=daily_treasury_yield_curve")
                 or (source == TREASURY_SOURCE + " (TextView)"
                     and url == TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve"))
@@ -1511,6 +1513,19 @@ def _yield_frontier(currency, day, now):
         observed = datetime.strptime(day, "%Y-%m-%d").date()
     except ValueError:
         return None
+    if currency == "USD":
+        from pair_comparison import release_day
+        # A UTC date change cannot establish a US trading day. Keep the
+        # previous cut-off and reject days which have not begun in New York.
+        if not isinstance(now, datetime) or (observed.month, observed.day) == (1, 1):
+            return None
+        try:
+            offset = now.utcoffset()
+            if (offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1)
+                    or observed > release_day("USD", now)):
+                return None
+        except (KeyError, OverflowError, TypeError, ValueError):
+            return None
     if day != observed.isoformat() or observed > now.date() or observed.weekday() >= 5:
         return None
     source, series = _YIELD_SERIES[currency]

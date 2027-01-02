@@ -717,6 +717,69 @@ class PolicyRegressions(unittest.TestCase):
         self.assertEqual(len(requests), 2)
         self.assertTrue(requests[-1].endswith('/mpr_2025/index.htm'))
 
+    def _boj_transport(self, status=404, suffix='', history=False, headers=None, prior_status=200):
+        import requests
+        from provider_transport import CollectorTransport
+        clock = lambda: datetime(2026, 12, 31, 16, tzinfo=timezone.utc)
+        self.p['_policy_now'] = clock
+        def get(url, **kwargs):
+            result = requests.Response()
+            result.status_code = status if 'mpr_2027' in url else prior_status
+            result.url = url + suffix
+            result.history = [requests.Response()] if history else []
+            result.headers.update(headers or {})
+            result._content = (b'ignored error body' if result.status_code != 200 else
+                               b'<a href="k261218a.pdf">Statement on Monetary Policy</a>')
+            return result
+        client = Mock()
+        client.get.side_effect = get
+        session = CollectorTransport(client=client, clock=clock, status_path=Path(self.tmp.name) / "none")
+        self.p['requests'] = session
+        return session
+
+    def test_boj_year_rollover_through_real_collector_keeps_errors_private(self):
+        session = self._boj_transport()
+        for attempt in range(2):
+            index, _, day, _, indexes = self.p['_policy_boj_latest_decision']()
+            self.assertTrue(index.endswith("/mpr_2026/index.htm"))
+            self.assertEqual(day, '2026-12-18')
+            self.assertEqual(len(indexes), 2)
+        self.assertEqual(session.client.get.call_count, 2)
+        failed, = [r for r in session.responses.values() if r.status_code == 404]
+        self.assertEqual(failed.url, 'https://www.boj.or.jp')
+        self.assertEqual(failed.content, b'')
+        self.assertNotIn('mpr_', json.dumps(session.usage))
+        self.assertNotIn('ignored error body', json.dumps(session.usage))
+
+    def test_boj_unconfirmed_404_never_uses_prior_year(self):
+        import requests
+        for kwargs in (dict(status=403), dict(status=503), dict(history=True), dict(suffix='?other'),
+                       dict(headers={'Retry-After': '60'}), dict(headers={'Location': '/other'}),
+                       dict(headers={'Content-Range': 'bytes 1-3/10'})):
+            with self.subTest(case=kwargs):
+                session = self._boj_transport(**kwargs)
+                with self.assertRaises(requests.HTTPError):
+                    self.p['_policy_boj_latest_decision']()
+                self.assertEqual(session.client.get.call_count, 1)
+                self.assertFalse(any(hasattr(r, '_boj_missing_index_year') for r in session.responses.values()))
+
+    def test_boj_missing_prior_year_stops_without_another_fallback(self):
+        import requests
+        session = self._boj_transport(prior_status=404)
+        with self.assertRaises(requests.HTTPError):
+            self.p['_policy_boj_latest_decision']()
+        self.assertEqual(session.client.get.call_count, 2)
+
+    def test_boj_success_must_be_the_complete_requested_page(self):
+        for kwargs in (dict(status=206), dict(status=200, suffix='?other'),
+                       dict(status=200, history=True), dict(status=200, headers={'Content-Range':'bytes 0-5/100'})):
+            with self.subTest(case=kwargs):
+                session = self._boj_transport(**kwargs)
+                with self.assertRaisesRegex(ValueError, 'INVALID_POLICY_RESPONSE'):
+                    self.p['_policy_boj_latest_decision']()
+                self.assertEqual(session.client.get.call_count, 1)
+                self.assertIs(session.client.get.call_args.kwargs['allow_redirects'], False)
+
     def test_boj_year_opening_empty_or_404_index_uses_last_decision_once(self):
         import requests
         for missing in (False, True):

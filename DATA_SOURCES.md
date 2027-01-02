@@ -255,6 +255,21 @@ supply yields or refresh the score. The shared reader rejects a generation
 that drops a known dispute without a newer confirmed day. The data collector
 makes no additional requests for this check.
 
+The collector selects the Treasury month using the New York observation
+date. If weekends or holidays precede the first possible observation, it
+requests the month containing the last possible close and requires that
+exact day. On 2 January 2027 the [December Treasury XML](https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve&field_tdr_date_value_month=202612)
+gave 31 December 2026 for all three maturities. Each matched its existing
+same-day comparison record. An HTTP 404 never grants permission to use an
+older record. The original observation date and expiry still apply.
+
+The Bank of Japan decision lookup can check the preceding annual index
+only when the current index is explicitly empty or the exact expected
+HTTPS request returns an unambiguous 404. The collector retains just the
+year for this check, with no error body or URL. Other failures, redirects,
+partial responses and retry instructions do not qualify. The decision,
+effective date and the two rate proofs still have to agree.
+
 ### US publication deadlines
 
 On 2 January 2027 the [employment schedule](https://www.bls.gov/schedule/news_release/empsit.htm)
