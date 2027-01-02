@@ -1,10 +1,11 @@
 """Qualified public context series; no CORE or signal dependencies."""
+from research_clock import SYSTEM_CLOCK, instant, stamp
 import csv
 import hashlib
 import io
 import json
-import math
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 import requests
 
@@ -12,7 +13,8 @@ ECB_URL = ('https://data-api.ecb.europa.eu/service/data/EST/'
            'B.EU000A2X2A25.TT+NB?lastNObservations=45&format=csvdata')
 STATCAN_URL = 'https://www150.statcan.gc.ca/t1/wds/rest/getDataFromVectorsAndLatestNPeriods'
 STATCAN_INFO_URL = 'https://www150.statcan.gc.ca/t1/wds/rest/getSeriesInfoFromVector'
-STATCAN_BODY = [{'vectorId': 1567083339, 'latestN': 15}]
+STATCAN_MONTHS = 15
+STATCAN_BODY = [{'vectorId': 1567083339, 'latestN': STATCAN_MONTHS}]
 STATCAN_INFO_BODY = [{'vectorId': 1567083339}]
 ECB_KEYS = {'EST.B.EU000A2X2A25.NB': ('NB', '_Z', '0'),
             'EST.B.EU000A2X2A25.TT': ('TT', 'EUR', '6')}
@@ -23,12 +25,7 @@ STATCAN_TITLE = 'Canada;Domestic export;Energy products;United States'
 
 
 def _time(value):
-    if not isinstance(value, str):
-        raise ValueError('Invalid timestamp')
-    result = datetime.fromisoformat(value)
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError('Naive timestamp')
-    return result.astimezone(timezone.utc)
+    return stamp(value)
 
 
 def _day(value):
@@ -54,8 +51,42 @@ def _unique_object(pairs):
 
 
 def _json(content):
-    return json.loads(content, object_pairs_hook=_unique_object,
-                      parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Nonfinite JSON constant')))
+    # Validate decimal tokens before a float conversion could round a fraction
+    # to an integer, or turn a tiny positive amount into a false zero.
+    try:
+        return json.loads(content, object_pairs_hook=_unique_object, parse_float=Decimal,
+                          parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Nonfinite JSON constant')))
+    except InvalidOperation:
+        raise ValueError('Invalid StatCan number') from None
+
+
+def _matches(item, expected):
+    return all(not isinstance(item.get(key), bool) and item.get(key) == value
+               for key, value in expected.items())
+
+
+def statcan_amount(value):
+    """Whole thousands of CAD, as required by scalarFactorCode=3 and decimals=0."""
+    if (type(value) not in (int, float, Decimal)
+            or isinstance(value, Decimal) and not value.is_finite()
+            or not 0 <= value < 10_000_000_000 or value != int(value)):
+        raise ValueError('Invalid StatCan value')
+    return int(value)
+
+
+def _statcan_point(period, value, release, previous, retrieved):
+    """Same monthly window, units and precision for network and archived data."""
+    if period.day != 1 or period > retrieved.date():
+        raise ValueError('Invalid StatCan month')
+    if previous and (period.year - previous.year) * 12 + period.month - previous.month != 1:
+        raise ValueError('Missing StatCan month')
+    statcan_amount(value)
+    if not isinstance(release, str) or len(release) != 16:
+        raise ValueError('Missing StatCan release provenance')
+    release_local = datetime.fromisoformat(release)
+    if (release_local.tzinfo is not None or release_local.date() < period
+            or release_local.replace(tzinfo=timezone(-timedelta(hours=5))) > retrieved):
+        raise ValueError('Future or invalid StatCan source time')
 
 
 def parse_ecb(content, retrieved_at):
@@ -112,36 +143,25 @@ def parse_statcan(content, retrieved_at):
     item = data[0].get('object')
     if not isinstance(item, dict):
         raise ValueError('Unexpected StatCan series object')
-    if (item.get('responseStatusCode') != 0 or item.get('productId') != STATCAN_PRODUCT
-            or item.get('coordinate') != STATCAN_COORDINATE
-            or item.get('vectorId') != STATCAN_VECTOR):
+    if not _matches(item, {'responseStatusCode': 0, 'productId': STATCAN_PRODUCT,
+                           'coordinate': STATCAN_COORDINATE, 'vectorId': STATCAN_VECTOR}):
         raise ValueError('StatCan series identity changed')
     points = item.get('vectorDataPoint')
-    if not isinstance(points, list) or len(points) != 15:
+    if not isinstance(points, list) or len(points) != STATCAN_MONTHS:
         raise ValueError('Invalid StatCan window')
     observations, previous = [], None
     for point in points:
         if not isinstance(point, dict):
             raise ValueError('Invalid StatCan data point')
         period = _day(point['refPer'])
-        if (period.day != 1 or period > retrieved.date() or previous and period <= previous
-                or point.get('scalarFactorCode') != 3 or point.get('frequencyCode') != 6
-                or point.get('decimals') != 0
-                or point.get('statusCode') != 0 or point.get('securityLevelCode') != 0
-                or point.get('symbolCode') != 0):
+        if not _matches(point, {'scalarFactorCode': 3, 'frequencyCode': 6, 'decimals': 0,
+                                'statusCode': 0, 'securityLevelCode': 0, 'symbolCode': 0}):
             raise ValueError('StatCan dimension, status or chronology changed')
-        if previous and (period.year - previous.year) * 12 + period.month - previous.month != 1:
-            raise ValueError('Missing StatCan month')
         value = point.get('value')
-        if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value < 1e10:
-            raise ValueError('Invalid StatCan value')
         release = point.get('releaseTime')
-        if not isinstance(release, str) or len(release) != 16:
-            raise ValueError('Missing StatCan release provenance')
-        release_local = datetime.fromisoformat(release)
-        if (release_local.tzinfo is not None or release_local.date() < period
-                or release_local.replace(tzinfo=timezone(-timedelta(hours=5))) > retrieved):
-            raise ValueError('Future or invalid StatCan source time')
+        _statcan_point(period, value, release, previous, retrieved)
+        if isinstance(value, Decimal):
+            value = float(value)  # Keep the existing JSON archive representation.
         observations.append({'period': period.isoformat(), 'value': value,
                              'release_time_source_local': release})
         previous = period
@@ -164,7 +184,7 @@ def parse_statcan_info(content):
                 'coordinate': STATCAN_COORDINATE, 'vectorId': STATCAN_VECTOR,
                 'frequencyCode': 6, 'scalarFactorCode': 3, 'decimals': 0,
                 'terminated': 0, 'SeriesTitleEn': STATCAN_TITLE, 'memberUomCode': 81}
-    if any(item.get(key) != value for key, value in expected.items()):
+    if not _matches(item, expected):
         raise ValueError('StatCan series metadata changed')
     return STATCAN_TITLE
 
@@ -174,9 +194,9 @@ def _record_diagnostic(diagnostics, source, stage):
         diagnostics.update(diagnostic_source=source, diagnostic_stage=stage)
 
 
-def fetch(session=None, now=None, *, diagnostics=None):
+def fetch(session=None, now=SYSTEM_CLOCK, *, diagnostics=None):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     session = session or requests.Session()
-    now = now or datetime.now(timezone.utc)
     retrieved_at = now.astimezone(timezone.utc).isoformat()
     headers = {'User-Agent': 'FXContextResearch/1.0 (official data, once daily)'}
     _record_diagnostic(diagnostics, 'ECB_EST', 'HTTP_REQUEST')
@@ -216,8 +236,8 @@ def fetch(session=None, now=None, *, diagnostics=None):
                                     'by Statistics Canada of this product.')}
 
 
-def validate_artifact(artifact, now=None):
-    now = now or datetime.now(timezone.utc)
+def validate_artifact(artifact, now=SYSTEM_CLOCK):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     retrieved = _time(artifact['retrieved_at'])
     if retrieved > now.astimezone(timezone.utc):
         raise ValueError('Future retrieval')
@@ -255,18 +275,11 @@ def validate_artifact(artifact, now=None):
                 or not value['title'] or not value['title_complete']):
             raise ValueError('ECB cached value changed')
     points = statcan['observations']
-    if not isinstance(points, list) or not points or points[-1]['period'] != statcan['period']:
+    if not isinstance(points, list) or len(points) != STATCAN_MONTHS or points[-1]['period'] != statcan['period']:
         raise ValueError('StatCan observations missing')
     previous = None
     for point in points:
         period = _day(point['period'])
-        if previous and period <= previous or period > retrieved.date():
-            raise ValueError('StatCan cached chronology changed')
-        if type(point['value']) not in (int, float) or not math.isfinite(point['value']):
-            raise ValueError('StatCan cached value invalid')
-        source_time = datetime.fromisoformat(point['release_time_source_local'])
-        if (source_time.tzinfo is not None or source_time.date() < period
-                or source_time.replace(tzinfo=timezone(-timedelta(hours=5))) > retrieved):
-            raise ValueError('Future StatCan cached source time')
+        _statcan_point(period, point['value'], point['release_time_source_local'], previous, retrieved)
         previous = period
     return artifact

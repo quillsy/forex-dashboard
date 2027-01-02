@@ -1,4 +1,5 @@
 """Read-only display of qualified, dated research artifacts; no CORE imports."""
+from research_clock import SYSTEM_CLOCK, instant, stamp, status_attempt
 import json
 import math
 import re
@@ -7,6 +8,21 @@ from pathlib import Path
 
 SOURCE_URL = 'https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBPOL/1.0/D.NZ'
 RESEARCH_WARNING_DAYS = 14
+
+
+class ContextGap(ValueError):
+    """A known display restriction with a fixed, public explanation."""
+    def __init__(self, reason, explanation):
+        super().__init__(reason)
+        self.explanation = explanation
+
+
+def finished_read(started, finished):
+    """Archive verification takes time. Fail closed if its clock goes backwards."""
+    finished = instant(finished)
+    if finished < started:
+        raise ValueError('Research clock moved backwards during archive verification')
+    return finished
 
 
 def render_archive_summary(st, directory, source_id):
@@ -20,12 +36,15 @@ def render_archive_summary(st, directory, source_id):
     try:
         status_path = directory / status_name
         status = read_archive_status(status_path)
-        if status.get('archive_event_count', 0) and status.get('archive_head') is None:
-            raise ValueError('Recorded history is missing its anchor')
+        count = status.get('archive_event_count', 0)
+        if type(count) is not int or count < 0 or count and status.get('archive_head') is None:
+            raise ValueError('Recorded history has an invalid count or anchor')
         if status.get('error_code') == 'RESEARCH_ARCHIVE_INVALID':
             st.warning('Research-Historie: Integritäts- oder Schreibfehler. Der letzte Abruf wurde nicht als neuer verlässlicher Datenstand übernommen.')
         result = inspect_vintage(directory / (source_id + '_vintages.json'),
                                  source_id, anchor=status.get('archive_head'))
+        if 'archive_event_count' in status and count != result['event_count']:
+            raise ValueError('Research history count does not match the saved status')
         confirmed = validate_archive_confirmation(status, result)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('Research-Historie nicht verlässlich lesbar. Frühere Informationsstände können derzeit nicht bestätigt werden.')
@@ -54,16 +73,13 @@ def _value(value):
     return value
 
 
-def validate_research_artifact(data, *, now=None):
+def validate_research_artifact(data, *, now=SYSTEM_CLOCK):
     """Validate identity and chronology, returning only explicit display fields.
 
     The artifact is provenance metadata, not a new verification of the provider's
     current rate. Cached age/status fields deliberately do not determine display.
     """
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError('Current time must have a timezone')
-    now = now.astimezone(timezone.utc)
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     expected = {
         'schema': 'bis-nz-policy-research-v1', 'mode': 'research_only',
         'currency': 'NZD', 'series': 'BIS:WS_CBPOL(1.0):D.NZ',
@@ -80,10 +96,7 @@ def validate_research_artifact(data, *, now=None):
             raise ValueError('Unreviewed publication/effective metadata')
     if not re.fullmatch(r'[0-9a-f]{64}', str(data.get('payload_sha256', ''))):
         raise ValueError('Missing payload fingerprint')
-    retrieved = datetime.fromisoformat(data['retrieved_at'])
-    if retrieved.tzinfo is None or retrieved.utcoffset() is None:
-        raise ValueError('Retrieval time must have a timezone')
-    retrieved = retrieved.astimezone(timezone.utc)
+    retrieved = stamp(data['retrieved_at'])
     if retrieved > now:
         raise ValueError('Future retrieval')
     observed = _date(data['observation_date'])
@@ -113,10 +126,16 @@ def validate_research_artifact(data, *, now=None):
     }
 
 
-def load_research_artifact(artifact_path, *, now=None):
-    with Path(artifact_path).open(encoding='utf-8') as handle:
-        data = json.load(handle)
-    return validate_research_artifact(data, now=now)
+def load_research_artifact(artifact_path, *, now=SYSTEM_CLOCK):
+    from collect_research import read_archive_status
+    from research_vintages import check_display_receipt
+    checked = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
+    data = read_archive_status(artifact_path)
+    if not data:
+        raise ContextGap('Missing BIS observation', 'Für den NZD-Leitzins fehlt der gespeicherte BIS-Datenstand.')
+    result = validate_research_artifact(data, now=checked)
+    check_display_receipt(artifact_path, 'bis_nz_policy', data, checked)
+    return result
 
 
 def _render_collection_status(st, artifact_path):
@@ -126,20 +145,40 @@ def _render_collection_status(st, artifact_path):
         st.caption('Research-Abrufstatus: kein Laufnachweis vorhanden.')
         return
     try:
-        status = json.loads(path.read_text(encoding='utf-8'))
+        from collect_research import read_archive_status
+        status = read_archive_status(path)
         if (not isinstance(status, dict) or status.get('schema') != 'bis-research-collection-v1'
                 or status.get('mode') != 'research_only' or status.get('core_eligible') is not False
                 or status.get('status') not in ('success', 'failed', 'attempt_started')):
             raise ValueError('Invalid status')
-        attempt = datetime.fromisoformat(status['last_attempt_at'])
-        if attempt.tzinfo is None or attempt.utcoffset() is None or attempt > datetime.now(timezone.utc):
-            raise ValueError('Invalid attempt timestamp')
-    except (OSError, ValueError, TypeError, KeyError):
+        from datetime import timedelta
+        attempt = status_attempt(status, datetime.now(timezone.utc), timedelta(days=1))
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('Research-Abrufstatus ungültig; letzte Aktualisierung nicht bestätigt.')
         return
     st.caption('Letzter Research-Abrufversuch: ' + attempt.astimezone(timezone.utc).isoformat())
     if status['status'] == 'failed':
-        st.warning('Letzter Research-Abruf fehlgeschlagen. Ein eventuell angezeigter Wert stammt aus einem früheren Abruf; seine Aktualität wurde dadurch nicht bestätigt.')
+        reason = status.get('error_code')
+        if reason == 'BIS_REQUEST_FAILED':
+            from bis_research import OUTCOME_LABELS
+            message = 'Die Anfrage an die BIS ist fehlgeschlagen.'
+            code = status.get('request_outcome')
+            if isinstance(code, str) and code in OUTCOME_LABELS:
+                message += ' ' + OUTCOME_LABELS[code] + '.'
+            if code in ('HTTP_429', 'HTTP_503') and 'retry_after_at' in status:
+                try:
+                    retry = stamp(status['retry_after_at'])
+                    if retry > attempt + timedelta(days=1) and retry > datetime.now(timezone.utc):
+                        message += f' Neuer Abruf frühestens am {retry:%d.%m.%Y um %H:%M:%S UTC}.'
+                except (ValueError, TypeError, OverflowError):
+                    message += ' Wartefrist der Quelle unbestätigt.'
+        elif reason == 'BIS_RESPONSE_INVALID':
+            message = 'Die BIS-Antwort hat die Datenprüfung nicht bestanden.'
+        elif reason == 'RESEARCH_ARCHIVE_INVALID':
+            message = 'Die Prüfung oder Speicherung des BIS-Archivs ist fehlgeschlagen.'
+        else:
+            message = 'Letzter Research-Abruf fehlgeschlagen.'
+        st.warning(message + ' Angezeigte Werte stammen aus einem früheren Abruf.')
     elif status['status'] == 'attempt_started':
         st.warning('Für den letzten Research-Abrufversuch liegt kein Abschlussnachweis vor. Angezeigte Werte sind nicht durch diesen Versuch aktualisiert.')
     else:
@@ -153,15 +192,21 @@ def render_research_panel(st, artifact_path):
     st.info('Getrennte Forschung: Diese Daten erhöhen weder die CORE-Abdeckung noch die Signal-Freigabe. Eine Verbesserung der Signalqualität ist nicht belegt.')
     try:
         data = load_research_artifact(artifact_path)
+    except ContextGap as gap:
+        st.warning(gap.explanation)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('Keine gültige BIS-Research-Beobachtung verfügbar. Fehlende oder widersprüchliche Nachweise werden ohne Zahlenwert angezeigt.')
     else:
         st.markdown('**NZD · datierte BIS-Beobachtung des Official Cash Rate**')
-        st.metric('Historischer Beobachtungswert (% pro Jahr)', f"{data['value']:.2f} %")
+        rate = 0 if data['value'] == 0 else data['value']
+        shown = f"{rate:.2f}"
+        if float(shown) != rate:
+            shown = str(rate)
+        st.metric('Historischer Beobachtungswert (% pro Jahr)', f"{shown} %")
         st.write(f"Beobachtungsdatum: {data['observation_date']} · Alter beim Lesen: {data['observation_age_days']} Tage")
         st.write(f"Abgerufen: {data['retrieved_at']} · Abruf liegt {data['retrieval_age_hours']:.1f} Stunden zurück")
         if data['retrieval_age_hours'] > 24:
-            st.warning('Der tägliche Research-Abruf ist überfällig. Dieser gespeicherte Wert wurde seit mehr als 24 Stunden nicht erfolgreich erneut abgerufen.')
+            st.warning('Der letzte erfolgreiche BIS-Abruf liegt mehr als 24 Stunden zurück.')
         st.write('Veröffentlichungszeit: unbekannt · Wirksamkeitsdatum: unbekannt · Nächste Veröffentlichung: unbekannt')
         st.caption('BIS verteilt diese Reihe wöchentlich; tägliche Beobachtungen belegen keine stündliche Aktualität. Der Abrufzeitpunkt ist kein Veröffentlichungszeitpunkt. Dies ist keine Bestätigung des aktuell gültigen RBNZ-Leitzinses.')
         if data['stale']:

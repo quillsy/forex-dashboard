@@ -171,6 +171,20 @@ class NicheContextTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_context(temp, now=NOW)
 
+    def test_status_count_must_match_anchor_before_restart(self):
+        with tempfile.TemporaryDirectory() as temp:
+            status = collect(temp, now=NOW, session=Session())
+            path = Path(temp, STATUS_NAME)
+            for count in (True, None, 0, 2, -1):
+                with self.subTest(count=count):
+                    saved = json.dumps(dict(status, archive_event_count=count))
+                    path.write_text(saved)
+                    client = Session()
+                    result = collect(temp, now=NOW + timedelta(days=1), session=client)
+                    self.assertEqual(result['error_code'], 'NICHE_ARCHIVE_INVALID')
+                    self.assertEqual(client.calls, [])
+                    self.assertEqual(path.read_text(), saved)
+
     def test_recovers_valid_journal_tail_after_interrupted_status_write(self):
         with tempfile.TemporaryDirectory() as temp:
             first = collect(temp, now=NOW, session=Session())
@@ -184,10 +198,17 @@ class NicheContextTests(unittest.TestCase):
             status_path.write_text(json.dumps(status))
             with self.assertRaises(ValueError):
                 load_context(temp, now=later)
-            recovery = collect(temp, now=later + timedelta(minutes=1), session=Session())
+            client = Session()
+            recovery = collect(temp, now=later + timedelta(minutes=1), session=client)
             self.assertEqual(recovery['status'], 'success')
-            self.assertEqual(recovery['archive_event_count'], 3)
-            self.assertEqual(load_context(temp, now=later + timedelta(minutes=1))[1], 3)
+            self.assertEqual(recovery['collection_action'], 'recovered')
+            self.assertEqual(recovery['archive_event_count'], 2)
+            self.assertEqual(load_context(temp, now=later + timedelta(minutes=1))[1], 2)
+            self.assertEqual(recovery['last_attempt_at'], later.isoformat())
+            self.assertEqual(client.calls, [])
+            due = collect(temp, now=later + timedelta(days=1), session=client)
+            self.assertEqual(due['archive_event_count'], 3)
+            self.assertEqual(len(client.calls), 3)
 
 
 SECRET = 'DO_NOT_PUBLISH_TOKEN_OR_PROVIDER_BODY'

@@ -11,6 +11,36 @@ def _display_time(value):
     return datetime.fromisoformat(value).astimezone(timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
 
 
+def _coverage_note(summary):
+    recorded, complete = summary["recorded_groups"], summary["standardized_groups"]
+    if not recorded:
+        return f"Kein Erstwert in den letzten {WINDOW_DAYS} Tagen dokumentiert."
+    notes = [f"{complete} von {recorded} Veröffentlichungsgruppen standardisierbar."]
+    if recorded < MIN_GROUPS:
+        notes.append(f"Mindestens {MIN_GROUPS} Gruppen erforderlich.")
+    if complete < recorded:
+        notes.append("Für jede Gruppe braucht es genügend frühere Prognosefehler mit Streuung.")
+    return " ".join(notes)
+
+
+def _display_number(value, digits, *, signed=False):
+    """Keep a genuine zero distinct from a small nonzero error or index."""
+    sign = "+" if signed else ""
+    if value == 0:
+        value = abs(value)
+    if value and abs(value) < 0.5 * 10 ** -digits:
+        return format(value, sign + ".3g")
+    return format(value, f"{sign}.{digits}f")
+
+
+def _standardized(row):
+    if row["z"] is not None:
+        return _display_number(row["z"], 2, signed=True) + " σ"
+    if row["baseline_count"] < MIN_BASELINE:
+        return f"{row['baseline_count']} von {MIN_BASELINE} nötigen Vorwerten"
+    return "Keine Streuung der früheren Prognosefehler"
+
+
 def _show_error(st):
     st.error("Eintrag nicht übernommen. Prüfen Sie vollständige Werte, Bezugsperiode, Zeitzone, "
              "Quellen und die Reihenfolge der Erfassung. Bestehende Einträge bleiben unverändert.")
@@ -61,9 +91,15 @@ def _capture_actual(st, path, document):
         return
     with st.expander("Erstveröffentlichung oder Revision dokumentieren"):
         by_id = {r["id"]: r for r in rows}
+        frequencies = {"monthly": "monatlich", "quarterly": "vierteljährlich",
+                       "rolling_3_months": "gleitende drei Monate"}
+
         def label(key):
             r = by_id[key]
-            return f"{r['currency']} · {r['series_definition']} · {r['period_start']} – {r['period_end']} · {r['poll']}"
+            return (f"{r['currency']} · {INDICATORS[r['indicator']][0]} · {r['adjustment']} · "
+                    f"{frequencies[r['frequency']]} · {r['period_start']} – {r['period_end']} · "
+                    f"{r['series_definition']} · {r['poll']}")
+
         with st.form("surprise_actual_form"):
             key = st.selectbox("Eingefrorene Erwartung", tuple(by_id), format_func=label, key="surprise_release_id")
             kind = st.selectbox("Fassung", ("first_release", "revision"),
@@ -128,9 +164,10 @@ def render_surprise_research(st, directory, operator_authorized=False, private_o
     currency = st.selectbox("Surprise-Währung", CURRENCIES, key="surprise_view_ccy")
     for column, summary in zip(st.columns(3), [s for s in result["summaries"] if s["currency"] == currency]):
         value = summary["value"]
-        column.metric(summary["category"], "N/A" if value is None else f"{value:+.2f} σ")
-        column.caption(f"{summary['standardized_groups']}/{summary['recorded_groups']} erfasste Releasegruppen standardisierbar")
-        column.caption("Letzter dokumentierter Release: " + (_display_time(summary["last_published_at"]) if summary["last_published_at"] else "keiner im Fenster"))
+        column.metric(summary["category"], "N/A" if value is None else _display_number(value, 2, signed=True) + " σ")
+        column.caption(_coverage_note(summary))
+        if summary["last_published_at"]:
+            column.caption("Letzter dokumentierter Erstwert am " + _display_time(summary["last_published_at"]))
     st.caption("Berechnet am " + _display_time(result["as_of"]))
     st.caption("Die Abdeckung bezieht sich nur auf dieses Journal, nicht auf alle Marktveröffentlichungen. "
                "Positive Inflation heißt höher als erwartet; das ist keine bullische Währungsbewertung.")
@@ -138,8 +175,9 @@ def render_surprise_research(st, directory, operator_authorized=False, private_o
     if rows:
         table = [{"Kennzahl": INDICATORS[r["indicator"]][0], "Reihe": r["series_definition"], "Periode": f"{r['period_start']} – {r['period_end']}",
                   "Einheit": INDICATORS[r["indicator"]][2], "Bereinigung": r["adjustment"],
-                  "Konsens": f"{r['consensus']:.4f}", "Erstwert": f"{r['actual']:.4f}", "Abweichung": f"{r['raw']:+.4f}",
-                  "Standardisiert": "N/A" if r["z"] is None else f"{r['z']:+.2f} σ",
+                  "Konsens": _display_number(r["consensus"], 4), "Erstwert": _display_number(r["actual"], 4),
+                  "Abweichung": _display_number(r["raw"], 4, signed=True),
+                  "Standardisiert": _standardized(r),
                   "Frühere Fehler": r["baseline_count"], "Revisionen": r["revision_count"],
                   "Konsens erfasst": r["captured_at"], "Veröffentlicht": r["published_at"],
                   "Istwert erfasst": r["recorded_at"], "Konsensquelle": r["consensus_url"],
@@ -153,7 +191,8 @@ def render_surprise_research(st, directory, operator_authorized=False, private_o
             import plotly.graph_objects as go
             figure = go.Figure(go.Bar(x=[r["published_at"] for r in scored], y=[r["z"] for r in scored],
                                      text=[INDICATORS[r["indicator"]][0] for r in scored], marker_color="#a4a8ae",
-                                     hovertemplate="%{text}<br>%{y:.2f} σ<extra></extra>"))
+                                     customdata=[_standardized(r) for r in scored],
+                                     hovertemplate="%{text}<br>%{customdata}<extra></extra>"))
             figure.update_layout(title="Standardisierte Einzelveröffentlichungen", xaxis_title="Veröffentlichung",
                                  yaxis_title="Überraschung (σ)", height=320, dragmode=False)
             figure.update_xaxes(type="date", tickangle=0, tickformat="%d.%m.%Y")

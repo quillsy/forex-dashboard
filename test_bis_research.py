@@ -19,8 +19,10 @@ class TestBIS(unittest.TestCase):
         for d in ('2026-09-13','1998-01-01','not-a-date'):
             with self.subTest(d=d),self.assertRaises(ValueError):parse_csv(payload([ROW|{'TIME_PERIOD':d}]),retrieved_at=NOW)
     def test_bad_values(self):
-        for v in ('NaN','inf','garbage','1000'):
+        for v in ('NaN','inf','garbage','1000','1_0','1e-500','-1e-500','100.0000000000000001','２.５'):
             with self.subTest(v=v),self.assertRaises(ValueError):parse_csv(payload([ROW|{'OBS_VALUE':v}]),retrieved_at=NOW)
+        for v in ('0','0.000','-0.01','2.50','+1.5e0'):
+            self.assertEqual(parse_csv(payload([ROW|{'OBS_VALUE':v}]),retrieved_at=NOW)['value'],float(v))
     def test_missing_not_filled(self):
         r=parse_csv(payload([ROW,ROW|{'TIME_PERIOD':'2026-09-11','OBS_VALUE':'NaN','OBS_STATUS':'M'}]),retrieved_at=NOW)
         self.assertEqual(r['observation_date'],'2026-09-10');self.assertEqual(len(r['observations']),1)

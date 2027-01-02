@@ -392,3 +392,14 @@ letter-prefixed codes when their market names, report dates and column
 counts agree. An unknown prefix or conflicting label blocks the file.
 The seven FX market codes are unchanged. Metadata from the comparison
 dataset never supplies positions or replaces a missing weekly report.
+
+On 2 January 2027 the [CFTC 2026 Legacy Futures Only annual archive](https://www.cftc.gov/files/dea/history/deacot2026.zip)
+supplied the seven missing noncommercial long and short position pairs for
+21 December. The archive was received at 14:27 UTC. All 364 overlapping
+observations for the seven markets in 2026 matched the existing history.
+An independent file from the CFTC reporting database agreed on all 224
+overlapping pairs, including the seven restored rows. The reporting database
+was used only to check the archive. The latest weekly report, its timestamps
+and its checksum remain unchanged. The rolling limit of 156 observations
+per contract still applies. These restored comparisons became available
+here on 2 January and must not be used as if observed earlier.

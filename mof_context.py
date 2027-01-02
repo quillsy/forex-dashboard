@@ -1,4 +1,5 @@
 """Japanese MoF weekly securities-flow context, separate from CORE."""
+from research_clock import SYSTEM_CLOCK, instant, stamp
 import csv
 import hashlib
 import io
@@ -28,12 +29,7 @@ MEASURE_HEADERS = [''] + (['Acquisition', 'Disposition', 'Net',
 
 
 def _time(value):
-    if not isinstance(value, str):
-        raise ValueError('Invalid timestamp')
-    result = datetime.fromisoformat(value)
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError('Naive timestamp')
-    return result.astimezone(timezone.utc)
+    return stamp(value)
 
 
 def _week(period):
@@ -141,8 +137,8 @@ def parse_mof(content, observed_at):
             'observations': observations}
 
 
-def validate_artifact(artifact, *, now=None):
-    now = now or datetime.now(timezone.utc)
+def validate_artifact(artifact, *, now=SYSTEM_CLOCK):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     if (not isinstance(artifact, dict) or set(artifact) !=
             {'schema', 'mode', 'core_eligible', 'signal', 'source_url', 'source_title',
              'unit', 'source_sha256', 'source_update_date', 'first_observed_at',
@@ -179,10 +175,10 @@ def validate_artifact(artifact, *, now=None):
     return artifact
 
 
-def fetch(session=None, *, now=None):
+def fetch(session=None, *, now=SYSTEM_CLOCK):
     """Fetch once without replacing a primary exception with a cleanup failure."""
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     session = session or requests.Session()
-    now = now or datetime.now(timezone.utc)
     response = session.get(SOURCE_URL, timeout=(10, 30), stream=True,
                            allow_redirects=False,
                            headers={'User-Agent': 'G8-FX-Research/1.0 (public MoF weekly CSV; once daily)'})

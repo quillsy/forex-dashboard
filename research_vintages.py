@@ -3,6 +3,7 @@
 Hash chains detect accidental changes against saved anchors, not coordinated
 rewrites of every journal and anchor. Git history is an independent audit trail.
 """
+from research_clock import instant, stamp
 import hashlib
 import json
 import math
@@ -10,6 +11,7 @@ import os
 import re
 import tempfile
 from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from research_panel import validate_research_artifact
@@ -48,15 +50,18 @@ def _now():
 
 
 def _timestamp(value):
-    if isinstance(value, datetime):
-        result = value
-    elif isinstance(value, str):
-        result = datetime.fromisoformat(value)
-    else:
-        raise ValueError('Invalid timestamp')
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError('Naive timestamp')
-    return result.astimezone(timezone.utc)
+    return instant(value) if isinstance(value, datetime) else stamp(value)
+
+
+def research_float(raw):
+    """Reject overflows, underflows and lossy round trips in saved observations."""
+    try:
+        value = float(raw)
+        if math.isfinite(value) and Decimal(str(value)) == Decimal(raw):
+            return value
+    except (ValueError, OverflowError, InvalidOperation):
+        pass
+    raise ValueError('Unrepresentable research number')
 
 
 def _keys(value, fields):
@@ -218,7 +223,7 @@ def _confirmed_times(journal):
     proof = journal['latest_confirmation']
     _keys(proof, {'event_hash', 'request_started_at', 'observed_at', 'checksum'})
     requested, confirmed = _timestamp(proof['request_started_at']), _timestamp(proof['observed_at'])
-    if (requested < start or confirmed < seen or requested > confirmed or confirmed > _now()
+    if (requested < start or confirmed < seen or requested > confirmed or confirmed > instant(_now())
             or proof != _confirmation(last, requested, confirmed)):
         raise ValueError('Invalid latest confirmation')
     return requested, confirmed
@@ -231,7 +236,7 @@ def _read(path, source_id, anchor):
     except FileNotFoundError:
         _validate_anchor(anchor, [])
         return None
-    journal = json.loads(raw, object_pairs_hook=_object,
+    journal = json.loads(raw, object_pairs_hook=_object, parse_float=research_float,
                          parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Nonfinite JSON constant')))
     if not isinstance(journal, dict):
         raise ValueError('Invalid archive envelope')
@@ -244,7 +249,7 @@ def _read(path, source_id, anchor):
     if not isinstance(events, list) or not events:
         raise ValueError('Existing journal cannot be empty')
     previous_hash, previous_observed, previous_request, previous_state = None, None, None, None
-    now = _now()
+    now = instant(_now())
     for sequence, event in enumerate(events, 1):
         _keys(event, EVENT_FIELDS)
         if type(event['sequence']) is not int or event['sequence'] != sequence or event['previous_event_hash'] != previous_hash:
@@ -273,6 +278,28 @@ def _read(path, source_id, anchor):
     _validate_anchor(anchor, events)
     _confirmed_times(journal)
     return journal
+
+
+def check_display_receipt(artifact_path, source_id, artifact, now):
+    """Match the displayed state to its observed receipt, including unchanged checks."""
+    from collect_research import read_archive_status
+    current = instant(now)
+    root = Path(artifact_path).parent
+    status_name = 'status.json' if source_id == 'bis_nz_policy' else 'ec_industry_status.json'
+    status = read_archive_status(root / status_name)
+    journal = _read(root / (source_id + '_vintages.json'), source_id, status.get('archive_head'))
+    if journal is None:
+        # Standalone pre-journal artifacts have no receipt claim to verify.
+        if status.get('archive_event_count') or 'archive_confirmed_at' in status:
+            raise ValueError('Missing research archive')
+        return
+    requested, confirmed = _confirmed_times(journal)
+    if confirmed > current or requested != stamp(artifact['retrieved_at']):
+        raise ValueError('Research receipt unavailable')
+    if 'archive_confirmed_at' in status and stamp(status['archive_confirmed_at']) != confirmed:
+        raise ValueError('Unconfirmed research receipt')
+    if _digest(_snapshot(source_id, artifact, confirmed)) != journal['events'][-1]['state_sha256']:
+        raise ValueError('Displayed state differs from the confirmed state')
 
 
 def inspect_vintage(path, source_id, anchor=None):
@@ -310,7 +337,7 @@ def append_vintage(path, source_id, artifact, observed_at, anchor=None):
     path = _path(path, source_id)
     journal = _read(path, source_id, anchor)
     observed_at = _timestamp(observed_at)
-    if observed_at > _now():
+    if observed_at > instant(_now()):
         raise ValueError('Future observation timestamp')
     request_started = _timestamp(artifact['retrieved_at'])
     if request_started > observed_at:

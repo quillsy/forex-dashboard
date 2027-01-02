@@ -1,4 +1,5 @@
 """Independent, once-daily research collection; never imports CORE or app code."""
+from research_clock import SYSTEM_CLOCK, instant, stamp, status_attempt
 import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -8,8 +9,8 @@ from pathlib import Path
 import tempfile
 
 import requests
-from research_vintages import inspect_vintage, append_vintage
-from bis_research import fetch
+from research_vintages import inspect_vintage, append_vintage, research_float
+from bis_research import fetch, request_outcome, retry_deadline
 
 DATA_NAME = 'bis_nz_policy.json'
 SOURCE_ID = 'bis_nz_policy'
@@ -53,7 +54,7 @@ def read_archive_status(path):
         raw = Path(path).read_text(encoding='utf-8')
     except FileNotFoundError:
         return {}
-    value = json.loads(raw, object_pairs_hook=unique_object,
+    value = json.loads(raw, object_pairs_hook=unique_object, parse_float=research_float,
                        parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Invalid status constant')))
     if not isinstance(value, dict):
         raise ValueError('Invalid status envelope')
@@ -62,8 +63,7 @@ def read_archive_status(path):
 
 def timestamp(value):
     try:
-        result = datetime.fromisoformat(value)
-        return result.astimezone(timezone.utc) if result.tzinfo else None
+        return stamp(value)
     except (TypeError, ValueError):
         return None
 
@@ -79,6 +79,14 @@ def validate_archive_confirmation(status, head):
 
 def archive_guard(status, head, now, schema, interval):
     """Respect both the last attempt and the journal after partial recovery."""
+    from research_vintages import _now
+    now = instant(now)
+    if now > instant(_now()):
+        raise ValueError('Collection clock ahead of archive clock')
+    if status.get('schema') == schema and schema in ('bis-research-collection-v1', 'ec-industry-research-collection-v1'):
+        if 'next_attempt_at' not in status:
+            raise ValueError('Missing collection deadline')
+        status_attempt(status, now, interval)
     attempted = timestamp(status.get('last_attempt_at'))
     due = timestamp(status.get('next_attempt_at'))
     confirmed = validate_archive_confirmation(status, head)
@@ -91,6 +99,15 @@ def archive_guard(status, head, now, schema, interval):
             raise ValueError('Clock earlier than saved collector attempt')
     if confirmed and confirmed > now:
         raise ValueError('Clock earlier than saved confirmation')
+    if schema == 'bis-research-collection-v1' and 'retry_after_at' in status:
+        retry = timestamp(status['retry_after_at'])
+        if (status.get('schema') != schema or status.get('status') != 'failed'
+                or status.get('error_code') != 'BIS_REQUEST_FAILED'
+                or status.get('request_outcome') not in ('HTTP_429', 'HTTP_503')
+                or not retry or not due or retry <= due):
+            raise ValueError('Invalid BIS cooldown')
+        if now < retry:
+            return {**status, 'collection_action': 'not_due'}
     if status.get('schema') == schema and attempted and now < attempted + interval:
         if due == attempted + interval and (not requested or requested <= attempted):
             return {**status, 'collection_action': 'not_due'}
@@ -105,12 +122,12 @@ def archive_guard(status, head, now, schema, interval):
     return None
 
 
-def collect(output_dir, *, now=None, session=None, clock=None):
-    clock = clock or (lambda: datetime.now(timezone.utc))
-    now = now or clock()
-    if now.tzinfo is None:
-        raise ValueError('A timezone-aware collection time is required')
-    now = now.astimezone(timezone.utc)
+def collect(output_dir, *, now=SYSTEM_CLOCK, session=None, clock=None):
+    if clock is None:
+        clock = lambda: datetime.now(timezone.utc)
+    if not callable(clock):
+        raise ValueError('Invalid collection clock')
+    now = instant(clock() if now is SYSTEM_CLOCK else now)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / '.collection.lock').open('a') as lock:
@@ -121,6 +138,8 @@ def collect(output_dir, *, now=None, session=None, clock=None):
         status_path = output_dir / STATUS_NAME
         try:
             previous = read_archive_status(status_path)
+            if status_path.exists() and not previous:
+                raise ValueError('Empty collection status')
         except (OSError, ValueError, TypeError):
             # Preserve malformed bytes: overwriting could destroy a recoverable head.
             return {'status': 'failed', 'mode': 'research_only', 'core_eligible': False,
@@ -159,16 +178,28 @@ def collect(output_dir, *, now=None, session=None, clock=None):
         atomic_json(status_path, state)
         try:
             result = fetch(session=session, now=now)
-        except requests.RequestException:
-            state.update(status='failed', error_code='BIS_REQUEST_FAILED')
+        except requests.RequestException as error:
+            reason = request_outcome(error)
+            state.update(status='failed', error_code='BIS_REQUEST_FAILED', request_outcome=reason)
+            if reason in ('HTTP_429', 'HTTP_503'):
+                try:
+                    failed_at = instant(clock())
+                    if failed_at < now:
+                        raise ValueError('Invalid BIS receipt clock')
+                    retry = retry_deadline(error, failed_at)
+                    if retry and retry > now + timedelta(days=1):
+                        state['retry_after_at'] = retry.isoformat()
+                except (OSError, ValueError, TypeError, OverflowError):
+                    # Preserve the reservation. A failed clock cannot confirm
+                    # a requested wait or permit another network attempt.
+                    state['retry_after_at'] = None
         except (ValueError, KeyError, TypeError, OverflowError):
             state.update(status='failed', error_code='BIS_RESPONSE_INVALID')
         else:
             try:
                 # First availability is sampled only after successful fetch/validation.
-                observed_at = clock()
-                if (not isinstance(observed_at, datetime) or observed_at.tzinfo is None
-                        or observed_at < now):
+                observed_at = instant(clock())
+                if observed_at < now:
                     raise ValueError('Invalid post-fetch observation time')
                 head = append_vintage(archive_path, SOURCE_ID, result, observed_at, anchor=anchor)
             except (ValueError, OSError, TypeError, KeyError, OverflowError):

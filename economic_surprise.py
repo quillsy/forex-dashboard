@@ -8,9 +8,11 @@ import re
 import statistics
 import tempfile
 from datetime import date, datetime, timezone
+from decimal import Decimal, localcontext
 from pathlib import Path
 
 from publication_guard import safe_manual_field, safe_manual_reference
+from research_clock import instant, stamp
 
 SCHEMA = "economic-surprise-research-v1"
 CURRENCIES = ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD")
@@ -32,20 +34,17 @@ MAX_BYTES = 4_000_000
 
 
 def _time(value):
-    if not isinstance(value, str):
-        raise ValueError("SURPRISE_TIME_INVALID")
     try:
-        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp(value)
     except ValueError:
         raise ValueError("SURPRISE_TIME_INVALID") from None
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError("SURPRISE_TIME_INVALID")
-    return result.astimezone(timezone.utc)
 
 
 def _now(value=None):
-    value = value if value is not None else datetime.now(timezone.utc)
-    return _time(value.isoformat())
+    try:
+        return instant(value if value is not None else datetime.now(timezone.utc))
+    except ValueError:
+        raise ValueError("SURPRISE_TIME_INVALID") from None
 
 
 def _number(value):
@@ -215,6 +214,17 @@ def append_event(path, kind, data, *, authorized=False, now=None):
     return event["sha256"]
 
 
+def _forecast_error(row):
+    # Subtract at the recorded decimal precision. Binary subtraction can
+    # give distinct errors for 2.1 - 2.0 and 1.0 - 0.9 and create a false σ.
+    actual = Decimal(str(row["first_release"]["actual"]))
+    expected = Decimal(str(row["consensus"]))
+    with localcontext() as context:
+        context.prec = max(28, max(actual.adjusted(), expected.adjusted())
+                           - min(actual.as_tuple().exponent, expected.as_tuple().exponent) + 2)
+        return actual - expected
+
+
 def analyse(document, *, now=None):
     """Prospective errors only; future records cannot enter historical baselines."""
     checked = _now(now)
@@ -232,10 +242,18 @@ def analyse(document, *, now=None):
                 and _time(r["first_release"]["recorded_at"]) < publication
                 and _time(r["first_release"]["published_at"]) < publication]
         past.sort(key=lambda r: r["first_release"]["published_at"])
-        errors = [r["first_release"]["actual"] - r["consensus"] for r in past[-36:]]
-        scale = statistics.stdev(errors) if len(errors) >= MIN_BASELINE else None
-        raw = release["actual"] - row["consensus"]
-        z = None if scale is None or scale <= 0 else max(-3.0, min(3.0, raw / scale * INDICATORS[row["indicator"]][3]))
+        errors = [_forecast_error(r) for r in past[-36:]]
+        raw_decimal = _forecast_error(row)
+        raw = float(raw_decimal)
+        scale = z = None
+        if len(errors) >= MIN_BASELINE:
+            with localcontext() as context:
+                context.prec = 34
+                deviation = statistics.stdev(errors)
+                scale = float(deviation)
+                if scale > 0:
+                    signed = raw_decimal / deviation * INDICATORS[row["indicator"]][3]
+                    z = float(max(-3, min(3, signed)))
         output.append(dict(row, actual=release["actual"], published_at=release["published_at"],
                            recorded_at=release["recorded_at"], raw=raw, z=z, baseline_count=len(errors),
                            scale=scale, category=INDICATORS[row["indicator"]][1],

@@ -1,4 +1,5 @@
 """Once-daily, independent context collection with prospective revision history."""
+from research_clock import SYSTEM_CLOCK, instant, stamp, status_attempt
 import argparse
 import base64
 import binascii
@@ -84,8 +85,8 @@ def _atomic_csv(path, content):
             temporary.unlink(missing_ok=True)
 
 
-def _history(path, anchor, *, now=None, allow_tail=False):
-    now = now or datetime.now(timezone.utc)
+def _history(path, anchor, *, now=SYSTEM_CLOCK, allow_tail=False):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     if not path.exists():
         if anchor is not None:
             raise ValueError('Anchored history missing')
@@ -105,8 +106,8 @@ def _history(path, anchor, *, now=None, allow_tail=False):
                 or event.get('state_hash') != _digest(snapshot)):
             raise ValueError('Invalid history event')
         validate_artifact(snapshot, now=now)
-        observed = datetime.fromisoformat(event['first_observed_at'])
-        retrieved = datetime.fromisoformat(snapshot['retrieved_at'])
+        observed = stamp(event['first_observed_at'])
+        retrieved = stamp(snapshot['retrieved_at'])
         if (observed.tzinfo is None or observed > now or observed < retrieved
                 or previous_observed and observed <= previous_observed):
             raise ValueError('Invalid prospective chronology')
@@ -122,12 +123,9 @@ def _history(path, anchor, *, now=None, allow_tail=False):
     return events
 
 
-def collect(output_dir, *, now=None, session=None):
-    injected_clock = now is not None
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError('Naive collection clock')
-    now = now.astimezone(timezone.utc)
+def collect(output_dir, *, now=SYSTEM_CLOCK, session=None):
+    injected_clock = now is not SYSTEM_CLOCK
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.niche_context.lock').open('a') as lock:
@@ -138,28 +136,43 @@ def collect(output_dir, *, now=None, session=None):
         status_path = directory / STATUS_NAME
         try:
             previous_status = read_archive_status(status_path)
-            if previous_status and (previous_status.get('schema') != 'fx-niche-collection-v1'
+            if status_path.exists() and (previous_status.get('schema') != 'fx-niche-collection-v1'
                                     or previous_status.get('mode') != 'research_only'
                                     or previous_status.get('core_eligible') is not False
                                     or previous_status.get('signal') is not None):
                 raise ValueError('Invalid previous status')
             anchor = previous_status.get('archive_head')
             events = _history(directory / JOURNAL_NAME, anchor, now=now, allow_tail=True)
+            if previous_status:
+                count = previous_status.get('archive_event_count')
+                if (type(count) is not int or not 0 <= count <= len(events)
+                        or (events[count - 1]['event_hash'] if count else None) != anchor):
+                    raise ValueError('History count does not match the saved anchor')
             tail_found = bool(events and anchor != events[-1]['event_hash'])
             if events:
                 anchor = events[-1]['event_hash']
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             return {'status': 'failed', 'error_code': 'NICHE_ARCHIVE_INVALID'}
-        attempted = previous_status.get('last_attempt_at')
-        if attempted:
-            try:
-                last = datetime.fromisoformat(attempted)
-                if last.tzinfo is None or last > now:
-                    raise ValueError('Invalid collection clock')
-                if (not tail_found and last <= now < last + timedelta(days=1)):
-                    return {**previous_status, 'collection_action': 'not_due'}
-            except ValueError:
-                return {'status': 'failed', 'error_code': 'NICHE_STATUS_INVALID'}
+        try:
+            last = status_attempt(previous_status, now) if previous_status else None
+            if events:
+                snapshot = _unpack_snapshot(events[-1]['snapshot'])
+                archived = stamp(snapshot['retrieved_at'])
+                if tail_found and (last is None or archived >= last):
+                    # Recover the committed response locally. Do not fetch it twice.
+                    if (last == archived and previous_status.get('status') == 'success'
+                            and len(events) == previous_status.get('archive_event_count', -1) + 1):
+                        recovered = dict(previous_status, archive_head=anchor, archive_event_count=len(events))
+                        _atomic_csv(directory / ECB_CSV_NAME, snapshot['ecb_raw_csv'].encode('utf-8'))
+                        atomic_json(directory / DATA_NAME, snapshot)
+                        atomic_json(status_path, recovered)
+                        return {**recovered, 'collection_action': 'recovered'}
+                    if now < archived + timedelta(days=1):
+                        return {'status': 'skipped', 'collection_action': 'not_due'}
+            if last is not None and now < last + timedelta(days=1):
+                return {**previous_status, 'collection_action': 'not_due'}
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            return {'status': 'failed', 'error_code': 'NICHE_STATUS_INVALID'}
         state = {'schema': 'fx-niche-collection-v1', 'mode': 'research_only',
                  'core_eligible': False, 'signal': None, 'status': 'attempt_started',
                  'last_attempt_at': now.isoformat(),
@@ -179,11 +192,13 @@ def collect(output_dir, *, now=None, session=None):
                          **_failure_diagnostics(diagnostics))
         else:
             try:
+                observed = now if injected_clock else instant(datetime.now(timezone.utc))
+                if observed < now or (events and observed <= stamp(events[-1]['first_observed_at'])):
+                    raise ValueError('Invalid post-fetch clock')
                 state_hash = _digest(artifact)
                 if not events or events[-1]['state_hash'] != state_hash:
                     event = {'sequence': len(events) + 1, 'previous_hash': anchor,
-                             'first_observed_at': (now if injected_clock else max(
-                                 now, datetime.now(timezone.utc))).isoformat(),
+                             'first_observed_at': observed.isoformat(),
                              'published_at': None, 'mode': 'research_only',
                              'core_eligible': False, 'signal': None,
                              'state_hash': state_hash, 'snapshot': _pack_snapshot(artifact)}

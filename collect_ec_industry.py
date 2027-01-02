@@ -1,4 +1,5 @@
 """Independent hourly EC industry research collection; never grants CORE eligibility."""
+from research_clock import SYSTEM_CLOCK, instant
 import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -17,12 +18,12 @@ STATUS_NAME = 'ec_industry_status.json'
 LOCK_NAME = '.ec_industry_collection.lock'
 
 
-def collect(output_dir, *, now=None, session=None, clock=None):
-    clock = clock or (lambda: datetime.now(timezone.utc))
-    now = now or clock()
-    if now.tzinfo is None:
-        raise ValueError('A timezone-aware collection time is required')
-    now = now.astimezone(timezone.utc)
+def collect(output_dir, *, now=SYSTEM_CLOCK, session=None, clock=None):
+    if clock is None:
+        clock = lambda: datetime.now(timezone.utc)
+    if not callable(clock):
+        raise ValueError('Invalid collection clock')
+    now = instant(clock() if now is SYSTEM_CLOCK else now)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     with (output_dir / LOCK_NAME).open('a') as lock:
@@ -33,6 +34,8 @@ def collect(output_dir, *, now=None, session=None, clock=None):
         status_path = output_dir / STATUS_NAME
         try:
             previous = read_archive_status(status_path)
+            if status_path.exists() and not previous:
+                raise ValueError('Empty collection status')
         except (OSError, ValueError, TypeError):
             # Preserve malformed bytes: overwriting could destroy a recoverable head.
             return {'status': 'failed', 'mode': 'research_only', 'core_eligible': False,
@@ -83,9 +86,8 @@ def collect(output_dir, *, now=None, session=None, clock=None):
         else:
             try:
                 # First availability is sampled only after successful fetch/validation.
-                observed_at = clock()
-                if (not isinstance(observed_at, datetime) or observed_at.tzinfo is None
-                        or observed_at < now):
+                observed_at = instant(clock())
+                if observed_at < now:
                     raise ValueError('Invalid post-fetch observation time')
                 head = append_vintage(archive_path, SOURCE_ID, result, observed_at, anchor=anchor)
             except (ValueError, OSError, TypeError, KeyError, OverflowError):

@@ -2,6 +2,7 @@
 
 Separate research collection/display; no CORE dependencies or signal computation.
 """
+from research_clock import SYSTEM_CLOCK, instant, stamp, status_attempt
 import calendar
 import hashlib
 import json
@@ -40,13 +41,7 @@ def _timestamp(value):
     if not isinstance(value, str):
         raise ValueError('Timestamp must be text')
     # Eurostat uses +0200; Python 3.10 requires +02:00. Preserve the offset.
-    if value.endswith('Z'):
-        value = value[:-1] + '+00:00'
-    value = re.sub(r'([+-][0-9]{2})([0-9]{2})$', r'\1:\2', value)
-    result = datetime.fromisoformat(value)
-    if result.tzinfo is None or result.utcoffset() is None:
-        raise ValueError('Timestamp must have a timezone')
-    return result.astimezone(timezone.utc)
+    return stamp(re.sub(r'([+-][0-9]{2})([0-9]{2})$', r'\1:\2', value))
 
 
 def _month(value):
@@ -64,14 +59,13 @@ def _indexed_values(mapping, count, label):
     return mapping
 
 
-def parse_response(response, *, retrieved_at, now=None):
+def parse_response(response, *, retrieved_at, now=SYSTEM_CLOCK):
     """Validate one exact EA21 series. Missing cells remain None.
 
     Age is explicitly reference-month age, never time since publication.
     """
-    retrieved_at = _timestamp(retrieved_at.isoformat() if isinstance(retrieved_at, datetime) else retrieved_at)
-    now = now or datetime.now(timezone.utc)
-    now = _timestamp(now.isoformat() if isinstance(now, datetime) else now)
+    retrieved_at = instant(retrieved_at) if isinstance(retrieved_at, datetime) else _timestamp(retrieved_at)
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     if retrieved_at > now:
         raise ValueError('Future retrieval')
     if (not isinstance(response, dict) or response.get('version') != '2.0'
@@ -143,7 +137,7 @@ def parse_response(response, *, retrieved_at, now=None):
     )
 
 
-def parse_json(text, *, retrieved_at, now=None):
+def parse_json(text, *, retrieved_at, now=SYSTEM_CLOCK):
     response = json.loads(text, object_pairs_hook=_unique_object,
                           parse_constant=lambda value: (_ for _ in ()).throw(ValueError('Nonfinite JSON constant')))
     result = parse_response(response, retrieved_at=retrieved_at, now=now)
@@ -161,8 +155,8 @@ def _snapshot(response):
     }
 
 
-def fetch(*, session=None, now=None):
-    now = now or datetime.now(timezone.utc)
+def fetch(*, session=None, now=SYSTEM_CLOCK):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     session = session or requests.Session()
     response = session.get(ENDPOINT, params=PARAMS, timeout=40, allow_redirects=False)
     response.raise_for_status()
@@ -174,8 +168,8 @@ def fetch(*, session=None, now=None):
     return result
 
 
-def validate_artifact(data, *, now=None):
-    now = now or datetime.now(timezone.utc)
+def validate_artifact(data, *, now=SYSTEM_CLOCK):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     if (not isinstance(data, dict) or data.get('schema') != 'ec-industry-ea21-research-v1'
             or data.get('mode') != 'research_only' or data.get('core_eligible') is not False
             or 'signal' not in data or data['signal'] is not None
@@ -191,7 +185,7 @@ def validate_artifact(data, *, now=None):
     # A JSON boolean equals 0/1 numerically; validate duplicated top-level value too.
     if data['value'] is not None and type(data['value']) not in (int, float):
         raise ValueError('Invalid artifact value')
-    moment = _timestamp(now.isoformat() if isinstance(now, datetime) else now)
+    moment = now
     result['retrieval_age_hours'] = (moment - _timestamp(data['retrieved_at'])).total_seconds()/3600
     period = result['reference_period']
     if period is None or result['latest_indexed_period_missing']:
@@ -217,18 +211,21 @@ def validate_artifact(data, *, now=None):
 
 def _render_status(st, path):
     try:
-        status = json.loads(Path(path).with_name('ec_industry_status.json').read_text(encoding='utf-8'))
+        from collect_research import read_archive_status
+        status_path = Path(path).with_name('ec_industry_status.json')
+        if not status_path.exists():
+            raise FileNotFoundError
+        status = read_archive_status(status_path)
         if (not isinstance(status, dict) or status.get('schema') != 'ec-industry-research-collection-v1'
                 or status.get('mode') != 'research_only' or status.get('core_eligible') is not False
                 or status.get('status') not in ('success', 'failed', 'attempt_started')):
             raise ValueError('Invalid status')
-        attempt = _timestamp(status['last_attempt_at'])
-        if attempt > datetime.now(timezone.utc):
-            raise ValueError('Future attempt')
+        from datetime import timedelta
+        attempt = status_attempt(status, datetime.now(timezone.utc), timedelta(hours=1))
     except FileNotFoundError:
         st.caption('EA21-Research: kein Collector-Laufnachweis vorhanden.')
         return
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('EA21-Research: Laufstatus ungültig; Aktualisierung nicht bestätigt.')
         return
     st.caption('Letzter EA21-Research-Abrufversuch: ' + attempt.isoformat())
@@ -243,7 +240,11 @@ def render_ec_industry(st, path):
     st.caption('Umfragesaldo der Europäischen Kommission, kein PMI. Keine CORE-Abdeckung, kein Score, kein Handelssignal und keine belegte Signalverbesserung.')
     _render_status(st, path)
     try:
-        data = validate_artifact(json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_unique_object))
+        from research_vintages import check_display_receipt
+        checked = instant(datetime.now(timezone.utc))
+        artifact = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_unique_object)
+        data = validate_artifact(artifact)
+        check_display_receipt(path, 'ec_industry', artifact, checked)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('Keine gültigen EA21-Research-Daten verfügbar; kein Zahlenwert angezeigt.')
         return

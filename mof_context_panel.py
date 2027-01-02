@@ -1,4 +1,5 @@
 """Fail-closed display of verified, independent MoF research context."""
+from research_clock import SYSTEM_CLOCK, instant, stamp
 import hashlib
 import json
 from datetime import date, datetime, timedelta, timezone
@@ -8,18 +9,25 @@ from collect_mof_context import DATA_NAME, JOURNAL_NAME, RAW_NAME, STATUS_NAME, 
 from collect_niche_context import _digest
 from collect_research import read_archive_status
 from mof_context import parse_mof, validate_artifact
+from research_panel import ContextGap, finished_read
 
 
-def load_context(directory, *, now=None):
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError('Naive display clock')
-    now = now.astimezone(timezone.utc)
+def load_context(directory, *, now=SYSTEM_CLOCK):
+    live = now is SYSTEM_CLOCK
+    now = instant(datetime.now(timezone.utc) if live else now)
     directory = Path(directory)
     status = read_archive_status(directory / STATUS_NAME)
+    if not status:
+        raise ContextGap('Missing MoF status', 'Der Abrufnachweis für die japanischen Wertpapierflüsse fehlt.')
     validate_status(status, now=now)
     if status['status'] != 'success':
-        raise ValueError('MoF collection not successful')
+        if status['status'] == 'attempt_started':
+            reason = 'Für den letzten MoF-Abruf fehlt der Abschlussnachweis.'
+        elif status['error_code'] == 'MOF_REQUEST_FAILED':
+            reason = 'Die letzte Anfrage an das japanische Finanzministerium ist fehlgeschlagen.'
+        else:
+            reason = 'Die MoF-Antwort oder der Archivnachweis hat die Prüfung nicht bestanden.'
+        raise ContextGap('MoF collection not successful', reason)
     events = _history(directory / JOURNAL_NAME, status.get('archive_head'), now=now)
     if not events or len(events) != status.get('archive_event_count'):
         raise ValueError('MoF history missing')
@@ -31,16 +39,18 @@ def load_context(directory, *, now=None):
             or _digest(artifact) != events[-1]['state_hash']
             or status.get('source_sha256') != artifact['source_sha256']):
         raise ValueError('MoF cache and archive disagree')
-    refreshed = datetime.fromisoformat(status['last_success_at'])
-    if (refreshed.tzinfo is None or refreshed > now
-            or now - refreshed > timedelta(days=7)
-            or refreshed < datetime.fromisoformat(artifact['first_observed_at'])):
-        raise ValueError('MoF retrieval stale')
+    if live:
+        now = finished_read(now, datetime.now(timezone.utc))
+    refreshed = stamp(status['last_success_at'])
+    if refreshed < stamp(artifact['first_observed_at']):
+        raise ValueError('MoF retrieval predates first observation')
+    if now - refreshed > timedelta(days=7):
+        raise ContextGap('MoF retrieval stale', 'Der letzte bestätigte MoF-Abruf liegt mehr als sieben Tage zurück.')
     update = date.fromisoformat(artifact['source_update_date'])
     week_end = date.fromisoformat(artifact['observations'][-1]['week_end'])
     if (now.date() - update > timedelta(days=21)
             or now.date() - week_end > timedelta(days=21)):
-        raise ValueError('MoF source stale')
+        raise ContextGap('MoF source stale', 'Das MoF-Quelldatum oder die letzte Berichtswoche liegt mehr als 21 Tage zurück.')
     return artifact, status, events
 
 
@@ -49,8 +59,14 @@ def render_mof_context(st, directory):
     st.info('Wöchentliche, von bestimmten großen Berichterstattern gemeldete Wertpapierabschlüsse; keine gemessenen Devisenkäufe, kein Prognosevorteil, kein CORE-Faktor oder Handelssignal.')
     try:
         artifact, status, events = load_context(directory)
+    except ContextGap as gap:
+        st.warning(gap.explanation + ' Die Wertpapierflüsse bleiben ausgeblendet.')
+        return
+    except FileNotFoundError:
+        st.warning('Der lokale MoF-Quellenbeleg fehlt. Die Wertpapierflüsse bleiben ausgeblendet.')
+        return
     except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, json.JSONDecodeError):
-        st.warning('MoF-Daten nicht verlässlich aktuell oder ihre Historie ist ungültig. Es werden keine Werte angezeigt.')
+        st.warning('Prüfzeit, Quellenbeleg oder MoF-Archiv sind nicht bestätigt. Die Wertpapierflüsse bleiben ausgeblendet.')
         return
     latest = artifact['observations'][-1]
     assets = f"{latest['values'][10]:,}".replace(',', '.')

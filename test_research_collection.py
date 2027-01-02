@@ -32,6 +32,48 @@ class TestCollection(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.directory = Path(self.tmp.name)
 
+    def test_invalid_explicit_time_never_starts_collection(self):
+        import collect_ec_industry
+        import collect_niche_context
+        import collect_mof_context
+        from datetime import timezone
+        for run in (raw_collect, collect_ec_industry.collect, collect_niche_context.collect,
+                    collect_mof_context.collect):
+            for bad in (None, '', False, 0, [], NOW.replace(tzinfo=None),
+                        NOW.replace(tzinfo=timezone(timedelta(hours=15)))):
+                with self.subTest(collector=run.__module__, clock=bad):
+                    client = session()
+                    target = self.directory / 'new'
+                    with self.assertRaises(ValueError):
+                        run(target, now=bad, session=client)
+                    self.assertFalse(target.exists())
+                    self.assertEqual(client.mock_calls, [])
+
+    def test_failed_first_fetch_with_damaged_clock_never_retries(self):
+        collect(self.directory, now=NOW, session=session(error=requests.Timeout()))
+        path = self.directory / STATUS_NAME
+        state = json.loads(path.read_text())
+        self.assertEqual(state['status'], 'failed')
+        for bad in (None, '', False, [], '2026-01-01T10:00:00+00:60', '2026-01-01T10:00-00:00'):
+            with self.subTest(clock=bad):
+                saved = json.dumps(dict(state, last_attempt_at=bad))
+                path.write_text(saved)
+                client = session()
+                result = collect(self.directory, now=NOW + timedelta(seconds=30), session=client)
+                self.assertEqual(result['status'], 'failed')
+                self.assertEqual(client.mock_calls, [])
+                self.assertEqual(path.read_text(), saved)
+
+    def test_display_waits_for_receipt_even_on_unchanged_response(self):
+        from research_panel import load_research_artifact
+        path = self.directory / DATA_NAME
+        for start in (NOW, NOW + timedelta(days=1)):
+            self.assertEqual(collect(self.directory, now=start, session=session())['status'], 'success')
+            receipt = start + timedelta(seconds=1)
+            with self.assertRaises(ValueError):
+                load_research_artifact(path, now=receipt - timedelta(microseconds=1))
+            self.assertTrue(load_research_artifact(path, now=receipt))
+
     def test_restart_cache_due_and_no_secret_params(self):
         first = session()
         result = collect(self.directory, now=NOW, session=first)
@@ -51,6 +93,7 @@ class TestCollection(unittest.TestCase):
         failed = session(error=requests.Timeout('secret-key=DO-NOT-LOG'))
         result = collect(self.directory, now=NOW + timedelta(days=1), session=failed)
         self.assertEqual(result['error_code'], 'BIS_REQUEST_FAILED')
+        self.assertEqual(result['request_outcome'], 'TIMEOUT')
         self.assertEqual(result['last_success_at'], NOW.isoformat())
         self.assertEqual(original, (self.directory / DATA_NAME).read_bytes())
         self.assertNotIn('DO-NOT-LOG', (self.directory / STATUS_NAME).read_text())
@@ -105,6 +148,61 @@ class TestCollection(unittest.TestCase):
         self.assertEqual(result['error_code'], 'BIS_REQUEST_FAILED')
         self.assertFalse(redirect.get.call_args.kwargs['allow_redirects'])
 
+
+    def test_fixed_transport_diagnostics_never_display_response_text_or_addresses(self):
+        for error, label in ((requests.Timeout(), 'TIMEOUT'), (requests.exceptions.SSLError(), 'TLS'),
+                             (requests.ConnectionError(), 'CONNECTION'), (requests.RequestException(), 'TRANSPORT'),
+                             (403, 'HTTP_403'), (404, 'HTTP_404'), (502, 'HTTP_502'), (503, 'HTTP_503'),
+                             (429, 'HTTP_429'), (302, 'REDIRECT'), (206, 'PARTIAL'), (200, 'PARTIAL'),
+                             (599, 'HTTP_OTHER')):
+            with self.subTest(reason=label), tempfile.TemporaryDirectory() as output:
+                client = session()
+                if isinstance(error, int):
+                    client.get.return_value.status_code = error
+                    client.get.return_value.text = 'UNTRUSTED_BODY'
+                    client.get.return_value.headers = {'content-range': 'bytes 0-5/16'} if error == 200 else {}
+                else:
+                    error.args = ('UNTRUSTED_BODY',)
+                    client.get.side_effect = error
+                result = collect(output, now=NOW, session=client)
+                self.assertEqual(result['error_code'], 'BIS_REQUEST_FAILED')
+                self.assertEqual(result['request_outcome'], label)
+                self.assertNotIn('UNTRUSTED_BODY', (Path(output) / STATUS_NAME).read_text())
+                self.assertFalse((Path(output) / DATA_NAME).exists())
+                client.get.assert_called_once()
+
+    def test_provider_pause_survives_restart_and_runs_only_at_the_confirmed_boundary(self):
+        from email.utils import format_datetime
+        due = NOW + timedelta(days=2, seconds=1)
+        for status, value in ((429, '172800'), (503, format_datetime(due, usegmt=True))):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as output:
+                client = session()
+                client.get.return_value.status_code = status
+                client.get.return_value.headers = {'retry-after': value}
+                failed = collect(output, now=NOW, session=client)
+                self.assertEqual(failed['retry_after_at'], due.isoformat())
+                next_client = session()
+                for when in (NOW + timedelta(days=1), due - timedelta(microseconds=1)):
+                    before = collect(output, now=when, session=next_client)
+                    self.assertEqual(before['collection_action'], 'not_due')
+                    next_client.get.assert_not_called()
+                success = collect(output, now=due, session=next_client)
+                self.assertEqual(success['status'], 'success')
+                self.assertNotIn('retry_after_at', success)
+                self.assertNotIn('request_outcome', success)
+                next_client.get.assert_called_once()
+
+    def test_invalid_provider_pause_blocks_new_attempt_without_overwriting_evidence(self):
+        client = session()
+        client.get.return_value.status_code = 429
+        result = collect(self.directory, now=NOW, session=client, clock=lambda: None)
+        self.assertIsNone(result['retry_after_at'])
+        old = (self.directory / STATUS_NAME).read_bytes()
+        another = session()
+        later = collect(self.directory, now=NOW + timedelta(days=3), session=another)
+        self.assertEqual(later['error_code'], 'RESEARCH_ARCHIVE_INVALID')
+        another.get.assert_not_called()
+        self.assertEqual(old, (self.directory / STATUS_NAME).read_bytes())
 
     def test_archive_first_capture_anchor_and_no_bootstrap(self):
         (self.directory / DATA_NAME).write_text('old pre-archive artifact')

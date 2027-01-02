@@ -1,4 +1,5 @@
 """Collect and archive the MoF weekly series as research-only context."""
+from research_clock import SYSTEM_CLOCK, instant
 import argparse
 import fcntl
 import json
@@ -90,6 +91,7 @@ class GitPublisher:
 
 
 def validate_status(status, *, now):
+    now = instant(now)
     required_fields = {'schema', 'mode', 'core_eligible', 'signal', 'status', 'last_attempt_at',
                        'next_allowed_at', 'last_success_at', 'archive_head', 'archive_event_count',
                        'source_sha256', 'error_code'}
@@ -218,13 +220,10 @@ def _history(path, anchor, *, now, allow_tail=False):
     return events
 
 
-def collect(output_dir, *, now=None, session=None, publisher=None):
+def collect(output_dir, *, now=SYSTEM_CLOCK, session=None, publisher=None):
     """Only the process that confirms a new reservation may perform its GET."""
-    injected_clock = now is not None
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None or now.utcoffset() is None:
-        raise ValueError('Naive collection clock')
-    now = now.astimezone(timezone.utc)
+    injected_clock = now is not SYSTEM_CLOCK
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / '.mof_context.lock').open('a') as lock:
@@ -268,10 +267,17 @@ def collect(output_dir, *, now=None, session=None, publisher=None):
                 publisher.reserve(state)
             except PersistenceError:
                 return {**state, 'status': 'failed', 'error_code': 'MOF_PERSISTENCE_FAILED'}
+        def sampled_after(start):
+            sample = now if injected_clock else instant(datetime.now(timezone.utc))
+            if sample < start:
+                raise ValueError('Invalid MoF completion clock')
+            return sample
+
+        previous_sample = now
         retry_after = None
         try:
             artifact, raw = fetch(session=session, now=now)
-            observed = now if injected_clock else max(now, datetime.now(timezone.utc))
+            observed = previous_sample = sampled_after(now)
             artifact['first_observed_at'] = observed.isoformat()
             validate_artifact(artifact, now=observed)
             previous = _unpack_snapshot(events[-1]['snapshot']) if events else None
@@ -300,11 +306,11 @@ def collect(output_dir, *, now=None, session=None, publisher=None):
                          source_sha256=artifact['source_sha256'])
         except requests.RequestException as error:
             state.update(status='failed', error_code='MOF_REQUEST_FAILED')
-            failed_at = now if injected_clock else max(now, datetime.now(timezone.utc))
+            failed_at = previous_sample = sampled_after(now)
             retry_after = _retry_after_at(error, failed_at)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, UnicodeError):
             state.update(status='failed', error_code='MOF_RESPONSE_OR_ARCHIVE_INVALID')
-        completed = now if injected_clock else max(now, datetime.now(timezone.utc))
+        completed = sampled_after(previous_sample)
         state['attempt_completed_at'] = completed.isoformat()
         state['next_allowed_at'] = max(
             _time(reservation['next_allowed_at']),

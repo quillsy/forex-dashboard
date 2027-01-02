@@ -184,6 +184,33 @@ class SurpriseTests(unittest.TestCase):
         self.assertTrue(all(r["z"] is None for r in result["records"]))
         self.assertTrue(all(s["value"] is None for s in result["summaries"]))
 
+    def test_constant_decimal_errors_do_not_create_standardized_surprises(self):
+        for currency in es.CURRENCIES:
+            path = self.path.with_name(currency + ".json")
+            for i in range(18):
+                release = NOW - timedelta(days=28 * (17 - i) + 1)
+                expected, actual = ((2.0, 2.1), (0.9, 1.0), (-0.3, -0.2))[i % 3]
+                c = dict(consensus(release, value=expected), currency=currency)
+                es.append_event(path, "consensus", c, authorized=True, now=release - timedelta(days=1))
+                es.append_event(path, "first_release", dict(id=es._identity(c), actual=actual,
+                                published_at=release.isoformat(), actual_url="https://example.org/release"),
+                                authorized=True, now=release)
+            result = es.analyse(es.read_ledger(path, now=NOW), now=NOW)
+            rows = result["records"]
+            self.assertEqual(len(rows), 18)
+            self.assertTrue(all(r["raw"] == 0.1 and r["z"] is None for r in rows))
+            self.assertTrue(all(r["scale"] == 0.0 for r in rows[12:]))
+            self.assertTrue(all(s["value"] is None for s in result["summaries"]))
+
+    def test_journal_rejects_normalized_or_ambiguous_offsets(self):
+        for bad in ("+01:60", "+14:01", "-00:00", "+15:00", "+00:00:20"):
+            with self.assertRaises(ValueError):
+                es._time("2026-12-07T08:00:00" + bad)
+        self.assertEqual(es._time("2026-12-07T10:00:00.1+01:00"), NOW.replace(microsecond=100000))
+        for bad in ("", NOW.replace(tzinfo=None), False):
+            with self.assertRaises(ValueError):
+                es._now(bad)
+
     def test_future_captures_and_late_recorded_history_do_not_enter_past_baseline(self):
         doc = self.populated()
         historical = es.analyse(doc, now=NOW - timedelta(days=29))
@@ -250,6 +277,37 @@ class SurpriseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 es.append_event(self.path, "consensus", changed, authorized=True, now=NOW)
         self.assertFalse(self.path.exists())
+
+    def test_actual_selector_distinguishes_transform_adjustment_and_frequency(self):
+        from streamlit.testing.v1 import AppTest
+        release = datetime.now(timezone.utc) - timedelta(days=1)
+        c = dict(consensus(release, indicator="gdp_qoq"), frequency="quarterly",
+                 period_start=f"{release.year - 1}-10-01", period_end=f"{release.year - 1}-12-31")
+        series = [c, dict(c, adjustment="SA"), dict(c, frequency="rolling_3_months"),
+                  dict(c, indicator="gdp_qoq_annualized")]
+        for item in series:
+            es.append_event(self.path, "consensus", item, authorized=True, now=release - timedelta(days=1))
+        code = ('import streamlit as st\nfrom economic_surprise_panel import render_surprise_research\n'
+                f'render_surprise_research(st, {self.tmp.name!r}, True)')
+        app = AppTest.from_string(code).run()
+        selector = app.selectbox(key="surprise_release_id")
+        self.assertEqual(len(set(selector.options)), len(series))
+        for item, label in zip(series, selector.options):
+            self.assertIn(es.INDICATORS[item["indicator"]][0], label)
+            self.assertIn(" · " + item["adjustment"] + " · ", label)
+            self.assertIn("vierteljährlich" if item["frequency"] == "quarterly" else "gleitende drei Monate", label)
+            self.assertNotIn(item["consensus_url"], label)
+        selected = es._identity(series[1])
+        selector.select(selected)
+        app.number_input(key="surprise_actual_value").set_value(0)
+        app.text_input(key="surprise_published").set_value(release.isoformat())
+        app.text_input(key="surprise_actual_source").set_value("https://example.org/release")
+        app.checkbox(key="surprise_actual_confirm").check()
+        next(b for b in app.button if b.label == "Veröffentlichung dokumentieren").click().run()
+        self.assertEqual(len(app.exception), 0)
+        result = es.analyse(es.read_ledger(self.path))
+        self.assertEqual([r["id"] for r in result["records"]], [selected])
+        self.assertEqual(len(result["pending"]), 3)
 
     def test_actual_form_and_populated_chart_render_without_network(self):
         from streamlit.testing.v1 import AppTest

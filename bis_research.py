@@ -1,8 +1,13 @@
 """Isolated BIS research adapter: never releases a production CORE signal."""
+from research_clock import SYSTEM_CLOCK, instant
 import csv
 import hashlib
 import io
 import math
+import re
+from collections.abc import Mapping
+from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from datetime import date, datetime, timedelta, timezone
 
 import requests
@@ -11,11 +16,68 @@ ENDPOINT = 'https://stats.bis.org/api/v2/data/dataflow/BIS/WS_CBPOL/1.0/D.NZ'
 DOC = 'https://www.bis.org/statistics/cbpol/cbpol_doc.pdf'
 LEGAL = 'https://data.bis.org/help/legal'
 REQUIRED = {'FREQ','REF_AREA','UNIT_MEASURE','UNIT_MULT','COMPILATION','SOURCE_REF','TIME_PERIOD','OBS_VALUE','OBS_STATUS','OBS_CONF'}
+HTTP_OUTCOMES = (400, 401, 403, 404, 406, 408, 410, 429, 500, 502, 503, 504)
+OUTCOME_LABELS = {
+    **{f'HTTP_{code}': f'HTTP {code}' for code in HTTP_OUTCOMES},
+    'REDIRECT': 'Umleitung abgelehnt',
+    'TIMEOUT': 'Zeitüberschreitung',
+    'TLS': 'TLS-Verbindung fehlgeschlagen',
+    'CONNECTION': 'Verbindung fehlgeschlagen',
+    'PARTIAL': 'Teilantwort abgelehnt',
+    'HTTP_OTHER': 'Unerwarteter HTTP-Status',
+    'TRANSPORT': 'Übertragung fehlgeschlagen',
+}
+
+
+def request_outcome(error):
+    """Return only fixed categories. Never persist URLs, bodies or exception text."""
+    if isinstance(error, requests.exceptions.SSLError):
+        return 'TLS'
+    if isinstance(error, requests.Timeout):
+        return 'TIMEOUT'
+    if isinstance(error, requests.ConnectionError):
+        return 'CONNECTION'
+    response = getattr(error, 'response', None)
+    code = getattr(response, 'status_code', None)
+    if type(code) is int:
+        if code in HTTP_OUTCOMES:
+            return f'HTTP_{code}'
+        if code == 206 or (code == 200 and _partial(response)):
+            return 'PARTIAL'
+        if code in (301, 302, 303, 307, 308):
+            return 'REDIRECT'
+        return 'HTTP_OTHER'
+    return 'TRANSPORT'
+
+
+def _partial(response):
+    headers = getattr(response, 'headers', None)
+    return isinstance(headers, Mapping) and any(str(k).lower() == 'content-range' for k in headers)
+
+
+def retry_deadline(error, observed_at):
+    """An explicit 429/503 wait can extend the normal 24-hour minimum."""
+    if request_outcome(error) not in ('HTTP_429', 'HTTP_503'):
+        return None
+    headers = getattr(error.response, 'headers', None)
+    if not isinstance(headers, Mapping):
+        return None
+    waits = [v for k, v in headers.items() if str(k).lower() == 'retry-after']
+    if len(waits) != 1 or not isinstance(waits[0], str):
+        return None
+    value = waits[0].strip()
+    try:
+        if re.fullmatch(r'[0-9]{1,10}', value):
+            return observed_at + timedelta(seconds=int(value))
+        if re.fullmatch(r'[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT', value):
+            return instant(parsedate_to_datetime(value))
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
 
 def parse_csv(text, *, retrieved_at):
-    if retrieved_at.tzinfo is None:
-        raise ValueError('Retrieval time must be timezone-aware')
+    retrieved_at = instant(retrieved_at)
     reader = csv.DictReader(io.StringIO(text))
     if (not REQUIRED.issubset(set(reader.fieldnames or []))
             or len(reader.fieldnames) != len(set(reader.fieldnames))):
@@ -41,8 +103,11 @@ def parse_csv(text, *, retrieved_at):
             continue
         if row['OBS_STATUS'] != 'A':
             raise ValueError('Unreviewed observation status')
-        value = float(row['OBS_VALUE'])
-        if not math.isfinite(value) or not -10 <= value <= 100:
+        raw = row['OBS_VALUE'].strip()
+        if len(raw) > 64 or not re.fullmatch(r'[+-]?(?:[0-9]+(?:[.][0-9]+)?|[.][0-9]+)(?:[Ee][+-]?[0-9]{1,4})?', raw):
+            raise ValueError('Invalid policy rate')
+        value = float(raw)
+        if not math.isfinite(value) or not -10 <= value <= 100 or Decimal(str(value)) != Decimal(raw):
             raise ValueError('Invalid policy rate')
         observations.append({'observation_date':period.isoformat(),'value':value})
     if not observations:
@@ -72,14 +137,11 @@ def parse_csv(text, *, retrieved_at):
     }
 
 
-def fetch(*, session=None, now=None):
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
-        raise ValueError("Collection time must be timezone-aware")
-    now = now.astimezone(timezone.utc)
+def fetch(*, session=None, now=SYSTEM_CLOCK):
+    now = instant(datetime.now(timezone.utc) if now is SYSTEM_CLOCK else now)
     session = session or requests.Session()
     response = session.get(ENDPOINT, params={'startPeriod':(now.date()-timedelta(days=45)).isoformat(),'format':'csv'}, timeout=(10, 40), allow_redirects=False)
-    if response.status_code != 200:
-        raise requests.HTTPError("Unexpected BIS HTTP status")
+    if type(response.status_code) is not int or response.status_code != 200 or _partial(response):
+        raise requests.HTTPError("Unexpected BIS HTTP status", response=response)
     response.raise_for_status()
     return parse_csv(response.text,retrieved_at=now)

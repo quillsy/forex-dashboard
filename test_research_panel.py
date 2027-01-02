@@ -176,6 +176,47 @@ class ResearchPanelTests(unittest.TestCase):
         self.assertIn('Wirksamkeitsdatum: unbekannt', text)
         self.assertIn('2026-09-04', text)
 
+    def test_exact_rates_and_invalid_floats_do_not_masquerade_as_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'research.json'
+            for value, expected in ((2.375, '2.375 %'), (-0.001, '-0.001 %'), (0, '0.00 %')):
+                with self.subTest(value=value):
+                    path.write_text(json.dumps(artifact()).replace('2.75', str(value)))
+                    ui = FakeStreamlit()
+                    render_research_panel(ui, path)
+                    self.assertEqual(ui.metrics[0][1], expected)
+            for raw in ('1e-9999', '1e9999', '2.75000000000000000001'):
+                with self.subTest(raw=raw):
+                    path.write_text(json.dumps(artifact()).replace('2.75', raw))
+                    ui = FakeStreamlit()
+                    render_research_panel(ui, path)
+                    self.assertEqual(ui.metrics, [])
+
+    def test_only_allowed_transport_codes_and_verified_future_cooldowns_are_shown(self):
+        from research_panel import _render_collection_status
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'research.json'
+            status = dict(schema='bis-research-collection-v1', mode='research_only',
+                          core_eligible=False, status='failed', error_code='BIS_REQUEST_FAILED',
+                          last_attempt_at=self.now.isoformat(), next_attempt_at='2026-09-13T12:00:00Z')
+            for outcome, deadline, label, show in (
+                    ('HTTP_403', '2026-09-15T12:00:00Z', 'HTTP 403', False),
+                    ('HTTP_429', '2026-09-15T12:00:00Z', 'HTTP 429', True),
+                    ('HTTP_503', '2026-09-13T12:00:00Z', 'HTTP 503', False),
+                    ('HTTP_503', 'HIDDEN_TEXT', 'unbestätigt', False),
+                    ('HTTP_403 HIDDEN_TEXT', None, 'fehlgeschlagen', False),
+                    (['HIDDEN_TEXT'], None, 'fehlgeschlagen', False)):
+                with self.subTest(outcome=outcome), patch('research_panel.datetime', wraps=datetime) as clock:
+                    clock.now.return_value = self.now
+                    path.with_name('status.json').write_text(json.dumps(dict(
+                        status, request_outcome=outcome, retry_after_at=deadline)))
+                    ui = FakeStreamlit()
+                    _render_collection_status(ui, path)
+                    text = str(ui.messages)
+                    self.assertIn(label, text)
+                    self.assertEqual('15.09.2026 um 12:00:00 UTC' in text, show)
+                    self.assertNotIn('HIDDEN_TEXT', text)
+
 
 if __name__ == '__main__':
     unittest.main()
