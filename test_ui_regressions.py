@@ -130,8 +130,10 @@ class UIRegressions(unittest.TestCase):
                     self.assertGreater(len(rendered_records(app)), 10)
                     self.assertEqual(rendered_tables(app), [])
                     self.assertTrue(all("<table" not in element.value for element in app.markdown))
-                    pair_metrics = [metric for metric in app.metric if metric.label == 'BASE CORE Score']
-                    self.assertEqual(len(pair_metrics), 2)
+                    pair_metrics = [metric for metric in app.metric
+                                    if metric.label in ('BASE CORE Score', 'QUOTE CORE Score')]
+                    self.assertEqual([metric.label for metric in pair_metrics],
+                                     ['BASE CORE Score', 'QUOTE CORE Score'])
                     self.assertTrue(all(metric.delta == '' for metric in pair_metrics))
                     core_only_labels = [element.value for element in app.markdown
                                         if element.value.startswith('- Score (nur CORE; Context nicht geprüft):')]
@@ -259,6 +261,55 @@ class CurrencyHistoryDisplay(unittest.TestCase):
                       'Fehlende Faktoren', 'Sperrhinweise (gespeichert)', 'Modellversion',
                       'Collectorabschluss (gespeichert)', 'Freigabeprüfung (gespeichert)'):
             self.assertEqual(row[field], 'Unbekannt', field)
+
+    def test_only_confirmed_context_and_legacy_inflation_time_reach_csv(self):
+        import csv
+        import hashlib
+        import io
+        import json
+        from dashboard_ui import table_csv
+        from signal_history import public_history, _annotate_checks
+        from test_signal_history import CURR, DAY, NOW, PRIVATE, currency
+
+        label = "Inflationsprüfung aus Altbestand (UTC)"
+        for code in ("GBP", "CAD"):
+            key = CURR.replace("USD", code)
+            record = currency(("Geldpolitik", "PMI"))
+            record.update(currency=code, regime="Context nicht geprüft")
+            record["observations"]["Inflation"].update(needs_hourly_check=True, value=2.1)
+            raw = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+            fingerprint = hashlib.sha256(raw).hexdigest()
+            stamp = DAY + "T17:59:59.123456+00:00"
+
+            def projected(source):
+                records = {key:source}
+                rows = public_history(records, NOW)[0]
+                _annotate_checks(rows, records, {fingerprint:stamp})
+                return rows[0][1]
+
+            view = projected(record)
+            row = self.render(key, view)
+            self.assertEqual(row["Regime"], "Context nicht geprüft")
+            self.assertEqual(row[label], stamp)
+            encoded = table_csv([row]).decode("utf-8-sig")
+            self.assertNotIn(PRIVATE, encoded)
+            exported = next(csv.DictReader(io.StringIO(encoded)))
+            self.assertEqual(exported[label], stamp)
+            self.assertEqual(exported["Regime"], "Context nicht geprüft")
+            # A field in the source is not independent proof, even if it is valid ISO.
+            self.assertEqual(self.render(key, projected(dict(record, archived_inflation_check=stamp)))[label], "—")
+            for changes in (dict(regime=PRIVATE), dict(regime="Normal"), dict(regime=None),
+                            dict(regime="Context nicht geprüft " + PRIVATE), dict(correction_score=0)):
+                reduced = projected(dict(record, **changes))
+                self.assertNotIn(PRIVATE, json.dumps(reduced))
+                self.assertEqual(self.render(key, reduced)["Regime"], "Unbekannt")
+                self.assertEqual(self.render(key, reduced)[label], "—")
+            for changes in (dict(archived_inflation_check=PRIVATE),
+                            dict(archived_inflation_check=DAY+"T18:00:00.001Z"),
+                            dict(archived_inflation_check=DAY+"T17:00:01Z"),
+                            dict(currency="USD"), dict(hourly_without_timestamp=["Inflation"]),
+                            dict(missing_factors=["Inflation"])):
+                self.assertEqual(self.render(key, dict(view, **changes))[label], "—")
 
     def test_explicit_missing_core_never_uses_other_score(self):
         row = self.render('partial', {'core_score': None, 'score': 99, 'total_score': 100,
@@ -690,6 +741,135 @@ class ApprovedTableTests(unittest.TestCase):
         self.assertIn('Amtlich vorläufig', markup)
         self.assertIn('Signal gesperrt', markup)
         self.assertIn('4/5 Faktoren', markup)
+
+
+class StrengthProjectionTests(unittest.TestCase):
+    def setUp(self):
+        import live_data as live
+        import dashboard_ui as dash
+        from datetime import datetime, timezone
+        self.live, self.dash = live, dash
+        self.at = datetime(2026, 12, 2, 12, tzinfo=timezone.utc)
+        tok = live._RENDER_DIRECTORY.set(None)
+        self.addCleanup(live._RENDER_DIRECTORY.reset, tok)
+
+    def test_one_generation_and_one_time_all_factor_sets(self):
+        live = self.live
+        weights = {"Geldpolitik": 35, "Inflation": 20, "Arbeitsmarkt": 20, "PMI": 20, "GDP": 5}
+        for mask in range(32):
+            values = {f: (i - 1) * 25 for i, f in enumerate(weights) if mask & (1 << i)}
+            total = sum(weights[f] for f in values)
+            batch = {}
+            def read(code, now, data):
+                self.assertIs(data, batch)
+                self.assertEqual(now, self.at)
+                return dict(values, _observations={"Geldpolitik": {"date": "2026-12-01"}})
+            with patch.object(live, "load", return_value=batch) as load, \
+                    patch.object(live, "now_utc", side_effect=[self.at]) as clock, \
+                    patch.object(live, "details", side_effect=read) as checked:
+                at, rows = live.strength_snapshot()
+            clock.assert_called_once()
+            load.assert_called_once()
+            self.assertEqual(checked.call_count, 8)
+            self.assertEqual(at, self.at)
+            self.assertEqual(list(rows), list(live.CURRENCIES))
+            for row in rows.values():
+                self.assertEqual(row["weight"], total)
+                self.assertEqual(row["factors"], values)
+                self.assertEqual(row["yield_day"], "2026-12-01" if "Geldpolitik" in values else None)
+                if total < 50:
+                    self.assertIsNone(row["score"])
+                else:
+                    self.assertAlmostEqual(row["score"], sum(weights[k]*v for k, v in values.items()) / total)
+
+    def test_invalid_clock_omits_ranks_and_download(self):
+        from unittest.mock import MagicMock
+        for bad in (None, "", " ", self.at.replace(tzinfo=None)):
+            ui = MagicMock()
+            with patch.object(self.live, "load", return_value={}), patch.object(self.live, "now_utc", return_value=bad):
+                self.dash.render_strength(ui, MagicMock())
+            ui.warning.assert_called_once()
+            ui.download_button.assert_not_called()
+            ui.columns.assert_not_called()
+
+    def row(self, score, *factors):
+        return {"score": score, "weight": sum(self.live.FACTORS[f] for f in factors),
+                "factors": dict.fromkeys(factors, score), "yield_day": None}
+
+    def test_equal_weight_different_components_no_ranking(self):
+        a = self.row(0, "Geldpolitik", "Inflation")
+        b = self.row(10, "Geldpolitik", "Arbeitsmarkt")
+        self.assertEqual(self.dash.strength_ranks({"USD": a, "EUR": b}), {})
+        self.assertEqual(self.dash.strength_ranks({"USD": a}), {})
+
+    def test_comparable_display_tie_and_gap(self):
+        a = self.row(10, "Geldpolitik", "Inflation")
+        b = self.row(10.03, "Inflation", "Geldpolitik")
+        c = self.row(-1, "Geldpolitik", "Inflation")
+        self.assertEqual(self.dash.strength_ranks({"JPY": c, "USD": a, "EUR": b}),
+                         {"USD": 1, "EUR": 1, "JPY": 3})
+
+    def test_mixed_coverage_only_complete_comparable(self):
+        rows = {"JPY": self.row(60, "Geldpolitik", "Inflation"), "EUR": self.row(23, *self.live.FACTORS),
+                "CHF": self.row(None), "USD": self.row(0, *self.live.FACTORS)}
+        ranks = self.dash.strength_ranks(rows)
+        self.assertEqual(ranks, {"EUR": 1, "USD": 2})
+        data = self.dash.strength_table(rows, ranks, self.at)
+        self.assertEqual([x["Währung"] for x in data], ["EUR", "USD", "JPY", "CHF"])
+        self.assertEqual(data[1]["CORE Score"], "+0.0")
+        self.assertEqual(data[2]["Rang"], "—")
+        self.assertIn("PMI", data[2]["Fehlende Faktoren"])
+        self.assertEqual(data[3]["CORE Score"], "—")
+        self.assertEqual({x["Auswertung (UTC)"] for x in data}, {self.at.isoformat()})
+
+    def test_pinned_input_rechecked_at_new_time(self):
+        live = self.live
+        token = live._RENDER_DIRECTORY.set(Path("."))
+        self.addCleanup(live._RENDER_DIRECTORY.reset, token)
+        token = live._RENDER_INPUT.set({})
+        self.addCleanup(live._RENDER_INPUT.reset, token)
+        with patch.object(live, "load", side_effect=AssertionError), patch.object(live, "now_utc", return_value=self.at):
+            at, rows = live.strength_snapshot()
+        self.assertEqual(at, self.at)
+        self.assertEqual(len(rows), 8)
+        self.assertFalse(self.dash.strength_ranks(rows))
+
+
+    def test_bad_status_time_disables_previous_export_before_stop(self):
+        from unittest.mock import MagicMock
+        import fx_csv_transfer as csv
+        token = csv._CORE.set(lambda *args: None)
+        self.addCleanup(csv._CORE.reset, token)
+        token = self.live._RENDER_INPUT.set(None)
+        self.addCleanup(self.live._RENDER_INPUT.reset, token)
+        for invalid in (None, "", self.at.replace(tzinfo=None)):
+            ui = MagicMock()
+            with patch.object(self.live, "load", return_value={"completed_at": self.at.isoformat()}), \
+                    patch.object(self.live, "now_utc", return_value=invalid), \
+                    patch.object(csv, "receipt", return_value=(1,)):
+                self.assertEqual(self.live.render_status(ui, return_rows=True), [])
+            ui.error.assert_called_once()
+            ui.stop.assert_called_once()
+            ui.download_button.assert_not_called()
+            self.assertEqual(self.live._RENDER_INPUT.get(), {})
+            with self.assertRaises(ValueError):
+                csv.core_guard("fx_table_ranking")(self.at)
+
+    def test_distinct_yield_days_visible_above_chart(self):
+        from unittest.mock import MagicMock
+        ui = MagicMock()
+        ui.columns.return_value = [MagicMock() for _ in range(4)]
+        rows = {"JPY": self.row(0, "Geldpolitik", "Inflation"), "EUR": self.row(0, "Geldpolitik", "Inflation")}
+        rows["JPY"]["yield_day"] = "2026-11-30"
+        rows["EUR"]["yield_day"] = "2026-12-01"
+        with patch.object(self.live, "strength_snapshot", return_value=(self.at, rows)), \
+                patch.object(self.dash, "render_chart"), patch.object(self.dash, "render_table"):
+            self.dash.render_strength(ui, MagicMock())
+        msg = ui.warning.call_args.args[0]
+        self.assertIn("JPY 2026-11-30", msg)
+        self.assertIn("EUR 2026-12-01", msg)
+        for column in ui.columns.return_value[:2]:
+            self.assertEqual(column.metric.call_args.args[1], "Gleichstand")
 
 
 if __name__ == '__main__':

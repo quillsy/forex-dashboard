@@ -96,7 +96,13 @@ def _evidence(batch, code, factor, obs, due, checked):
             return statcan_cpi_next_due(obs.get("reference_period")) == due
         return factor == "GDP" or due.astimezone(ZoneInfo("America/Toronto")).time() == time(8, 30)
     if code == "AUD":
-        # The CPI release index supplies an explicit timezone-aware timestamp.
+        # A safety limit cannot supply missing publisher metadata.
+        if factor == "Inflation":
+            from official_inflation import abs_cpi_cutoff
+            day = obs.get("date")
+            limit = abs_cpi_cutoff(day[:7]) if isinstance(day, str) else None
+            if limit is not None and due != limit:
+                return False
         return url == "https://data.api.abs.gov.au/rest/data/" + obs["series_id"].replace(":", "/")
     if code == "JPY":
         if factor == "Inflation":
@@ -115,7 +121,11 @@ def _ons_due(factor, obs, checked):
     if factor == "Arbeitsmarkt":
         if obs.get("source_url") != LABOUR_URL:
             return None
-        return ons_labour_december_due(date.fromisoformat(obs["release_date_known"]), checked, checked)
+        source_checked = live._strict_stamp(obs.get("checked_at"))
+        if source_checked is None:
+            return None
+        return ons_labour_december_due(date.fromisoformat(obs["release_date_known"]),
+                                       min(checked, source_checked), checked, obs)
     metadata = ons_live_release_metadata(factor, obs, now=checked, checked_at=checked)
     return live.timestamp(metadata["next_due_at"])
 
@@ -133,7 +143,8 @@ _JP_LFS_DAYS = (
 
 
 def japan_labour_notice(now):
-    if now.utcoffset() is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
+    now = live._check_instant(now)
+    if now is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
         return None
     for previous, released, period, day in _JP_LFS_DAYS:
         planned = datetime.combine(date.fromisoformat(day), time(8, 30), ZoneInfo("Asia/Tokyo"))
@@ -160,7 +171,8 @@ _QUARTERS = {
 
 
 def quarter_notice(code, factor, now):
-    if now.utcoffset() is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
+    now = live._check_instant(now)
+    if now is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
         return None
     for period, day in _QUARTERS.get((code, factor), ()):
         zone, clock = (("Pacific/Auckland", time(10, 45)) if code == "NZD" else
@@ -197,14 +209,15 @@ def _quarter_clock(code, factor, obs, local, now):
 def _event(batch, completed, now, code, factor):
     record = batch["currencies"][code][factor]
     if (publication_hold(code, factor) or record.get("last_error")
-            or not live.eligible(record, now, factor, code)[0]
+            or not live.eligible(record, now, factor, code,
+                                 batch=batch if code == "AUD" and factor in ("GDP", "Arbeitsmarkt") else None)[0]
             or live.current_freshness(record, now, factor) not in ("FRESH", "AGING")):
         return None
     checked = live.timestamp(record["checked_at"])
     due = live.timestamp(record.get("next_due_at"))
     obs = record["observation"]
     precision = obs.get("next_due_precision")
-    # Older snapshots lack the two December deadlines. Use the verified ONS
+    # Older snapshots lack some next release dates. Use the verified ONS
     # calendar only if every deadline field is absent. Never repair a conflict.
     if (code == "GBP" and factor in ("Inflation", "Arbeitsmarkt") and
             record.get("next_due_at") is None and obs.get("next_due_at") is None and precision is None):
@@ -213,7 +226,8 @@ def _event(batch, completed, now, code, factor):
             precision = SCHEDULED
             obs = {**obs, "next_due_at": due.isoformat(), "next_due_precision": precision}
     source, series, precisions, publisher = SERIES[code, factor]
-    if (checked > completed or due is None or due <= now or due.second or due.microsecond
+    if (not live._source_check_matches(record, completed, code, factor)
+            or checked > completed or due is None or due <= now or due.second or due.microsecond
             or live.timestamp(obs.get("next_due_at")) != due
             or obs.get("source") != source or precision not in precisions
             or obs.get("series_id") not in (series if isinstance(series, tuple) else (series,))
@@ -247,16 +261,20 @@ def _event(batch, completed, now, code, factor):
 
 def calendar_events(batch, now):
     """Keep approved events in a PARTIAL run. Never blend batches."""
+    now = live._check_instant(now)
+    if now is None:
+        return None, []
     try:
-        completed = live.timestamp(batch.get("completed_at"))
-        started = live.timestamp(batch.get("last_attempt_at"))
+        completed = live._strict_stamp(batch.get("completed_at"))
+        started = live._strict_stamp(batch.get("last_attempt_at"))
         currencies = batch["currencies"]
         if (batch.get("model_version") != live.MODEL or batch.get("status") not in ("SUCCESS", "PARTIAL")
                 or not started <= completed <= now or completed - started > timedelta(days=1)
                 or type(batch.get("eligible_factors")) is not int or not 1 <= batch["eligible_factors"] <= 40
                 or (batch["status"] == "SUCCESS") != (batch["eligible_factors"] == 40)
-                or set(currencies) != set(live.CURRENCIES)
-                or any(set(row) != set(live.FACTORS) for row in currencies.values())):
+                or not isinstance(currencies, dict) or set(currencies) != set(live.CURRENCIES)
+                or any(not isinstance(row, dict) or set(row) != set(live.FACTORS)
+                       for row in currencies.values())):
             return None, []
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None, []
@@ -311,7 +329,8 @@ DECISIONS = (
 
 def policy_agenda(now, currencies=None):
     """List upcoming official decisions, with day-only announcements clearly separate."""
-    if now.utcoffset() is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
+    now = live._check_instant(now)
+    if now is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
         return []
     result = []
     for item in DECISIONS:
@@ -358,6 +377,9 @@ def _show_decisions(ui, now, currencies):
 
 def eurostat_agenda(now):
     """General releases for the euro area, separate from fixed EA21 data delivery."""
+    now = live._check_instant(now)
+    if now is None:
+        return []
     today = now.astimezone(ZoneInfo("Europe/Luxembourg")).date().isoformat()
     entries = [("2026-12-17", "Inflation · November 2026 · Folgeveröffentlichung",
                 "https://ec.europa.eu/eurostat/news/release-calendar?start=1797202800000&type=listWeek")]
@@ -380,7 +402,8 @@ _GDP_NOTICES = (
 
 def gdp_agenda(now, events, currencies=None):
     """Only supplement absent calendar rows. Never supply or renew an observation."""
-    if now.utcoffset() is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
+    now = live._check_instant(now)
+    if now is None or now.astimezone(BERLIN).date() < date(2026, 12, 12):
         return []
     covered = {event.currency for event in events if event.factor == "GDP"}
     entries = []

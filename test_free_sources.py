@@ -515,6 +515,41 @@ class FreeSources(unittest.TestCase):
             self.assertTrue(all(call.args[0]==mapping["USD"] for call in mock.call_args_list))
         self.n["get_eodhd_bond_historical"].assert_not_called()
 
+    def test_new_japan_quote_keeps_the_parsed_series_even_without_other_tenors(self):
+        from official_yields import parse_japan_mof_2y
+        day = "2027-01-02"
+        self.n["datetime"] = type("Clock", (datetime,), {"now": staticmethod(lambda: datetime(2027, 1, 2))})
+        read = self.n["get_genuine_2y_yield_historical"]
+        for optional in (False, True):
+            with self.subTest(optional=optional):
+                text = ("Interest Rate (December 2026),,,(Unit : %)\nDate,5Y,2Y,10Y\n"
+                        + ("2026/12/25,0.2,0,0.3\n" if optional else "2026/12/25,-,0,-\n"))
+                quote = parse_japan_mof_2y(text, day, now=day)
+                curve = {}
+                with patch("official_yields.fetch_japan_mof_2y", return_value=quote) as fetch:
+                    result = read("JPY", day, curve=curve)
+                fetch.assert_called_once_with(day, client=self.n["requests"])
+                self.assertEqual(result, (0.0, "2026-12-25", "Japan MOF 2Y constant maturity"))
+                self.assertEqual(curve["series_id"], "2Y")
+                self.assertEqual("curve_date" in curve, optional)
+                if optional:
+                    self.assertEqual((curve["curve_date"], curve["yield_5y_id"], curve["yield_10y_id"]),
+                                     ("2026-12-25", "5Y", "10Y"))
+
+    def test_japan_series_cannot_be_invented_for_a_new_quote(self):
+        day = "2027-01-02"
+        self.n["datetime"] = type("Clock", (datetime,), {"now": staticmethod(lambda: datetime(2027, 1, 2))})
+        read = self.n["get_genuine_2y_yield_historical"]
+        for fields in ({}, {"series_id": None}, {"series_id": "20Y"}, {"series_id": "2Y "}):
+            with self.subTest(fields=fields):
+                quote = dict(fields, observation_date="2026-12-25", source="Japan MOF 2Y constant maturity",
+                             value=0.1, yield_5y=0.2, yield_10y=0.3)
+                curve = {}
+                with patch("official_yields.fetch_japan_mof_2y", return_value=quote) as fetch:
+                    self.assertIsNone(read("JPY", day, curve=curve)[0])
+                fetch.assert_called_once()
+                self.assertEqual(curve, {})
+
     def test_live_yield_series_ids_use_exact_observation_source_without_new_requests(self):
         self.n['use_live_core_cache'] = lambda *args: True
         for code, source, expected in (

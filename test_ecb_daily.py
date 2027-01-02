@@ -30,6 +30,81 @@ class ECBTests(unittest.TestCase):
         self.response.url = ecb.PUBLICATION
         self.response.iter_content.return_value = [bulletin()]
 
+    def test_bad_clock_stops_before_request_with_or_without_cache(self):
+        from zoneinfo import ZoneInfo
+        clocks = [None, "", False, NOW.replace(tzinfo=None),
+                  NOW.replace(tzinfo=timezone(timedelta(hours=15))),
+                  NOW.replace(tzinfo=timezone(timedelta(seconds=1))),
+                  datetime(2026, 3, 29, 2, 30, tzinfo=ZoneInfo('Europe/Berlin')),
+                  datetime.max.replace(tzinfo=timezone.utc)]
+        raw = json.dumps(ecb.parse_bulletin(bulletin(), NOW)).encode()
+        with patch("shared_snapshot._get") as get:
+            for cached in (False, True):
+                if cached:
+                    self.path.write_bytes(raw)
+                for bad in clocks:
+                    with self.subTest(clock=bad, cached=cached):
+                        with self.assertRaises(ValueError):
+                            ecb.collect(self.client, self.path, lambda: bad)
+                        with self.assertRaises(ValueError):
+                            ecb.parse_bulletin(bulletin(), bad)
+                        self.assertIsNone(ecb.decode_current(raw, bad))
+                        self.assertIsNone(ecb.pinned_bulletin('3' * 40, self.path.parent, bad))
+            get.assert_not_called()
+        self.client.get.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_publication_rechecks_after_disk_flush(self):
+        cutoff = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+        before = cutoff - timedelta(microseconds=1)
+        prior = json.dumps(ecb.parse_bulletin(
+            bulletin().replace(b"2026-12-11", b"2026-12-10"), NOW - timedelta(days=1))).encode()
+        self.path.write_bytes(prior)
+        for last in (None, '', before - timedelta(microseconds=1), cutoff, cutoff + timedelta(seconds=1)):
+            with self.subTest(last=last), self.assertRaises(ValueError):
+                ecb.collect(self.client, self.path, iter([NOW, before, last]).__next__)
+            self.assertEqual(self.path.read_bytes(), prior)
+            self.assertEqual(list(self.path.parent.glob('.ecb-daily-*')), [])
+        self.assertEqual(ecb.collect(self.client, self.path, iter([NOW, NOW, before]).__next__), 'UPDATED')
+        self.assertEqual(ecb.read_current(self.path, before)['retrieved_at'], NOW.isoformat())
+        self.assertIsNone(ecb.read_current(self.path, cutoff))
+
+    def test_read_crossing_cutoff_cannot_report_current_or_render(self):
+        cutoff = datetime(2026, 12, 14, 15, tzinfo=timezone.utc)
+        before = cutoff - timedelta(microseconds=1)
+        raw = json.dumps(ecb.parse_bulletin(bulletin(), NOW)).encode()
+        self.path.write_bytes(raw)
+        for last in (cutoff, None, before - timedelta(seconds=1)):
+            with self.assertRaises(ValueError):
+                ecb.collect(self.client, self.path, iter([before, last]).__next__)
+            with patch.object(ecb, "PATH", self.path), patch.object(ecb, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = [before, last]
+                ui = MagicMock()
+                ecb.render_daily(ui)
+                ui.columns.assert_not_called()
+                ui.info.assert_called_once()
+        self.client.get.assert_not_called()
+
+    def test_real_elapsed_time_across_autumn_fold(self):
+        from zoneinfo import ZoneInfo
+        early = datetime(2026, 10, 25, 2, 55, tzinfo=ZoneInfo("Europe/Berlin"))
+        late = early.replace(minute=5, fold=1)
+        self.response.iter_content.return_value = [bulletin().replace(b"2026-12-11", b"2026-10-23")]
+        with self.assertRaises(ValueError):
+            ecb.collect(self.client, self.path, iter([late, early, early]).__next__)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(ecb.collect(self.client, self.path, iter([early, late, late]).__next__), 'UPDATED')
+        self.assertEqual(ecb.read_current(self.path, late)['retrieved_at'], late.astimezone(timezone.utc).isoformat())
+
+    def test_fallback_rejects_rewound_clock(self):
+        raw = json.dumps(ecb.parse_bulletin(bulletin(), NOW)).encode()
+        for delay, expected in ((-1, 0), (0, 1), (1, 1)):
+            ui = MagicMock()
+            with patch.object(ecb, 'PATH', self.path), patch.object(ecb, 'datetime', wraps=datetime) as clock:
+                clock.now.side_effect = [NOW + timedelta(seconds=1), NOW + timedelta(seconds=1 + delay)]
+                ecb.render_daily(ui, lambda: raw)
+            self.assertEqual(ui.columns.call_count, expected)
+
     def test_routine_refresh_respects_provider_reservation_and_disable_switch(self):
         workflow = (Path(__file__).parent / '.github/workflows/live_data_collection.yml').read_text()
         self.assertEqual(workflow.count('run: python ecb_daily.py'), 1)

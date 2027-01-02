@@ -123,7 +123,9 @@ class CMEContextLinksTests(unittest.TestCase):
         dataframe.assert_called_once_with(rows)
         cached_frame.__getitem__.assert_called_once_with(columns)
         table.assert_called_once()
-        self.assertEqual(table.call_args.kwargs["display_columns"], (0, 1))
+        sidebar_columns = table.call_args.kwargs["display_columns"]
+        self.assertEqual([columns[i] for i in sidebar_columns],
+                         ["Währung", "Perzentil", "Status / Warnung"])
 
 
 if __name__ == "__main__":

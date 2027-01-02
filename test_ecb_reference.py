@@ -25,6 +25,16 @@ def parse(raw, retrieved=NOW, now=NOW):
 
 
 class ECBReferenceTests(unittest.TestCase):
+    def test_nonexistent_wall_time_and_invalid_offsets(self):
+        from datetime import timedelta, timezone
+        from zoneinfo import ZoneInfo
+        for bad in (datetime(2026, 3, 29, 2, 30, tzinfo=ZoneInfo('Europe/Berlin')),
+                    NOW.replace(tzinfo=timezone(timedelta(seconds=30))),
+                    NOW.replace(tzinfo=timezone(timedelta(hours=15)))):
+            for retrieved, now in ((bad, bad), (NOW, bad), (bad, NOW)):
+                with self.subTest(retrieved=retrieved, now=now), self.assertRaises(ValueError):
+                    parse(fixture('2026-03-27' if bad.month == 3 else FRIDAY), retrieved, now)
+
     def test_exact_value_order_provenance_and_isolation(self):
         raw = b'\xef\xbb\xbf' + fixture().replace(b'1.2300,A,F,JPY,0,4', b'123.45,A,F,JPY,0,2')
         result = parse(raw)

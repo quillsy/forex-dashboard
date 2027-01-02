@@ -27,6 +27,37 @@ class LiveContextTests(unittest.TestCase):
         ns['FRED_KEY']='unused';ns['get_fred_data_historical']=Mock(return_value=(21.5,"2024-01-03",True))
         self.assertEqual(ns['get_vix_value']('2024-01-03'),21.5)
 
+    def test_incomplete_or_unconfirmed_history_does_not_imply_normal_conditions(self):
+        import pandas as pd
+        ns = load_functions()
+        ns.update(pd=pd, FRED_KEY=None, YIELD_SERIES={"USD":"fixture"},
+                  get_vix_value=Mock(return_value=18.0), get_cpi_yoy_value=Mock(return_value=2.0),
+                  _pmi_observation=Mock(return_value={"value":52.0}),
+                  get_gdp_yoy_value=Mock(return_value=1.5),
+                  get_unemployment_value=Mock(return_value=4.5),
+                  get_fred_data_historical=Mock(return_value=(3.0, "2024-01-03", True)))
+        def result():
+            return ns["detect_market_regime"]("USD", "2024-01-03")
+        self.assertEqual(result(), "Normal")
+        for key, bad in (("get_cpi_yoy_value", None), ("get_cpi_yoy_value", False),
+                         ("get_unemployment_value", float("nan")), ("get_gdp_yoy_value", None),
+                         ("get_fred_data_historical", (4.5, "2024-01-02", True)),
+                         ("get_fred_data_historical", (3.0, "2024-01-03", False)),
+                         ("get_fred_data_historical", (None, None, False))):
+            with self.subTest(key=key):
+                original=ns[key].return_value
+                ns[key].return_value=bad
+                self.assertIn("Unbekannt",result())
+                ns[key].return_value=original
+        ns["get_fred_data_historical"].reset_mock()
+        ns["_pmi_observation"].return_value={"value":None}
+        self.assertIn("Unbekannt",result())
+        ns["_pmi_observation"].side_effect=ValueError("UNTRUSTED_LABEL")
+        self.assertIn("Unbekannt",result())
+        ns["get_fred_data_historical"].assert_not_called()
+        ns["get_vix_value"].return_value=23.0
+        self.assertEqual(result(), "Risk-Off")
+
     def test_no_historical_vix_substitutes_or_future_values(self):
         ns=load_functions()
         ns.update(use_live_core_cache=lambda *a:False,FRED_KEY="unused",get_fred_data=Mock(),
@@ -81,7 +112,19 @@ class LiveContextTests(unittest.TestCase):
             rows = ns['compute_checklist_snapshot']({})
             self.assertEqual(len(rows), 10)
             self.assertTrue(all(row['confidence'] is None for row in rows))
-            self.assertTrue(all(row['data_quality'] == 0 for row in rows))
+            self.assertTrue(all(row['data_quality'] is None for row in rows))
+            self.assertTrue(all(row['divergence'] is None for row in rows))
+            import live_data
+            for measured in (0, 100):
+                details = {**dict.fromkeys(live_data.FACTORS, 0.0 if measured else None),
+                           "_completeness": measured, "_live_checked": True,
+                           "_missing": [] if measured else list(live_data.FACTORS)}
+                ns['compute_currency_professional_score_and_regime_custom'].return_value = (0, 'Unknown', 0, 0, details)
+                seen = ns['compute_checklist_snapshot']({})
+                self.assertEqual(len(seen), 10)
+                self.assertTrue(all(row['confidence'] is None for row in seen))
+                self.assertTrue(all(row['data_quality'] == measured for row in seen))
+                self.assertTrue(all(row['divergence'] == (divergence if measured else None) for row in seen))
 
     def correction_rows(self, correction, details):
         # Execute the actual market-context table loop, not a replica formatter.
@@ -118,9 +161,10 @@ class LiveContextTests(unittest.TestCase):
     def test_missing_historical_correction_is_not_zero(self):
         self.assertEqual(self.correction_rows(None, {}), ['N/A'] * 8)
 
-    def policy_chart(self, manual=False):
+    def policy_chart(self, manual=False, rate=9.0):
         import pandas as pd
         from types import SimpleNamespace
+        from dashboard_ui import format_policy_rate
         tab = next(node for node in ast.walk(TREE) if isinstance(node, ast.With)
                    and any(isinstance(item.context_expr, ast.Name) and item.context_expr.id == 'tab3'
                            for item in node.items))
@@ -135,8 +179,9 @@ class LiveContextTests(unittest.TestCase):
               'CURRENCIES': {'USD': {'wb_code': 'USA', 'name': 'US Dollar'},
                              'JPY': {'wb_code': 'JPN', 'name': 'Japanese Yen'}},
               'get_country_rate': lambda code, *args, **kwargs: (
-                  (9.0, None, 'MANUAL OVERRIDE' if manual else 'Federal Reserve') if code == 'USA'
+                  (rate, None, 'MANUAL OVERRIDE' if manual else 'Federal Reserve') if code == 'USA'
                   else (None, None, 'UNAVAILABLE')),
+              'format_policy_rate': format_policy_rate,
               'use_live_core_cache': lambda: True, 'FRED_KEY': None,
               'finite_number': lambda value: value if value is not None and pd.notna(value) else None}
         exec(compile(ast.Module(body=tab.body[start:end], type_ignores=[]), '<policy-chart>', 'exec'), ns)
@@ -151,7 +196,7 @@ class LiveContextTests(unittest.TestCase):
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['MANUAL OVERRIDE', 'UNAVAILABLE'])
         self.assertNotIn('Quelle', bar.call_args.kwargs['hovertemplate'])
         self.assertNotIn('%{customdata}', bar.call_args.kwargs['hovertemplate'])
-        self.assertIn('%{y:.2f}%', bar.call_args.kwargs['hovertemplate'])
+        self.assertIn('%{text}', bar.call_args.kwargs['hovertemplate'])
         self.assertEqual(bar.call_args.kwargs['text'], ['9.00%', 'N/A'])
         self.assertNotIn('Tooltip', ui.warning.call_args.args[0])
         self.assertEqual(ns['df_rates_plot'].iloc[0]['Zinssatz'], 9.0)
@@ -164,9 +209,19 @@ class LiveContextTests(unittest.TestCase):
         self.assertEqual(figure.update_layout.call_args.kwargs['title'], '<b>Zentralbank-Leitzinsen der G8</b>')
         self.assertEqual(list(bar.call_args.kwargs['customdata']), ['Federal Reserve', 'UNAVAILABLE'])
         self.assertEqual(list(bar.call_args.kwargs['x']), ['USD', 'JPY'])
-        self.assertIn('%{y:.2f}%', bar.call_args.kwargs['hovertemplate'])
+        self.assertIn('%{text}', bar.call_args.kwargs['hovertemplate'])
         self.assertNotIn('%{customdata}', bar.call_args.kwargs['hovertemplate'])
         self.assertEqual(figure.update_layout.call_args.kwargs['xaxis']['tickangle'], 0)
+
+    def test_chart_and_hover_preserve_small_nonzero_rates_and_fractional_steps(self):
+        for manual in (False, True):
+            for value, label in ((0.001, "0.001%"), (-0.001, "-0.001%"), (2.375, "2.375%"),
+                                 (0, "0.00%"), (-0.0, "0.00%"), (2.5, "2.50%")):
+                ns, _, bar, _ = self.policy_chart(manual, value)
+                self.assertEqual(bar.call_args.kwargs['text'], [label, "N/A"])
+                self.assertIn("%{text}", bar.call_args.kwargs['hovertemplate'])
+                self.assertNotIn("%{y:", bar.call_args.kwargs['hovertemplate'])
+                self.assertEqual(ns['df_rates_plot'].iloc[0]['Zinssatz'], value)
 
 
 

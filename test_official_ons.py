@@ -560,6 +560,131 @@ class LabourTests(unittest.TestCase):
                                   'FRESH', checked.isoformat())
             self.assertEqual(eligible(record, at, factor='Arbeitsmarkt', currency='GBP')[0],expected)
 
+    # Confirmed ONS LMS releases. Date labels in the API describe the middle
+    # month. The April local midnight is still the previous day in UTC.
+    LMS_ISSUES = (
+        ('2026-12-15T07:00:00+00:00', '2026-12-15T00:00:00Z', '2026 SEP', '2026 AUG-OCT'),
+        ('2027-01-19T07:00:00+00:00', '2027-01-19T00:00:00Z', '2026 OCT', '2026 SEP-NOV'),
+        ('2027-02-16T07:00:00+00:00', '2027-02-16T00:00:00Z', '2026 NOV', '2026 OCT-DEC'),
+        ('2027-03-16T07:00:00+00:00', '2027-03-16T00:00:00Z', '2026 DEC', '2026 NOV-JAN'),
+        ('2027-04-20T06:00:00+00:00', '2027-04-19T23:00:00Z', '2027 JAN', '2026 DEC-FEB'),
+    )
+
+    def lms_payload(self, issue):
+        _, stamp, middle, label = self.LMS_ISSUES[issue]
+        data = self.fixture(middle, label)
+        data['description']['releaseDate'] = stamp
+        return data
+
+    def test_lms_known_cutoffs_stop_old_issues_and_never_grant_a_release(self):
+        from official_ons import parse_ons_labour
+        from zoneinfo import ZoneInfo
+
+        for i in range(1, len(self.LMS_ISSUES)):
+            with self.subTest(issue=i):
+                scheduled = self.LMS_ISSUES[i][0]
+                at = datetime.fromisoformat(scheduled)
+                self.assertEqual(at.astimezone(ZoneInfo('Europe/London')).hour, 7)
+                before = at - timedelta(microseconds=1)
+                old, new = self.lms_payload(i-1), self.lms_payload(i)
+                previous = parse_ons_labour(old, now=before)
+                self.assertEqual(previous['next_due_at'], scheduled)
+                self.assertEqual(previous['next_due_precision'], 'official_scheduled_time')
+                with self.assertRaisesRegex(ValueError, 'ONS_FUTURE_RELEASE'):
+                    parse_ons_labour(new, now=before)
+                with self.assertRaisesRegex(ValueError, 'ONS_RELEASE_DUE'):
+                    parse_ons_labour(old, now=at)
+                current = parse_ons_labour(new, now=at)
+                self.assertEqual(current['release_date_known'], scheduled[:10])
+                self.assertIsNone(current['published_at'])
+                self.assertTrue(current['needs_hourly_check'])
+                if i == len(self.LMS_ISSUES)-1:
+                    self.assertIsNone(current['next_due_at'])
+                    self.assertNotIn('next_due_precision', current)
+
+    def test_lms_rejects_relabelled_or_premature_windows(self):
+        from official_ons import parse_ons_labour
+
+        for i, issue in enumerate(self.LMS_ISSUES):
+            for other in (i-1, i+1):
+                if not 0 <= other < len(self.LMS_ISSUES):
+                    continue
+                with self.subTest(issue=i, wrong_window=other):
+                    data = self.lms_payload(i)
+                    data['months'] = self.lms_payload(other)['months']
+                    with self.assertRaisesRegex(ValueError, 'ONS_ROLLING_PERIOD_MISMATCH'):
+                        parse_ons_labour(data, now=datetime.fromisoformat(issue[0]))
+
+    def test_lms_no_missing_deadline_or_late_recheck_can_revive_prior_vintage(self):
+        from official_ons import parse_ons_labour
+        from live_data import build_record, eligible
+
+        for i in range(1, len(self.LMS_ISSUES)):
+            at = datetime.fromisoformat(self.LMS_ISSUES[i][0])
+            before = at - timedelta(microseconds=1)
+            for version, checked, expected in ((i-1, before, False), (i-1, at, False),
+                                                (i, before, False), (i, at, True)):
+                with self.subTest(issue=i, version=version, check=checked):
+                    observation = parse_ons_labour(self.lms_payload(version),
+                                                   now=at if version == i else before)
+                    observation.pop('next_due_at')
+                    observation.pop('next_due_precision', None)
+                    observation['checked_at'] = checked.isoformat()
+                    row = build_record('Arbeitsmarkt', 10, observation, 'FRESH', checked.isoformat())
+                    self.assertEqual(eligible(row, at, 'Arbeitsmarkt', 'GBP')[0], expected)
+
+    def test_lms_calendar_recovers_missing_metadata_without_editing_old_rows(self):
+        from official_ons import fetch_ons_labour
+        from live_data import build_record
+        from test_release_calendar import batch, events
+
+        for i in range(len(self.LMS_ISSUES)-1):
+            with self.subTest(issue=i):
+                at = datetime.fromisoformat(self.LMS_ISSUES[i][0])
+                obs = fetch_ons_labour(session=session_for(self.lms_payload(i)), now=at)
+                target = self.LMS_ISSUES[i+1][0][:10]
+                core = batch(at)
+                row = build_record('Arbeitsmarkt', 10, obs, 'FRESH', at.isoformat(), currency='GBP')
+                core['currencies']['GBP']['Arbeitsmarkt'] = row
+                for missing in (False, True):
+                    if missing:
+                        row.pop('next_due_at', None)
+                        row['observation'].pop('next_due_at', None)
+                        row['observation'].pop('next_due_precision', None)
+                    original = copy.deepcopy(core)
+                    result = [(e.date, e.clock) for e in events(core, at)
+                              if (e.currency, e.factor) == ('GBP', 'Arbeitsmarkt')]
+                    self.assertEqual(result, [(target, '08:00')])
+                    self.assertEqual(core, original)
+                row['next_due_at'] = (at + timedelta(days=1)).isoformat()
+                self.assertEqual(events(core, at), [])
+
+    def test_lms_last_release_ages_and_new_observed_windows_do_not_inherit_a_due(self):
+        from official_ons import parse_ons_labour
+        from live_data import build_record, eligible
+
+        # A re-fetch never extends the existing 90-day age limit.
+        expires = datetime(2027, 2, 28, tzinfo=timezone.utc) + timedelta(days=90)
+        for checked, expected in ((expires-timedelta(microseconds=1), True), (expires, False)):
+            observation = parse_ons_labour(self.lms_payload(-1), now=checked)
+            row = build_record('Arbeitsmarkt', 10, observation, 'AGING', checked.isoformat())
+            self.assertEqual(row['expires_at'], expires.isoformat())
+            self.assertEqual(eligible(row, checked, 'Arbeitsmarkt', 'GBP')[0], expected)
+        # Simulate a later real response. This date is not a forecast.
+        now = datetime(2027, 5, 24, 10, tzinfo=timezone.utc)
+        newer = self.fixture('2027 FEB', '2027 JAN-MAR')
+        newer['description']['releaseDate'] = '2027-05-23T23:00:00Z'
+        observation = parse_ons_labour(newer, now=now)
+        self.assertEqual(observation['reference_period'], '2027-01-01/2027-03-31')
+        self.assertIsNone(observation['next_due_at'])
+        self.assertTrue(observation['needs_hourly_check'])
+        row = build_record('Arbeitsmarkt', 10, observation, 'AGING', now.isoformat())
+        self.assertTrue(eligible(row, now, 'Arbeitsmarkt', 'GBP')[0])
+        self.assertFalse(eligible(row, now+timedelta(hours=1), 'Arbeitsmarkt', 'GBP')[0])
+        newer['months'] = self.lms_payload(-2)['months']
+        with self.assertRaisesRegex(ValueError, 'ONS_ROLLING_PERIOD_MISMATCH'):
+            parse_ons_labour(newer, now=now)
+
     def test_labour_calendar_deadline_and_hourly_checks(self):
         from official_ons import parse_ons_labour
         from zoneinfo import ZoneInfo
@@ -609,8 +734,27 @@ class LabourTests(unittest.TestCase):
                 observation = parse_ons_labour(self.release_fixture(), now=datetime(2026, 10, 13, tzinfo=timezone.utc))
                 observation.pop('next_due_at', None)
                 observation['release_date_known'] = vintage
+                observation['checked_at'] = check.isoformat()
                 record = build_record('Arbeitsmarkt', 10, observation, 'FRESH', check.isoformat())
                 self.assertEqual(eligible(record, check, factor='Arbeitsmarkt', currency='GBP')[0], expected)
+
+    def test_later_factor_clock_cannot_revive_a_pre_release_source_check(self):
+        from official_ons import parse_ons_labour, LABOUR_2026_OCTOBER_DUE
+        from live_data import build_record, eligible
+
+        at = LABOUR_2026_OCTOBER_DUE
+        old = parse_ons_labour(self.release_fixture(), now=at.replace(day=13))
+        old.pop('next_due_at')
+        old['release_date_known'] = '2026-10-20'
+        record = build_record('Arbeitsmarkt', 10, old, 'FRESH', at.isoformat())
+        self.assertFalse(eligible(record, at, 'Arbeitsmarkt', 'GBP')[0])
+        for i in range(1, len(self.LMS_ISSUES)):
+            with self.subTest(issue=i):
+                at = datetime.fromisoformat(self.LMS_ISSUES[i][0])
+                obs = parse_ons_labour(self.lms_payload(i), now=at)
+                obs['checked_at'] = (at - timedelta(microseconds=1)).isoformat()
+                record = build_record('Arbeitsmarkt', 10, obs, 'FRESH', at.isoformat())
+                self.assertFalse(eligible(record, at, 'Arbeitsmarkt', 'GBP')[0])
 
     def test_labour_reader_requires_exact_source_and_check_after_release(self):
         from official_ons import parse_ons_labour

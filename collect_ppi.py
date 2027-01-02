@@ -7,12 +7,15 @@ import re
 import sys
 import tempfile
 from calendar import monthrange
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from zipfile import ZipFile
 
 from ppi_international import ONS, OGL, BFS, CH_PACKAGES, DATA, FILES, SERIES, read, rows_for, window
+from ppi_export import parse_ppi_json
+from research_clock import instant, stamp as read_stamp
 from ppi_us import BLS_API, BLS_SERIES_IDS, research_snapshot
 
 REPORT = "https://www.bls.gov/news.release/ppi.htm"
@@ -55,6 +58,16 @@ def rounded(x):
 def us_prices(payload, report, stamp):
     """Match both the exact series and all four rates against the BLS release."""
     from bs4 import BeautifulSoup
+
+    def rate_matches(text, expected):
+        # Compare the printed number before a float conversion can turn a
+        # discrepancy into an apparent match, especially around zero.
+        try:
+            rate = Decimal(text)
+        except InvalidOperation:
+            return False
+        return rate.is_finite() and rate == Decimal(str(expected))
+
     snapshot = research_snapshot(payload, stamp)
     date = datetime.strptime(snapshot["period"], "%Y-%m")
     month = "January February March April May June July August September October November December".split()[date.month-1]
@@ -66,8 +79,8 @@ def us_prices(payload, report, stamp):
             and "Seasonally adjusted 1-month percent change" in " ".join(rows[0]))
     for key, code in (("headline", "4"), ("core", "49104")):
         row = one(r for r in rows if r[1:3] == ["FD", code])
-        require(len(row) == 10 and float(row[4]) == snapshot[key]["yoy_pct"]
-                and float(row[-1]) == snapshot[key]["mom_pct"])
+        require(len(row) == 10 and rate_matches(row[4], snapshot[key]["yoy_pct"])
+                and rate_matches(row[-1], snapshot[key]["mom_pct"]))
     require(len(rows_for("USD", snapshot, stamp)) == 2)
     return snapshot
 
@@ -154,7 +167,7 @@ def swiss_assets(catalog, stamp, *, historical=False):
         require(item["ids"]["gnp"] == CH_PACKAGES[start.date().isoformat()]
                 and desc["bibliography"]["period"] == beginning + "-" + end)
         bfs = item["bfs"]
-        require(datetime.fromisoformat(bfs["embargo"].replace("Z", "+00:00")) == start
+        require(read_stamp(bfs["embargo"]) == start
                 and bfs["provisional"] is False
                 and (bfs["lifecycleGroup"] == "CURRENT" or
                      (historical is True and bfs["lifecycleGroup"] == "NON_CURRENT")))
@@ -221,17 +234,29 @@ def request(url, *, post=False, limit=4_000_000):
         with session.request("POST" if post else "GET", url, stream=True,
                              json={"seriesid": list(BLS_SERIES_IDS)} if post else None,
                              timeout=(5, 15), allow_redirects=False) as response:
-            require(response.status_code == 200)
+            expected = requests.Request("POST" if post else "GET", url).prepare().url
+            require(response.status_code == 200 and not response.history and response.url == expected)
+            fields = {name.lower(): value for name, value in response.headers.items()}
+            require("content-range" not in fields)
+            length = fields.get("content-length")
+            if length is not None:
+                require(isinstance(length, str) and re.fullmatch(r"[0-9]{1,12}", length))
+                require("transfer-encoding" not in fields and 0 < int(length) <= limit)
             result = bytearray()
             for chunk in response.iter_content(16384):
                 result.extend(chunk)
                 require(len(result) <= limit)
+            require(result)
+            if length is not None and fields.get("content-encoding", "identity").lower() == "identity":
+                require(len(result) == int(length))
             return bytes(result)
 
 
 def collect(currency, stamp, fetch=request):
+    stamp = instant(stamp)
+    require(window(currency, stamp))
     if currency == "USD":
-        payload = json.loads(fetch(BLS_API, post=True))
+        payload = parse_ppi_json(fetch(BLS_API, post=True))
         return us_prices(payload, fetch(REPORT), stamp)
     if currency == "GBP":
         url = uk_asset(fetch(ONS, limit=1_000_000), stamp)
@@ -239,7 +264,7 @@ def collect(currency, stamp, fetch=request):
     require(currency == "CHF")
     _, start, _ = window("CHF", stamp)
     url = BFS + "packages/" + CH_PACKAGES[start.date().isoformat()] + "/assets/de"
-    book, note = swiss_assets(json.loads(fetch(url)), stamp)
+    book, note = swiss_assets(parse_ppi_json(fetch(url)), stamp)
     return swiss_prices(fetch(book), fetch(note), stamp)
 
 
@@ -266,14 +291,61 @@ def ledger(folder):
     require(type(attempts) is dict and set(attempts) == set(FILES))
     for key, entry in attempts.items():
         require(set(entry) == {"period", "started_at"})
-        start = datetime.fromisoformat(entry["started_at"])
+        start = read_stamp(entry["started_at"])
         interval = window(key, start)
         require(interval and interval[0] == entry["period"])
     return attempts
 
 
+@contextmanager
+def reservation_lock(folder):
+    """Serialize ledger changes in the POSIX collection directory."""
+    import fcntl
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(directory)
+
+
+def _proof(currency, period, start):
+    return {"currency": currency, "period": period, "started_at": instant(start).isoformat()}
+
+
+def _pending(folder, currency):
+    require(currency in FILES or currency == "EUR")
+    return folder / f".attempt-{currency}.ready.json"
+
+
+def record_reservation(folder, currency, period, start):
+    # This local file never travels with the public ledger. A checkout of the
+    # already reserved month must not be able to start a second request.
+    save(_pending(folder, currency), _proof(currency, period, start))
+
+
 def reserve(folder, now):
+    with reservation_lock(folder):
+        return _reserve(folder, now)
+
+
+def _predecessor_issue(snapshot, reserved_month):
+    """Diagnose the local baseline without exposing its contents or retrying."""
+    if snapshot is None:
+        return "PREVIOUS_MISSING_OR_UNREADABLE"
+    month = snapshot.get("period") if isinstance(snapshot, dict) else None
+    if (not isinstance(month, str)
+            or not re.fullmatch(r"(?!0000)[0-9]{4}-(?:0[1-9]|1[0-2])", month)):
+        return "PREVIOUS_MONTH_INVALID"
+    # A failed attempt can leave an older snapshot, never a later one.
+    if month > reserved_month:
+        return "PREVIOUS_MONTH_AHEAD_OF_LEDGER"
+    return None
+
+
+def _reserve(folder, now):
     """At most one new monthly attempt per automated source, after a publication buffer."""
+    now = instant(now)
     attempts = ledger(folder)
     due = []
     for currency in attempts:
@@ -284,26 +356,88 @@ def reserve(folder, now):
         if attempts[currency]["period"] >= period or now < start + timedelta(minutes=15):
             continue
         existing = read(folder / FILES[currency])
-        if not existing or existing.get("period", "") >= period:
+        issue = _predecessor_issue(existing, attempts[currency]["period"])
+        if issue:
+            # Only known codes are logged. The workflow consumes stdout as a currency list.
+            print(f"PPI_{currency}_{issue}", file=sys.stderr)
             continue
         attempts[currency] = {"period": period, "started_at": now.isoformat()}
         due.append(currency)
     if due:
         save(folder / ATTEMPTS, attempts)
+        for currency in due:
+            record_reservation(folder, currency, attempts[currency]["period"], now)
     return due
 
 
-def refresh(folder, currency, now, fetch=request):
+def claim_once(folder, currency, period, start):
+    """Only the directory which made a new reservation may consume it."""
+    pending = _pending(folder, currency)
+    with reservation_lock(folder):
+        require(read(pending) == _proof(currency, period, start))
+        _consume(folder, currency, period, pending)
+
+
+def _consume(folder, currency, period, pending):
+    require(re.fullmatch(r"[0-9]{4}-[0-9]{2}" + (r"-[0-9]{2}" if currency == "EUR" else ""), period))
+    marker = folder / f".attempt-{currency}-{period}.used"
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise ValueError("Reservation already used") from None
+    os.close(fd)
+    pending.unlink()
+    if os.name == "posix":
+        directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def refresh(folder, currency, now, fetch=request, *, clock=None):
     """Called only after the new reservation was committed and pushed successfully."""
+    now = instant(now)
+    if clock is None:
+        clock = lambda: datetime.now(timezone.utc)
+    require(callable(clock))
     attempt = ledger(folder)[currency]
-    start = datetime.fromisoformat(attempt["started_at"])
+    start = read_stamp(attempt["started_at"])
     period, _, _ = window(currency, now)
     require(timedelta(0) <= now - start < timedelta(minutes=15) and period == attempt["period"])
     path = folder / FILES[currency]
     old = read(path)
-    require(old and old["period"] < period)
-    updated = collect(currency, now, fetch)
-    require(updated["period"] == period and len(rows_for(currency, updated, now)) == 2)
+    require(_predecessor_issue(old, period) is None and old["period"] < period)
+    claimed = False
+    # The reservation must still be valid after each transfer and after parsing.
+    last = now
+
+    def checked_time():
+        nonlocal last
+        require(ledger(folder)[currency] == attempt and read(path) == old)
+        sampled = instant(clock())
+        require(last <= sampled < start + timedelta(minutes=15))
+        schedule = window(currency, sampled)
+        require(schedule and schedule[0] == period)
+        last = sampled
+        return sampled
+
+    def guarded_fetch(*args, **kwargs):
+        nonlocal claimed
+        checked_time()
+        if not claimed:
+            claim_once(folder, currency, period, start)
+            claimed = True
+            checked_time()
+        response = fetch(*args, **kwargs)
+        checked_time()
+        return response
+
+    updated = collect(currency, now, guarded_fetch)
+    require(claimed)
+    completed = checked_time()
+    updated["retrieved_at"] = completed.isoformat()
+    require(updated["period"] == period and len(rows_for(currency, updated, completed)) == 2)
     save(path, updated)
 
 

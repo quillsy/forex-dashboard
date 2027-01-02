@@ -6,7 +6,9 @@ import sys
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from collect_ppi import DATA, read, request, require, save
+from research_clock import instant
+from collect_ppi import (DATA, claim_once, read, record_reservation, request, require,
+                         reservation_lock, save)
 
 BERLIN = ZoneInfo("Europe/Berlin")
 FILE = "de_curve.json"
@@ -39,14 +41,23 @@ def _parse(blob, years, day):
     return {"series": code, "rate": float(value)}
 
 
-def _stamp(day, raw, now):
+# Only the initial capture was made the following morning. Its start
+# and finish are not interchangeable, nor a general next-day exemption.
+_SEED_START = datetime(2026, 12, 16, 0, 11, 47, 930241, tzinfo=timezone.utc)
+_SEED_FINISH = datetime(2026, 12, 16, 0, 11, 50, 61462, tzinfo=timezone.utc)
+
+
+def _stamp(day, raw, now, *, reservation=False):
+    from live_data import _strict_stamp
+    now = instant(now)
     ref = date.fromisoformat(day)
-    require(ref.isoformat() == day and ref.weekday() < 5 and now.utcoffset() is not None)
-    stamp = datetime.fromisoformat(raw)
-    require(stamp.utcoffset() == timedelta(0) and stamp <= now)
+    require(ref.isoformat() == day and ref.weekday() < 5)
+    stamp = _strict_stamp(raw)
+    require(stamp is not None and raw.endswith(("Z", "+00:00")) and stamp <= now)
     local = stamp.astimezone(BERLIN)
+    seed = _SEED_START if reservation else _SEED_FINISH
     require(local.date() == ref and local.time() >= time(14, 15)
-            or day == "2026-12-15" and local.date() == date(2026, 12, 16))
+            or day == "2026-12-15" and stamp == seed)
     return stamp
 
 
@@ -73,7 +84,7 @@ def rates_for(day: str, now: datetime) -> dict[int, float]:
 
 def _eligible_day(now):
     import live_data
-    require(now.utcoffset() is not None)
+    now = instant(now)
     local = now.astimezone(BERLIN)
     if local.weekday() >= 5 or local.time() < time(14, 15):
         return None
@@ -83,10 +94,10 @@ def _eligible_day(now):
         return None
     record = core["currencies"]["EUR"]["Geldpolitik"]
     obs = record["observation"]
-    completed = live_data.timestamp(core.get("completed_at"))
+    completed = live_data._strict_stamp(core.get("completed_at"))
     if (completed and completed <= now and obs.get("date") == day and not record.get("last_error")
             and live_data._verified_2y("EUR", obs)
-            and live_data.eligible(record, now, "Geldpolitik", "EUR")[0]):
+            and live_data.eligible(record, now, "Geldpolitik", "EUR", batch=core)[0]):
         return day
     return None
 
@@ -94,7 +105,7 @@ def _eligible_day(now):
 def _state(now):
     entry = read(DATA / ATTEMPT)
     require(set(entry) == {"date", "started_at"})
-    start = _stamp(entry["date"], entry["started_at"], now)
+    start = _stamp(entry["date"], entry["started_at"], now, reservation=True)
     prior = read(DATA / FILE)
     _rates(prior, prior["date"], now)
     require(prior["date"] <= entry["date"])
@@ -102,30 +113,43 @@ def _state(now):
 
 
 def reserve(now):
+    with reservation_lock(DATA):
+        return _reserve(instant(now))
+
+
+def _reserve(now):
     day = _eligible_day(now)
     if not day or day <= _state(now)[0]:
         return False
     save(DATA / ATTEMPT, {"date": day, "started_at": now.astimezone(timezone.utc).isoformat()})
+    record_reservation(DATA, "EUR", day, now)
     return True
 
 
 def refresh(now, fetch=request, *, clock=None):
     """Only publish both legs after validation within the same reservation."""
+    now = instant(now)
+    require(clock is None or callable(clock))
     day, start, previous = reservation = _state(now)
     require(day == _eligible_day(now) and previous < day and timedelta(0) <= now - start < timedelta(minutes=15))
     result = {"date": day}
-    checked = now.astimezone(timezone.utc)
+    checked = now
+    claim_once(DATA, "EUR", day, start)
+    def sample():
+        nonlocal checked
+        sampled = instant(datetime.now(timezone.utc) if clock is None else clock())
+        require(checked <= sampled < start + timedelta(minutes=15))
+        checked = sampled
+
     for years, (code, _) in SERIES.items():
         url = BASE + code[6:] + f"?format=csv&lang=en&startPeriod={day}&endPeriod={day}"
+        require(_state(checked) == reservation and _eligible_day(checked) == day)
+        sample()
         result[str(years)] = _parse(fetch(url, limit=16384), years, day)
         # An overdue first leg cannot authorize a second request. Never
         # backdate the completed curve to the start of its first request.
-        finished = datetime.now(timezone.utc) if clock is None else clock()
-        require(isinstance(finished, datetime) and finished.utcoffset() is not None)
-        finished = finished.astimezone(timezone.utc)
-        require(checked <= finished < start + timedelta(minutes=15))
-        require(_state(finished) == reservation and _eligible_day(finished) == day)
-        checked = finished
+        sample()
+        require(_state(checked) == reservation and _eligible_day(checked) == day)
     result["retrieved_at"] = checked.isoformat()
     _rates(result, day, checked)
     save(DATA / FILE, result)

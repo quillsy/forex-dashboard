@@ -14,7 +14,7 @@ import re
 
 from live_data import (CURRENCIES, FACTORS, MODEL, _macro_validation_error, _provisional,
                        _yield_times, requires_hourly_check)
-from source_contracts import publication_hold
+from source_contracts import publication_hold, us_cpi_annual_error
 
 
 def _check(condition):
@@ -32,11 +32,10 @@ def _same(value, expected):
 
 
 def _timestamp(value):
-    _check(isinstance(value, str))
-    # Python 3.10 needs an explicit UTC offset for the ISO Z suffix.
-    parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-    _check(parsed.tzinfo is not None)
-    return parsed.astimezone(timezone.utc)
+    from live_data import _strict_stamp
+    parsed = _strict_stamp(value)
+    _check(parsed is not None)
+    return parsed
 
 
 def _core(record, currency):
@@ -139,6 +138,8 @@ def _currency(key, record, now):
         if factor in missing:
             _check(isinstance(status, str) and status.startswith("Gesperrt:"))
         else:
+            if code == "USD" and factor == "Inflation":
+                _check(us_cpi_annual_error(observation, record) is None)
             estimate = _provisional(observation)
             if status == "Amtlich vorläufig":
                 _check(estimate and checks is not None)
@@ -163,8 +164,14 @@ def _currency(key, record, now):
                 _check_estimate(code, factor, observation, record["factor_scores"][factor],
                                 completed, checked, verified)
                 estimates.append(factor)
+    # The live writer never evaluates a market regime. Keep only its fixed
+    # status, never an old market label, user text or a contradictory context.
+    context = ("Context nicht geprüft" if record.get("regime") == "Context nicht geprüft"
+               and all(record.get(name) is None for name in
+                       ("correction_score", "trend_score", "surprise_score", "context_score")) else None)
     return {
         "currency": code, "date": day, "model_version": MODEL,
+        **({"regime": context} if context is not None else {}),
         "collector_completed_at": completed.isoformat(), "eligibility_checked_at": checked.isoformat(),
         "hourly_without_timestamp": gaps, "provisional_factors": estimates,
         "core_score": record["core_score"], "core_status": record["core_status"],
@@ -203,8 +210,9 @@ def _pair(key, record, now):
              "NEUTRAL" if delta > -20 else "MID SELL" if delta > -50 else "STRONG SELL")
     _check(signal["signal"] == label and signal["data_quality"] == 100)
     direction = 0 if label == "NEUTRAL" else 1 if delta > 0 else -1
+    from dashboard_ui import signed_score
     row = {"Datum": day.isoformat(), "FX-Paar": pair, "Signal": label,
-           "Divergenz": f"{delta:+.1f}", "Status": status, "Modellversion": MODEL,
+           "Divergenz": signed_score(delta), "Status": status, "Modellversion": MODEL,
            "Collectorabschluss (gespeichert)": completed.isoformat(),
            "Freigabeprüfung (gespeichert)": checked.isoformat()}
     previous, previous_horizon = day, 0
@@ -231,7 +239,10 @@ def _pair(key, record, now):
                 expected = direction * raw_return
                 _same(result, round(expected, 3))
                 _check(outcome["status"] == ("CORRECT" if expected > 0 else "WRONG" if expected < 0 else "NEUTRAL"))
-                formatted = f"{result:+.3f}%"
+                # The stored percentage is rounded. Only the two verified
+                # prices retain the sign of a movement smaller than this unit.
+                shown = expected if round(expected, 3) == 0 else result
+                formatted = signed_score(shown, digits=3) + "%"
             else:
                 _check(result is None and outcome["status"] == "NO_TRADE")
                 formatted = "Kein Trade"

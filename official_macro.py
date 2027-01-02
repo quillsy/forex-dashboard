@@ -79,6 +79,45 @@ def _eurostat_statuses(payload, cube_size):
     return statuses
 
 
+_ABS_SERIES_NOTICES = {
+    "csv_format": "Die ABS-Tabelle ist unlesbar oder enthält unvollständige Zeilen.",
+    "csv_duplicate": "Die ABS-Tabelle enthält doppelte Spalten.",
+    "csv_missing": "In der ABS-Tabelle fehlen Pflichtspalten.",
+    "csv_extra": "Die ABS-Tabelle enthält noch nicht geprüfte Zusatzspalten.",
+    "csv_metadata": "Reihenkennung und Ausgabedatum der ABS-Tabelle sind noch nicht zugeordnet.",
+    "csv_id": "Die zusätzliche Reihenkennung der ABS-Tabelle ist noch nicht zugeordnet.",
+    "csv_vintage": "Das zusätzliche Ausgabedatum der ABS-Tabelle ist noch nicht zugeordnet.",
+    "csv_key": "Die ABS-Reihe entspricht nicht der vorgesehenen Abgrenzung.",
+    "csv_unit": "Einheit oder Skalierung der ABS-Reihe weicht ab.",
+    "csv_period": "Ein ABS-Zeitraum ist ungültig, doppelt oder noch nicht abgeschlossen.",
+    "csv_number": "In der ABS-Reihe fehlt ein gültiger Zahlenwert.",
+    "csv_precision": "Ein ABS-Wert lässt sich nicht verlustfrei speichern.",
+    "csv_status": "Die ABS-Reihe enthält einen ungeklärten Beobachtungsstatus.",
+    "csv_range": "Ein ABS-Wert liegt außerhalb des geprüften Bereichs.",
+    "csv_empty": "Die ABS-Tabelle enthält keine Beobachtungen.",
+    "csv_prior": "Der ABS-Reihe fehlt das passende Vorjahresquartal.",
+    "csv_growth": "Die berechnete BIP-Jahresrate liegt außerhalb des geprüften Bereichs.",
+    "csv_response": "Keine vollständige Antwort der vorgesehenen ABS-Datenquelle bestätigt.",
+}
+
+
+ABS_DIAGNOSTICS = {
+    **{key: ("Invalid ABS series", label) for key, label in _ABS_SERIES_NOTICES.items()},
+    "page_response": ("Invalid ABS release response", "Die Antwort der ABS-Veröffentlichungsseite ist nicht bestätigt."),
+    "clock": ("Invalid ABS clock", "Die ABS-Prüfzeit ist nicht bestätigt."),
+    "series": ("Invalid ABS series", "Die ABS-Datenreihe hat die Inhaltsprüfung nicht bestanden."),
+    "series_newer": ("ABS API lags or conflicts with latest official release",
+                     "Die ABS-Datenreihe nennt einen neueren Zeitraum als die Veröffentlichungsseite."),
+    "page_newer": ("ABS API lags or conflicts with latest official release",
+                   "Die ABS-Veröffentlichungsseite nennt einen neueren Zeitraum als die Datenreihe."),
+    "page": ("Invalid ABS publication", "Die Angaben zur ABS-Veröffentlichung sind nicht eindeutig bestätigt."),
+    "due": ("Scheduled ABS release not yet confirmed", "Die nächste ABS-Ausgabe ist fällig und noch nicht bestätigt."),
+    "changed": ("ABS reading not confirmed", "Der Abgleich mit dem letzten ABS-Stand ist nicht möglich. Die Veröffentlichungsseite ist nicht erreichbar."),
+    "inputs": ("ABS levels not confirmed", "Die ABS-Veröffentlichungsseite ist nicht erreichbar. Die beiden BIP-Quartalswerte können nicht mit der letzten Ausgabe abgeglichen werden."),
+    "paused": ("ABS release page skipped", "Lokale Abrufpause für die ABS-Veröffentlichungsseite. Die Ausgabe bleibt unbestätigt."),
+}
+
+
 def _utc_now(now=None):
     now = now or datetime.now(timezone.utc)
     if now.tzinfo is None:
@@ -1399,3 +1438,22 @@ def fetch_nz_gdp(*, now=None, session=None):
     page = get(url)
     _, _, csv_url, _ = _nz_gdp_release_metadata(page, year, month, checked)
     return parse_nz_gdp(get(csv_url), page, year=year, month=month, now=checked)
+
+
+_JP_GDP_ERRORS = {
+    "ESRI-Ausgabenverweis nicht eindeutig": (
+        "JP_GDP_MENU_PATH_INVALID", "JP_GDP_LATEST_MENU_AMBIGUOUS", "JP_GDP_INDEX_IDENTITY_INVALID",
+        "JP_GDP_MENU_IDENTITY_INVALID", "JP_GDP_SOURCE_URL_INVALID", "JP_GDP_UNEXPECTED_REDIRECT"),
+    "ESRI-Veröffentlichung nicht bestätigt": (
+        "JP_GDP_ARCHIVE_IDENTITY_INVALID", "JP_GDP_ARCHIVE_RELEASE_IDENTITY_INVALID",
+        "JP_GDP_ARCHIVE_SCHEMA_INVALID", "JP_GDP_FUTURE_RELEASE", "JP_GDP_RELEASE_DATE_INVALID",
+        "JP_GDP_RELEASE_NOT_LATEST", "JP_GDP_PERIOD_RELEASE_INVALID"),
+    "ESRI-Datentabelle nicht bestätigt": (
+        "JP_GDP_LEVEL_CSV_AMBIGUOUS", "JP_GDP_CSV_ENCODING_INVALID", "JP_GDP_CSV_RELEASE_PERIOD_CONFLICT",
+        "JP_GDP_LEVEL_INVALID", "JP_GDP_PERIOD_SCHEMA_INVALID", "JP_GDP_QUARTER_GAP_OR_DUPLICATE",
+        "JP_GDP_SAAR_METADATA_MISSING", "JP_GDP_SERIES_IDENTITY_INVALID", "JP_GDP_YEAR_LABEL_INVALID",
+        "JP_GDP_YEAR_MISSING", "JP_GDP_GROWTH_INVALID"),
+    "ESRI-Vorjahresquartal fehlt": ("JP_GDP_MATCHING_PRIOR_QUARTER_MISSING",),
+    "ESRI-Prüfzeit ungültig": ("JP_GDP_CHECK_TIME_INVALID",),
+    "ESRI-Datei zu groß": ("JP_GDP_RESPONSE_TOO_LARGE",),
+}

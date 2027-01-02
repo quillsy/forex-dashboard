@@ -26,9 +26,25 @@ _TIMEOUT_LABELS = {
 }
 
 
-def _timeout_label(parsed, method, options):
+def swiss_asset_get(client, url, *, operation, timeout):
+    """Distinguish two publications sharing the same file host. Never send the label."""
+    options = {"timeout": timeout, "allow_redirects": False}
+    if isinstance(client, CollectorTransport):
+        options["swiss_operation"] = operation
+    return client.get(url, **options)
+
+
+def _timeout_label(parsed, method, options, swiss_operation=None):
     """Identify known public operations without printing request material."""
     host = parsed.hostname
+    if host == "dam-api.bfs.admin.ch" and method == "get" and type(swiss_operation) is str:
+        if re.fullmatch(r"/hub/api/dam/assets/[0-9]+/master", parsed.path):
+            if swiss_operation == "labour":
+                return "CH_LABOUR_FILE"
+            if swiss_operation == "hicp":
+                return "CH_HICP_FILE"
+        if swiss_operation == "hicp" and re.fullmatch(r"/hub/api/dam/assets/[0-9]+", parsed.path):
+            return "CH_HICP_METADATA"
     if (host == "data-api.ecb.europa.eu" and method == "get"
             and parsed.path == "/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV"):
         return "ECB_DEPOSIT_RATE"
@@ -148,6 +164,24 @@ def _private_request(parsed, options):
     return False
 
 
+class AbsSeriesPause(http.RequestException):
+    """Fixed operation tag for a locally skipped ABS data request."""
+    def __init__(self, factor):
+        super().__init__("PROVIDER_COOLDOWN")
+        self.factor = factor
+
+
+def _cooldown_error(method, url, private):
+    if not private and method == "get" and type(url) is str:
+        # Match the two published, keyless index paths exactly. No query,
+        # request options or response text may become part of a diagnostic.
+        if url == "https://data.api.abs.gov.au/rest/data/LF/M13.3.1599.20.AUS.M":
+            return AbsSeriesPause("Arbeitsmarkt")
+        if url == "https://data.api.abs.gov.au/rest/data/ANA_AGG/M1.GPM.20.AUS.Q":
+            return AbsSeriesPause("GDP")
+    return http.RequestException("PROVIDER_COOLDOWN")
+
+
 class CollectorTransport:
     RequestException = http.RequestException
     exceptions = http.exceptions
@@ -161,6 +195,9 @@ class CollectorTransport:
         # never enables writes to the production status file.
         self.durable = durable is True
         self.persistence_failed = False
+        # Process-local time of the latest policy or yield observation.
+        # This is not a successful check and must not extend any data deadline.
+        self.rate_clock_floor = None
         self.responses = {}
         self.usage = {}
         self.cooldown = set()
@@ -297,13 +334,21 @@ class CollectorTransport:
             usage["last_failure_at"] = usage["data_status_at"]
             self._persist_usage(host)
 
+    def record_rate_time(self, stamp):
+        from live_data import _check_instant
+        instant = _check_instant(stamp)
+        if instant is None or (self.rate_clock_floor is not None and instant < self.rate_clock_floor):
+            raise ValueError("RATE_CLOCK_UNCONFIRMED")
+        self.rate_clock_floor = instant
+
     def get(self, url, **kwargs):
         return self.request("get", url, **kwargs)
 
     def post(self, url, **kwargs):
         return self.request("post", url, **kwargs)
 
-    def request(self, method, url, *, before_request=None, after_request=None, **kwargs):
+    def request(self, method, url, *, before_request=None, after_request=None, rate_check=False,
+                swiss_operation=None, **kwargs):
         if os.environ.get("FX_COLLECTOR") != "1":
             raise http.RequestException("LIVE_DATA_IS_COLLECTED_CENTRALLY")
         parsed = urlparse(url)
@@ -335,17 +380,19 @@ class CollectorTransport:
         deadline = self.retry_after.get(host)
         if deadline and deadline > self.clock():
             usage.update(status="PROVIDER_COOLDOWN", retry_after_at=deadline.isoformat())
-            raise http.RequestException("PROVIDER_COOLDOWN")
+            raise _cooldown_error(method, url, private)
         if deadline:
             self.retry_after.pop(host, None)
             usage.pop("retry_after_at", None)
         if host in self.cooldown:
-            raise http.RequestException("PROVIDER_COOLDOWN")
+            raise _cooldown_error(method, url, private)
         if usage["requests_this_run"] >= 80:
             usage["status"] = "RUN_SAFETY_LIMIT"
             self.cooldown.add(host)
             raise http.RequestException("RUN_SAFETY_LIMIT")
         attempted_at = self.clock()
+        if rate_check:
+            self.record_rate_time(attempted_at)
         if before_request is not None:
             before_request(attempted_at)
         usage["last_attempt_at"] = attempted_at.isoformat()
@@ -378,7 +425,7 @@ class CollectorTransport:
                 phase = ("CONNECT" if isinstance(error, http.exceptions.ConnectTimeout) else
                          "READ" if body_timeout or isinstance(error, http.exceptions.ReadTimeout) else "UNSPECIFIED")
                 try:
-                    print("Provider timeout", _timeout_label(parsed, method, kwargs), phase)
+                    print("Provider timeout", _timeout_label(parsed, method, kwargs, swiss_operation), phase)
                 except (OSError, ValueError):
                     pass  # A closed log must not change provider failure handling.
             if isinstance(error, http.exceptions.Timeout):
@@ -386,7 +433,8 @@ class CollectorTransport:
             if isinstance(error, http.exceptions.ConnectionError):
                 raise http.exceptions.ConnectionError("PROVIDER_REQUEST_FAILED") from None
             raise http.RequestException("PROVIDER_REQUEST_FAILED") from None
-        usage["last_checked_at"] = self.clock().isoformat()
+        received = self.clock()
+        usage["last_checked_at"] = received.isoformat()
         usage["status"] = "SUCCESS" if 200 <= response.status_code < 300 else "HTTP_" + str(response.status_code)
         self._record_outcome(usage, usage["status"])
         if response.status_code in (429, 503):
@@ -403,6 +451,9 @@ class CollectorTransport:
         self._persist_usage(host, completed=True, at=attempted_at)
         if after_request is not None:
             after_request(attempted_at)
+        # Preserve provider cooldowns even when a clock sample is inconsistent.
+        if rate_check:
+            self.record_rate_time(received)
         if response.status_code >= 400 or (private and 300 <= response.status_code < 400):
             # Neither provider bodies nor redirect locations belong in UI errors.
             clean = http.Response()
@@ -411,7 +462,7 @@ class CollectorTransport:
             clean.url = "https://" + host
             # Keep the verified year only. A host-level 404 alone cannot prove
             # that the BOJ's new calendar has not been published yet.
-            if (host == "www.boj.or.jp" and method == "get" and not private
+            if (host == "www.boj.or.jp" and method == "get" and rate_check and not private
                     and response.status_code == 404 and kwargs.get("allow_redirects") is False
                     and not kwargs.get("params") and getattr(response, "history", None) == []
                     and getattr(response, "url", None) == url

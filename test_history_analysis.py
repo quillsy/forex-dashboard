@@ -93,9 +93,30 @@ class ArchiveAnalysisTests(TestCase):
         with patch.object(analysis, "load_public_history", return_value=public_history(records, NOW)):
             analysis.render_history_comparison(ui, "USD", "EUR")
         self.assertEqual(ui.left.metric.call_args.args[1], "N/A")
+        self.assertIn("Archiv am 02.11.2026", ui.left.metric.call_args.args[0])
+        self.assertIn("unter 50 %", str(ui.left.caption.mock_calls))
         self.assertIsNone(ui.left.metric.call_args.kwargs["delta"])
         ui.right.metric.assert_not_called()
         ui.right.info.assert_called_once()
+
+    def test_pair_gap_distinguishes_matching_batches_from_unrelated_scores(self):
+        self.assertIn("fehlen", analysis.pair_history_gap([]))
+        rows = public_history({**archived("USD", DAY), **archived("EUR", DAY, 0,
+                               ("Geldpolitik", "PMI"))}, NOW)[0]
+        self.assertEqual(len(rows), 2)
+        original = deepcopy(rows)
+        reason = analysis.pair_history_gap(rows)
+        self.assertIn("PMI", reason)
+        self.assertNotIn("Geldpolitik", reason)
+        self.assertIn("100 %", reason)
+        self.assertNotIn(PRIVATE, reason)
+        self.assertEqual(rows, original)
+        complete = [(key, dict(row, core_score=0, data_quality=100, missing_factors=[]))
+                    for key, row in rows]
+        self.assertIn("Einstiegskurs", analysis.pair_history_gap(complete))
+        self.assertIn("nie zwei", analysis.pair_history_gap(complete[:1] * 2))
+        complete[1][1]["collector_completed_at"] = "2026-11-02T18:17:00+00:00"
+        self.assertIn("nie zwei", analysis.pair_history_gap(complete))
 
     def test_actual_streamlit_selectbox_can_move_between_archived_dates(self):
         from streamlit.testing.v1 import AppTest

@@ -176,6 +176,20 @@ class SnapshotRegressions(unittest.TestCase):
             self.save_pair()
         self.assertFalse(Path('live_signals.json').exists())
 
+    def test_missing_or_contradictory_coverage_cannot_be_archived_as_complete(self):
+        weights = self.ns["CORE_FACTOR_WEIGHTS"]
+        details = dict.fromkeys(weights, 0.0)
+        details.update(_live_checked=True, _missing=[])
+        for case in (details, dict(details, _completeness="100"),
+                     dict(details, PMI=None, _completeness=100),
+                     dict(details, _missing=["PMI"], _completeness=80)):
+            self.ns["compute_currency_details"] = lambda *args: dict(case)
+            with self.assertRaisesRegex(ValueError, "CURRENCY_UNVERIFIED_COVERAGE"):
+                self.ns["save_currency_snapshot"]("USD", 0, 0, 0, "Normal", case, weights, "2026-09-04")
+            with self.assertRaisesRegex(ValueError, "PAIR_REQUIRES_COMPLETE_CORE"):
+                self.save_pair()
+            self.assertFalse(Path("live_signals.json").exists())
+
     def test_snapshot_rejects_inconsistent_scores_divergence_or_badge(self):
         for base, quote, divergence, badge in ((21, -5, 26, "MID BUY"), (20, -4, 24, "MID BUY"),
                                                (20, -5, 199, "STRONG SELL"), (20, -5, 25, "MID SELL")):

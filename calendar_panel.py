@@ -12,11 +12,42 @@ from release_calendar import (
 )
 
 
+def _missing_dates(ui, batch, pair, events):
+    """Separate an absent follow-up date from an unverified calendar entry."""
+    absent, unconfirmed = [], []
+    for code in pair:
+        if any(event.currency == code for event in events):
+            continue
+        market = batch["currencies"][code]
+        rows = [market[factor] for factor in LABELS]
+        if all(isinstance(row, dict) and row.get("next_due_at") is None
+               and isinstance(row.get("observation"), dict)
+               and row["observation"].get("next_due_at") is None for row in rows):
+            absent.append(code)
+        else:
+            unconfirmed.append(code)
+    if absent:
+        ui.caption("Für " + " und ".join(absent) + " enthalten die Konjunkturreihen keinen nächsten "
+                   "Veröffentlichungstermin. Separate Ankündigungen werden unabhängig davon angezeigt.")
+    if unconfirmed:
+        ui.caption("Für " + " und ".join(unconfirmed) + " ist im Datenlauf kein kommender "
+                   "Konjunkturtermin bestätigt. Interne Prüffristen sind keine Veröffentlichungstermine.")
+
+
 def render_release_calendar(ui, base, quote):
     """Read exactly one local snapshot. No provider requests or signal changes."""
     ui.subheader("Anstehende Veröffentlichungen")
+    started = live._check_instant(live.now_utc())
+    if started is None:
+        ui.warning("Prüfzeit ungültig. Die Termine und der Kalenderexport sind gesperrt.")
+        return None
     batch = live.load()
-    now = live.now_utc()
+    # The source day or an exact publication deadline can roll over during I/O.
+    # Use one post-read instant for the cards, ICS files and the pair handoff.
+    now = live._check_instant(live.now_utc())
+    if now is None or now < started:
+        ui.warning("Prüfzeit nach dem Laden ungültig. Die Termine und der Kalenderexport sind gesperrt.")
+        return None
     completed, events = calendar_events(batch, now)
     pair = [c for c in live.CURRENCIES if c in (base, quote)]
     pair_only = len(pair) == 2 and ui.checkbox(
@@ -117,7 +148,5 @@ def render_release_calendar(ui, base, quote):
             appointments.append(Appointment(instant, decision.currency, "Zinsentscheidung", decision.bank))
     _downloads(export_area, appointments, now, currencies)
     if completed is not None and len(pair) == 2:
-        missing = [c for c in pair if not any(event.currency == c for event in events)]
-        if missing:
-            ui.caption("Kein Konjunkturtermin im Datenlauf für " + " und ".join(missing) + ".")
+        _missing_dates(ui, batch, pair, events)
     return (batch, now, tuple(appointments)) if completed is not None else None

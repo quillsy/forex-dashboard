@@ -1,10 +1,10 @@
 """Public, read-only national producer price panels. No market or CORE calls."""
 from datetime import datetime
-import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ppi_us import release_window
+from research_clock import stamp as read_stamp
 
 DATA = Path(__file__).with_name("research_data")
 ONS = "https://www.ons.gov.uk/economy/inflationandpriceindices/datasets/producerpriceinflationstatistics"
@@ -32,7 +32,9 @@ FILES = {"USD": "us_ppi.json", "GBP": "uk_ppi.json", "CHF": "ch_ppi.json"}
 def window(currency, now):
     if currency == "USD":
         return release_window(now)
-    if not isinstance(now, datetime) or now.utcoffset() is None or currency not in SERIES:
+    from live_data import _check_instant
+    now = _check_instant(now)
+    if now is None or currency not in SERIES:
         return None
     if currency == "CHF":
         days, hour, zone = CH_PACKAGES, "08:30", "Europe/Zurich"
@@ -48,14 +50,11 @@ def window(currency, now):
 
 
 def read(path):
-    def unique(items):
-        if len(dict(items)) != len(items):
-            raise ValueError("duplicate field")
-        return dict(items)
+    from ppi_export import parse_ppi_json
     try:
         if path.is_symlink() or path.stat().st_size > 8192:
             return None
-        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        return parse_ppi_json(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
 
@@ -75,7 +74,7 @@ def rows_for(currency, snapshot, now):
     license_text = ("Open use – Must provide the source. " + OPEN_BY if swiss else
                     "Contains public sector information licensed under the Open Government Licence v3.0. " + OGL)
     try:
-        stamp = datetime.fromisoformat(snapshot["retrieved_at"].replace("Z", "+00:00"))
+        stamp = read_stamp(snapshot["retrieved_at"])
         if snapshot["period"] != period or not start <= stamp <= now:
             return []
         if swiss:
@@ -100,7 +99,7 @@ def rows_for(currency, snapshot, now):
                          "Zum Vormonat": f"{rates[0]:+.1f} %".replace(".", ","),
                          "Zum Vorjahr": f"{rates[1]:+.1f} %".replace(".", ","),
                          "Stand": "Vorläufig" if item["preliminary"] else "Revisionen möglich",
-                         "Abruf (Berlin)": stamp.astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M"),
+                         "Prüfzeit im Datensatz (Berlin)": stamp.astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M"),
                          "Reihe": sid, "Quelle": source, "Publikation": url, "Lizenz": license_text,
                          "Berechnung": "Eigene Berechnung aus BFS-Indizes" if swiss else "Amtliche ONS-Raten"})
         return rows
@@ -110,6 +109,7 @@ def rows_for(currency, snapshot, now):
 
 def render_national_ppi(ui, now):
     from dashboard_ui import render_table
+    from ppi_export import View
     for currency, country, note in (
         ("GBP", "Großbritannien", "Abgabepreise im verarbeitenden Gewerbe für den Inlandsmarkt. "
          "Die britische Kernrate schließt Lebensmittel, Getränke, Tabak und Mineralölprodukte aus."),
@@ -119,17 +119,21 @@ def render_national_ppi(ui, now):
     ):
         with ui.expander(country + " · Erzeugerpreise und Kernrate", expanded=False):
             ui.caption(note + " Zusatzinformation ohne CORE-Gewicht.")
-            interval = window(currency, now)
-            if interval:
-                deadline = interval[2].astimezone(ZoneInfo("Europe/Berlin"))
+            view = View(currency, DATA / FILES[currency], now)
+            if view.rows and not view.visible():
+                ui.warning(view.notice)
+                continue
+            if view.interval:
+                deadline = view.due.astimezone(ZoneInfo("Europe/Berlin"))
                 ui.caption(f"Nächste geplante Veröffentlichung am {deadline:%d.%m.%Y um %H:%M} Uhr (Berlin).")
-            rows = rows_for(currency, read(DATA / FILES[currency]), now)
+            rows = view.rows
             if not rows:
-                ui.caption("Für den aktuell fälligen Berichtsmonat fehlt eine verifizierte Ausgabe."
-                           if interval else "Der Veröffentlichungskalender muss aktualisiert werden.")
+                ui.caption(view.notice)
                 continue
             render_table(ui, rows, title=country + " · Erzeugerpreise", key="fx_table_ppi_" + currency.lower(),
-                         display_columns=range(7))
+                         display_columns=range(7), ppi_view=view)
+            ui.caption("Die gespeicherte Prüfzeit kann den Beginn der Abfrage bezeichnen. "
+                       "Der erste Empfang ist nicht belegt.")
             first = rows[0]
             label, link = ("OPEN-BY", OPEN_BY) if currency == "CHF" else ("Open Government Licence v3.0", OGL)
             ui.markdown(f"[{first['Quelle']}]({first['Publikation']}) · [{label}]({link})")

@@ -46,7 +46,8 @@ def load_core():
         'get_cpi_yoy_details': lambda *args: (3.0, '2026-08-01', 'CPI_YOY', 'Official', 'CPI', '🟢 FRESH (PIT_LIMITED)'),
         'get_macro_observation_details': lambda curr, factor, date: {'value': 4.0 if factor == 'Arbeitsmarkt' else 3.0,
             'date': '2026-08-01', 'source': 'FRED', 'freshness': 'FRESH', 'frequency': 'monthly' if factor == 'Arbeitsmarkt' else 'quarterly'},
-        'get_all_pmi_data': lambda *args, **kwargs: {'USD': {'m_last': 55.0, 'm_ref': 'Aug/26', 's_last': 55.0, 's_ref': '2026-08-01'}},
+        'get_all_pmi_data': lambda *args, **kwargs: {'USD': {'m_last': 55.0, 'm_ref': 'Aug/26', 's_last': 55.0, 's_ref': '2026-08-01',
+                                                           'm_src': 'Fixture M', 's_src': 'Fixture S'}},
         'get_bci_value': lambda *args: None,
         'get_series_trend_points': lambda *args, **kwargs: 0.0,
         'compute_correction_score': lambda *args: 0.0,
@@ -143,6 +144,54 @@ class CoreRegressionTests(unittest.TestCase):
         self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-06'),
                          (None, None, None, 'N/A'))
 
+    def test_pmi_requires_both_projectable_sector_labels(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        for field in ('m_src', 's_src'):
+            self.assert_pmi_rejected({k: v for k, v in pair.items() if k != field})
+            for label in ('', ' ', 'n/a', ' NaN ', 'Unknown', '—', None, False, [], 'x' * 181):
+                with self.subTest(field=field, label=label):
+                    self.assert_pmi_rejected({**pair, field: label})
+
+    def test_pmi_rejection_retains_no_partial_values(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        for changes in ({'m_last': None}, {'s_ref': 'Jul/26'}, {'m_src': None},
+                        {'s_freshness': 'FAILED'}, {'m_ref': 'Apr/26', 's_ref': 'Apr/26'}):
+            row = {**pair, **changes}
+            self.core['get_all_pmi_data'] = lambda *a, **k: {'USD': row}
+            obs = self.core['_pmi_observation']('USD', '2026-09-06')
+            self.assertEqual(set(obs), {'value', 'freshness'})
+            self.assertIsNone(obs['value'])
+            self.assertIn(obs['freshness'], ('STALE', 'UNAVAILABLE'))
+
+    def test_pmi_cutoff_matches_cache_for_all_markets(self):
+        pair = dict(self.core['get_all_pmi_data']()['USD'], m_ref='Jun/26', s_ref='2026-06-30')
+        self.core['get_all_pmi_data'] = lambda *a, **k: dict.fromkeys(live_data.CURRENCIES, pair)
+        boundary = datetime(2026, 9, 28)
+        for code in live_data.CURRENCIES:
+            for delta in (-1, 0, 1):
+                at = boundary + timedelta(microseconds=delta)
+                obs = self.core['_pmi_observation'](code, at)
+                self.assertEqual(obs['freshness'], 'AGING' if delta < 0 else 'STALE')
+                self.assertEqual(obs['value'] is not None, delta < 0)
+                self.assertTrue(live_data.publication_hold(code, 'PMI'))
+
+    def test_pmi_requires_closed_month_in_release_zone_and_utc(self):
+        pair = self.core['get_all_pmi_data']()['USD']
+        self.core['get_all_pmi_data'] = lambda *a, **k: dict.fromkeys(live_data.CURRENCIES, pair)
+        read = self.core['_pmi_observation']
+        for code in live_data.CURRENCIES:
+            hour = 4 if code in ('USD', 'CAD') else 0
+            boundary = datetime(2026, 9, 1, hour, tzinfo=timezone.utc)
+            for shift in (-1, 0, 1):
+                at = boundary + timedelta(microseconds=shift)
+                for zone in (timezone.utc, timezone(timedelta(hours=9)), timezone(timedelta(hours=-4))):
+                    obs = read(code, at.astimezone(zone))
+                    self.assertEqual(obs['value'] is not None, shift >= 0)
+            with patch.object(live_data, 'now_utc', return_value=boundary):
+                self.assertEqual(read(code)['value'], 55.)
+            for invalid in ('', 'invalid', pd.NaT, False, 0):
+                self.assertIsNone(read(code, invalid)['value'])
+
     def test_pmi_requires_two_valid_indices(self):
         pair = self.core['get_all_pmi_data']()['USD']
         for field in ('m_last', 's_last'):
@@ -199,12 +248,13 @@ class CoreRegressionTests(unittest.TestCase):
                 self.assertEqual(details['_completeness'], 100)
                 self.assertEqual(details['_freshness']['PMI'], 'FRESH')
                 self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-06'),
-                                 (52, 48, 56, 'N/A'))
+                                 (52, 48, 56, 'Fixture M'))
         row = {**pair, 'm_ref': 'Jun/26', 's_ref': '2026-06-30', 'm_last': 100}
         self.core['get_all_pmi_data'] = lambda *args, **kwargs: {'USD': row}
         self.assertEqual(self.score()[4]['_freshness']['PMI'], 'AGING')
         self.assertEqual(self.score()[4]['PMI'], 100)
-        self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-28')[0], 77.5)
+        self.assertEqual(self.core['get_composite_pmi_score']('USD', '2026-09-27')[0], 77.5)
+        self.assertIsNone(self.core['get_composite_pmi_score']('USD', '2026-09-28')[0])
         self.assertIsNone(self.core['get_composite_pmi_score']('USD', '2026-09-29')[0])
 
     def test_pmi_context_uses_only_valid_pairs_and_no_unrelated_proxies(self):
@@ -219,9 +269,11 @@ class CoreRegressionTests(unittest.TestCase):
                   get_cpi_yoy_value=lambda *_: 2., get_gdp_yoy_value=lambda *_: .2,
                   get_unemployment_value=lambda *_: 6., YIELD_SERIES={'USD': 'DGS2'},
                   get_fred_data_historical=Mock(return_value=(None, None, False)))
-        row = dict(m_last=44., m_prev=45., m_ref='Aug/26', s_last=46., s_ref='Jul/26')
+        row = dict(m_last=44., m_prev=45., m_ref='Aug/26', s_last=46., s_ref='Jul/26',
+                   m_src='Fixture M', s_src='Fixture S')
         ns['get_all_pmi_data'] = lambda *a, **k: {'USD': row}
-        self.assertEqual(ns['detect_market_regime']('USD', '2026-09-06'), 'Normal')
+        self.assertEqual(ns['detect_market_regime']('USD', '2026-09-06'), 'Unbekannt (Kontext unvollständig)')
+        ns['get_fred_data_historical'].assert_not_called()
         self.assertEqual(ns['compute_macro_momentum']('USD', '2026-09-06'), 0)
         row['s_ref'] = '2026-08-31'
         self.assertEqual(ns['detect_market_regime']('USD', '2026-09-06'), 'Growth')
@@ -301,6 +353,9 @@ class CoreRegressionTests(unittest.TestCase):
                          'observation': {'date': '2026-09-12', 'value': 2.0,
                                          'policy_rate': 2.0, 'yield_2y': 2.0}}
                 for factor in live.FACTORS}
+            for name in ('GDP', 'Inflation', 'Arbeitsmarkt'):
+                if curr == 'EUR' or name == 'GDP':
+                    dataset['currencies'][curr][name]['observation']['checked_at'] = now.isoformat()
             dataset['currencies'][curr]['PMI']['observation'] = dict(
                 m_ref='2026-08-01', s_ref='2026-08-01', date='2026-08-01',
                 m_last=48., s_last=52., value=50., frequency='monthly', unit='index',
@@ -378,6 +433,14 @@ class CoreRegressionTests(unittest.TestCase):
         with patch.object(live, 'load', return_value=dataset), \
                 patch.object(live, 'now_utc', return_value=expires):
             self.assertIsNone(self.core['get_pair_signal_and_badge']('EUR', 'USD')[2])
+
+    @patch("live_data.publication_hold", return_value=None)
+    def test_missing_shared_clock_never_samples_each_currency_again(self, _licensed):
+        live, now, dataset = self.live_pair_fixture()
+        with patch.object(live, 'load', return_value=dataset), \
+                patch.object(live, 'now_utc', side_effect=[None, now, now]) as clock:
+            self.assertIsNone(self.core['get_pair_signal_and_badge']('EUR', 'USD')[2])
+            clock.assert_called_once_with()
 
     def actual_macro_loader(self):
         # Restore just this production function after fixture stubbing.

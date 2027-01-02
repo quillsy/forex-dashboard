@@ -165,7 +165,8 @@ class ResearchDisplayTests(unittest.TestCase):
         self.assertEqual(display_rows(snap, now - timedelta(seconds=1)), [])
         self.assertEqual(display_rows(snap, datetime.fromisoformat("2027-03-12T13:30:00+00:00")), [])
         for bad in (dict(source="elsewhere"), dict(retrieved_at="2027-01-27T14:00:00+00:00"),
-                    dict(headline=snap["core"]), dict(period="2027-02"), dict(retrieved_at="oops")):
+                    dict(headline=snap["core"]), dict(period="2027-02"), dict(retrieved_at="oops"),
+                    dict(retrieved_at="2027-02-13T14:00:00+00:60")):
             self.assertEqual(display_rows(dict(snap, **bad), now), [])
         for bad in (True, float("nan"), -100, "private", float("inf")):
             snap["core"]["yoy_pct"] = bad
@@ -191,6 +192,153 @@ class NationalPpiTests(unittest.TestCase):
         for k, sid in zip(("headline", "core"), self.c.SERIES[currency]):
             snap[k] = dict(series=sid, preliminary=not swiss, mom_pct=0.1, yoy_pct=-1.2)
         return snap
+
+    def test_invalid_ppi_times_do_not_start_or_display(self):
+        from unittest.mock import Mock
+        for currency in self.c.FILES:
+            fetch = Mock()
+            for bad in (None, '', False, self.now.replace(tzinfo=None)):
+                with self.assertRaises(ValueError):
+                    self.c.collect(currency, bad, fetch)
+                fetch.assert_not_called()
+        for currency in ("CHF", "GBP"):
+            original = self.snapshot(currency)
+            for suffix in ("+00:60", "-00:00", "+15:00"):
+                broken = dict(original, retrieved_at="2026-12-16T01:00:00" + suffix)
+                self.assertEqual(self.c.rows_for(currency, broken, self.now), [])
+
+    def reserve_uk(self, folder, start):
+        c = self.c
+        c.save(folder / c.FILES["GBP"], self.snapshot("GBP"))
+        book = {k:dict(period="2026-11", started_at=start.isoformat()) for k in c.FILES}
+        book["GBP"] = dict(period="2026-10", started_at=self.now.isoformat())
+        c.save(folder / c.ATTEMPTS, book)
+        self.assertEqual(c.reserve(folder, start), ["GBP"])
+        return c.ledger(folder)
+
+    def test_copied_month_without_local_reservation_does_not_fetch(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from shutil import copyfile
+        from unittest.mock import Mock
+        c = self.c
+        start = self.now.replace(hour=7, minute=15)
+        with TemporaryDirectory() as original, TemporaryDirectory() as copy:
+            self.reserve_uk(Path(original), start)
+            for name in (c.ATTEMPTS, c.FILES["GBP"]):
+                copyfile(Path(original) / name, Path(copy) / name)
+            self.assertEqual(c.reserve(Path(copy), start), [])
+            fetch = Mock()
+            with self.assertRaises(ValueError):
+                c.refresh(Path(copy), "GBP", start, fetch, clock=lambda: start)
+            fetch.assert_not_called()
+
+    def test_local_proof_must_match_currency_period_and_start(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock
+        c = self.c
+        start = self.now.replace(hour=7, minute=15)
+        for bad in ({"currency":"USD"}, {"period":"2026-10"}, {"started_at":self.now.isoformat()}, {"extra":0}):
+            with TemporaryDirectory() as d:
+                folder = Path(d)
+                self.reserve_uk(folder, start)
+                pending = c._pending(folder, "GBP")
+                c.save(pending, dict(c.read(pending), **bad))
+                fetch = Mock()
+                with self.assertRaises(ValueError):
+                    c.refresh(folder, "GBP", start, fetch, clock=lambda: start)
+                fetch.assert_not_called()
+                self.assertEqual(c.reserve(folder, start), [])
+
+    def test_reservation_clock_and_completion_boundaries(self):
+        from datetime import timedelta
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        c = self.c
+        start = self.now.replace(hour=7, minute=15)
+        limit = start + timedelta(minutes=15)
+        valid = limit - timedelta(microseconds=1)
+        with TemporaryDirectory() as d:
+            folder = Path(d)
+            path = folder / c.FILES["GBP"]
+            c.save(path, self.snapshot("GBP"))
+            before = path.read_bytes()
+            book = {k:dict(period="2026-11", started_at=start.isoformat()) for k in c.FILES}
+            book["GBP"]["started_at"] = "2026-12-16T08:15:00+00:60"
+            c.save(folder / c.ATTEMPTS, book)
+            fetch = Mock(return_value=b"fixture")
+            with self.assertRaises(ValueError):
+                c.refresh(folder, "GBP", start, fetch)
+            fetch.assert_not_called()
+            book = self.reserve_uk(folder, start)
+            def parsed(*args):
+                return dict(self.snapshot("GBP"), period="2026-11", retrieved_at=start.isoformat())
+            with patch.object(c, "uk_asset", return_value="workbook"), patch.object(c, "uk_prices", parsed):
+                for samples, calls in (([limit], 0), ([start, limit], 0), ([start, valid, limit], 1),
+                                       ([start] * 3 + [limit], 1), ([start] * 4 + [limit], 2),
+                                       ([start] * 5 + [limit], 2), ([None], 0), ([start, valid, start], 1)):
+                    with TemporaryDirectory() as isolated:
+                        case = Path(isolated)
+                        self.assertEqual(self.reserve_uk(case, start), book)
+                        fetch.reset_mock()
+                        with self.assertRaises(ValueError):
+                            c.refresh(case, "GBP", start, fetch, clock=iter(samples).__next__)
+                        self.assertEqual(fetch.call_count, calls)
+                        self.assertEqual((case / path.name).read_bytes(), before)
+                        self.assertEqual(c.ledger(case), book)
+                c.refresh(folder, "GBP", start, fetch, clock=lambda: valid)
+                saved = c.read(path)
+                self.assertEqual(saved["retrieved_at"], valid.isoformat())
+                self.assertFalse(c.rows_for("GBP", saved, start))
+                self.assertEqual(len(c.rows_for("GBP", saved, valid)), 2)
+
+    def test_transport_requires_complete_and_matching_response(self):
+        from unittest.mock import patch
+        c = self.c
+        with patch("requests.Session") as session:
+            client = session.return_value.__enter__.return_value
+            reply = client.request.return_value.__enter__.return_value
+            reply.status_code, reply.history, reply.url = 200, [], c.ONS
+            reply.iter_content.return_value = [b"a", b"b"]
+            for headers in ({"content-range": "bytes 0-1/4"}, {"Content-Length": "3"},
+                            {"Content-Length": "1"}, {"Content-Length": "2,2"},
+                            {"Transfer-Encoding": "chunked", "Content-Length": "2"}):
+                reply.headers = headers
+                with self.assertRaises(ValueError):
+                    c.request(c.ONS)
+            reply.headers = {"Content-Length": "2"}
+            self.assertEqual(c.request(c.ONS), b"ab")
+            reply.url = c.ONS + "/other"
+            with self.assertRaises(ValueError):
+                c.request(c.ONS)
+
+    def test_changed_reservation_or_previous_data_prevents_second_fetch(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import Mock, patch
+        from datetime import timedelta
+        c = self.c
+        start = self.now.replace(hour=7, minute=15)
+        for changed in ("book", "data"):
+            with TemporaryDirectory() as d:
+                folder = Path(d)
+                path = folder / c.FILES["GBP"]
+                book = self.reserve_uk(folder, start)
+                def change(*args, **kwargs):
+                    if changed == "book":
+                        book["GBP"]["started_at"] = (start + timedelta(seconds=1)).isoformat()
+                        c.save(folder / c.ATTEMPTS, book)
+                    else:
+                        c.save(path, dict(self.snapshot("GBP"), period="2026-11"))
+                    return b"fixture"
+                fetch = Mock(side_effect=change)
+                with patch.object(c, "uk_asset", return_value="workbook"), self.assertRaises(ValueError):
+                    c.refresh(folder, "GBP", start, fetch, clock=lambda: start)
+                fetch.assert_called_once()
+                self.assertEqual(c.ledger(folder), book)
+                self.assertEqual(c.read(path)["period"], "2026-11" if changed == "data" else "2026-10")
 
     def test_contact_uses_only_public_numeric_project_link(self):
         import re
@@ -309,7 +457,7 @@ class NationalPpiTests(unittest.TestCase):
             def fail(*args,**kw):
                 raise TimeoutError
             with self.assertRaises(TimeoutError):
-                c.refresh(folder,"USD",at,fail)
+                c.refresh(folder,"USD",at,fail,clock=lambda: at)
             self.assertEqual(c.read(folder/c.FILES["USD"]),dict(period="2026-11"))
             self.assertFalse(c.reserve(folder,at+timedelta(days=1)))
             with self.assertRaises(ValueError):
@@ -357,6 +505,7 @@ class NationalPpiTests(unittest.TestCase):
             self.assertEqual(urlparse(c.CONTACT).query,"embed=true&fx_contact=ppi")
             self.assertFalse(client.request.call_args.kwargs["allow_redirects"])
             reply.status_code = 200
+            reply.url, reply.history, reply.headers = c.ONS, [], {}
             reply.iter_content.return_value = [b"a", b"b"]
             with self.assertRaises(ValueError):
                 c.request(c.ONS, limit=1)
@@ -376,9 +525,105 @@ class NationalPpiTests(unittest.TestCase):
             self.assertFalse(c.reserve(folder,start-timedelta(seconds=1)))
             self.assertEqual(c.reserve(folder,start),["GBP"])
             with self.assertRaises(ValueError):
-                c.refresh(folder,"GBP",start,lambda *a, **k:b"stale")
+                c.refresh(folder,"GBP",start,lambda *a, **k:b"stale",clock=lambda: start)
+            from unittest.mock import Mock
+            retry = Mock()
+            with self.assertRaises(ValueError):
+                c.refresh(folder, "GBP", start, retry, clock=lambda: start)
+            retry.assert_not_called()
             self.assertEqual(c.read(folder/c.FILES["GBP"]),old)
             self.assertFalse(c.reserve(folder,start+timedelta(days=1)))
+
+    def test_gbp_reservation_reports_missing_or_inconsistent_baseline_only_on_stderr(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from datetime import datetime, timedelta
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        c = self.c
+        start = datetime.fromisoformat("2027-01-20T07:15:00+00:00")
+        initial = dict(period="2026-11", started_at="2026-12-16T08:15:00+00:00")
+        missing = "PPI_GBP_PREVIOUS_MISSING_OR_UNREADABLE"
+        invalid = "PPI_GBP_PREVIOUS_MONTH_INVALID"
+        ahead = "PPI_GBP_PREVIOUS_MONTH_AHEAD_OF_LEDGER"
+        for raw, expected in (
+                (None, missing), ("{", missing), ('{"period":"2026-11","period":"2026-11"}', missing),
+                ("[]", invalid), ("{}", invalid), ('{"period":false}', invalid),
+                ('{"period":"not-for-output"}', invalid), ('{"period":"2026-00"}', invalid),
+                ('{"period":"2026-1"}', invalid), ('{"period":"2026-13"}', invalid),
+                ('{"period":"0000-11"}', invalid), ('{"period":"2026-12"}', ahead),
+                ('{"period":"2027-01"}', ahead)):
+            with self.subTest(expected=expected), TemporaryDirectory() as d:
+                folder = Path(d)
+                settled = dict(period="2026-12", started_at="2027-01-19T13:45:00+00:00")
+                c.save(folder / c.ATTEMPTS, {"GBP": initial, "USD": settled, "CHF": settled})
+                if raw is not None:
+                    (folder / c.FILES["GBP"]).write_text(raw, encoding="utf-8")
+                with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out, \
+                        patch.object(c, "collect") as collect:
+                    c.reserve(folder, start - timedelta(microseconds=1))
+                    self.assertEqual(err.getvalue(), "")
+                    self.assertEqual(c.reserve(folder, start), [])
+                    collect.assert_not_called()
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), expected + "\n")
+                self.assertEqual(c.ledger(folder)["GBP"], initial)
+                self.assertFalse(c._pending(folder, "GBP").exists())
+
+    def test_bad_predecessor_skips_one_release_without_disabling_other_currencies(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from datetime import datetime
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        c = self.c
+        at = datetime.fromisoformat("2027-01-20T07:15:00+00:00")
+        previous = dict(period="2026-11", started_at="2026-12-16T08:15:00+00:00")
+        for currency in c.FILES:
+            with self.subTest(currency=currency), TemporaryDirectory() as d:
+                root = Path(d)
+                c.save(root / c.ATTEMPTS, dict.fromkeys(c.FILES, previous))
+                for code, name in c.FILES.items():
+                    (root / name).write_text('["INVALID_RECORD"]' if currency == code else '{"period":"2026-11"}')
+                with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+                    self.assertCountEqual(c.reserve(root, at), set(c.FILES) - {currency})
+                self.assertEqual(out.getvalue(), "")
+                self.assertEqual(err.getvalue(), f"PPI_{currency}_PREVIOUS_MONTH_INVALID\n")
+                self.assertEqual(c.ledger(root)[currency], previous)
+                self.assertFalse(c._pending(root, currency).exists())
+
+    def test_gbp_missing_baseline_does_not_block_other_countries_or_fail_recovery(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from datetime import datetime
+        from io import StringIO
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        c = self.c
+        at = datetime.fromisoformat("2027-01-20T07:15:00+00:00")
+        initial = dict(period="2026-11", started_at="2026-12-16T08:15:00+00:00")
+        with TemporaryDirectory() as d, patch.object(c, "collect") as collect:
+            folder = Path(d)
+            c.save(folder / c.ATTEMPTS, dict.fromkeys(c.FILES, initial))
+            for currency in ("USD", "CHF"):
+                c.save(folder / c.FILES[currency], dict(period="2026-11"))
+            with redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()) as out:
+                self.assertCountEqual(c.reserve(folder, at), ["USD", "CHF"])
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(err.getvalue(), "PPI_GBP_PREVIOUS_MISSING_OR_UNREADABLE\n")
+            self.assertEqual(c.ledger(folder)["GBP"], initial)
+            self.assertFalse(c._pending(folder, "GBP").exists())
+            # November's attempted check failed. The verified October file can still be the prior issue.
+            c.save(folder / c.FILES["GBP"], self.snapshot("GBP"))
+            with redirect_stderr(StringIO()) as err:
+                self.assertEqual(c.reserve(folder, at), ["GBP"])
+                self.assertEqual(c.reserve(folder, at), [])
+            self.assertEqual(err.getvalue(), "")
+            collect.assert_not_called()
 
     def test_bls_report_conflict_blocks_entire_pair(self):
         from datetime import datetime

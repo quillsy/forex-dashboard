@@ -182,22 +182,56 @@ def _reading(code, factor, batch, completed, now):
     try:
         record = batch["currencies"][code][factor]
         if ((code, factor) not in CONTRACTS or live.publication_hold(code, factor)
-                or record.get("last_error") or not live.eligible(record, now, factor, code)[0]
+                or record.get("last_error")
+                or not live.eligible(record, now, factor, code,
+                                     batch=batch if factor == "Geldpolitik" or (
+                                         code == "AUD" and factor in ("GDP", "Arbeitsmarkt")) else None)[0]
                 or live.current_freshness(record, now, factor) not in ("FRESH", "AGING")
-                or not live.timestamp(record["checked_at"]) <= completed):
+                or not live._strict_stamp(record["checked_at"]) <= completed
+                or not live._source_check_matches(record, completed, code, factor)):
             return None
         return observation_reading(code, factor, record["observation"], completed)
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         return None
 
 
+# Membership is explicit so that adding a new single-country yield cannot
+# accidentally authorize comparing it with all existing rate series.
+_YIELD_BASES = {
+    "USD": ("Treasury", "constant"),
+    "JPY": ("JGB", "constant"),
+    "EUR": ("Bundesschatzanweisung", "benchmark"),
+}
+
+
+def _yield_block(base, quote, left, right):
+    if not left or not right:
+        missing = [c for c, obs in ((base, left), (quote, right)) if not obs]
+        return "2J-Prüfung offen · " + " und ".join(missing)
+    reasons = []
+    if left.period != right.period:
+        days = (date.fromisoformat(left.period) - date.fromisoformat(right.period)).days
+        earlier = quote if days > 0 else base
+        age = "1 Kalendertag" if abs(days) == 1 else f"{abs(days)} Kalendertage"
+        reasons.append(f"{earlier} liegt {age} zurück")
+    a, b = _YIELD_BASES.get(base), _YIELD_BASES.get(quote)
+    if not a or not b or a[0] != left.measure or b[0] != right.measure:
+        reasons.append("Renditebasis ungeklärt")
+    elif a[1] != b[1]:
+        reasons.append("Andere Renditebasis")
+    return " · ".join(reasons)
+
+
 def comparison(batch, base, quote, now):
     """Return no trade recommendation, historical substitute or blended snapshot."""
+    now = live._check_instant(now)
+    if now is None:
+        return None, []
     try:
-        completed = live.timestamp(batch["completed_at"])
+        completed = live._strict_stamp(batch["completed_at"])
         if (base == quote or base not in live.CURRENCIES or quote not in live.CURRENCIES
                 or batch["model_version"] != live.MODEL or batch["status"] not in ("PARTIAL", "SUCCESS")
-                or not live.timestamp(batch["last_attempt_at"]) <= completed <= now
+                or not live._strict_stamp(batch["last_attempt_at"]) <= completed <= now
                 or type(batch["eligible_factors"]) is not int or not 1 <= batch["eligible_factors"] <= 40
                 or (batch["status"] == "SUCCESS") != (batch["eligible_factors"] == 40)
                 or set(batch["currencies"]) != set(live.CURRENCIES)):
@@ -208,15 +242,17 @@ def comparison(batch, base, quote, now):
     for factor, label in LABELS.items():
         left, right = (_reading(c, factor, batch, completed, now) for c in (base, quote))
         delta = None
-        if not left or not right:
+        if factor == "Geldpolitik":
+            reason = _yield_block(base, quote, left, right)
+            if not reason:
+                delta = left.value - right.value
+        elif not left or not right:
             reason = "Daten fehlen"
         elif left.period != right.period:
             reason = "Andere Zeiträume"
         elif factor == "Arbeitsmarkt":
             reason = "Nationale Definitionen"
-        elif factor == "Geldpolitik" and "EUR" in (base, quote):
-            reason = "Andere Renditebasis"
-        elif factor != "Geldpolitik" and left.measure != right.measure:
+        elif left.measure != right.measure:
             reason = "Andere Messbasis"
         else:
             delta = left.value - right.value
@@ -226,35 +262,82 @@ def comparison(batch, base, quote, now):
 
 
 def _decimal(value, signed=False):
+    # Display precision must not turn a real, small spread into a zero spread.
+    if value and abs(value) < Decimal("0.001"):
+        return format(value, "+.3g" if signed else ".3g").replace(".", ",")
+    if not value:
+        value = abs(value)
     text = format(value, "+.3f" if signed else ".3f").replace(".", ",")
     return text[:-1] if text.endswith("0") else text
 
 
+_POLICY_RETRY_NOTE = "Leitzinsprüfung fehlgeschlagen. Vorwert noch für die Einzelwertung gültig."
+
+
+def _gap_note(batch, code, factor, now):
+    """Keep arbitrary stored failure text out of both cells and HTML attributes."""
+    note = live._macro_gap(batch, code, factor, now)
+    if note:
+        return note
+    bond = factor == "Geldpolitik"
+    if bond and live.publication_hold(code, factor):
+        return "Öffentliche Nutzung der 2J-Reihe ungeklärt"
+    try:
+        record = batch["currencies"][code][factor]
+        valid, reason = live.eligible(record, now, factor, code, batch=batch)
+        if valid and bond and record.get("last_error") == "POLICY_RECHECK_FAILED":
+            return _POLICY_RETRY_NOTE
+        if reason in ("Aktuelle Leitzinsprüfung fehlt", "Altersgrenze der Zweijahresrendite überschritten",
+                      "Altersgrenze überschritten", "Aktualität seit über einer Stunde unbestätigt",
+                      "Neue Veröffentlichung oder Prüfung fällig", "Erfolgreiche Aktualitätsprüfung fehlt",
+                      "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt"):
+            return reason
+        if bond and reason in (live._TREASURY_UNVERIFIED, live._TREASURY_NOT_FOUND, live._RBNZ_HOLD):
+            return reason
+        if record.get("last_error"):
+            return "Letzte Quellenprüfung fehlgeschlagen. Der Vergleich bleibt offen."
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        pass
+    if bond:
+        return live._YIELD_GAPS.get(code, "Rendite oder Leitzins nicht aktuell bestätigt")
+    return "Kein geprüfter Wert für den Vergleich"
+
+
 def render_pair_comparison(ui, base, quote):
-    completed, rows = comparison(live.load(), base, quote, live.now_utc())
-    if not rows or not any(left or right for _, left, right, _, _ in rows):
+    batch, now = live.load(), live.now_utc()
+    completed, rows = comparison(batch, base, quote, now)
+    if not rows:
+        if base != quote and base in live.CURRENCIES and quote in live.CURRENCIES:
+            ui.caption("Für den Makrovergleich fehlt ein abgeschlossener Datenlauf mit gültiger Prüfzeit.")
         return
     ui.subheader("Makrodaten im Vergleich")
     ui.caption(f"Datenlauf {completed.astimezone(BERLIN):%d.%m.%Y um %H:%M} Uhr · Berlin. "
                f"Differenz in Prozentpunkten für {base} minus {quote}, vor Rundung berechnet. "
                "Nur gleich abgegrenzte Werte werden verrechnet. Kein Handelssignal.")
-    def cell(code, reading):
+    def cell(code, reading, factor, note):
         if not reading:
-            content = '—<small>Kein geprüfter Wert für den Vergleich</small>'
+            content = '—<small>' + escape(note) + '</small>'
         else:
             marker = ' · vorläufig' if reading.provisional else ''
+            if live.current_freshness(batch["currencies"][code][factor], now, factor) == "AGING":
+                marker += ' · älterer Stand'
             content = (f'{_decimal(reading.value)} %<small>{escape(reading.period)}{marker}</small>'
                        f'<small>{escape(reading.measure)}</small>')
         return f'<div><dt>{code}</dt><dd>{content}</dd></div>'
     cards = []
-    for label, left, right, delta, reason in rows:
+    for factor, (label, left, right, delta, reason) in zip(LABELS, rows):
+        notes = {code: _gap_note(batch, code, factor, now) if reading is None else ""
+                 for code, reading in ((base, left), (quote, right))}
         result = escape(reason)
+        if _POLICY_RETRY_NOTE in notes.values():
+            result = "Vergleich gesperrt"
         if delta is not None:
             result = _decimal(delta, True) + ' Pp.'
             if left.provisional or right.provisional:
                 result += ' · vorläufig'
         cards.append(f'<article class="fx-record"><header><h4>{label}</h4>'
                      f'<div class="fx-record-primary"><span>Differenz</span><strong>{result}</strong></div></header>'
-                     f'<dl class="fx-record-facts">{cell(base, left)}{cell(quote, right)}</dl></article>')
+                     f'<dl class="fx-record-facts">{cell(base, left, factor, notes[base])}'
+                     f'{cell(quote, right, factor, notes[quote])}</dl></article>')
     ui.markdown('<section class="fx-record-list fx-macro-pair" aria-label="Makrodaten im Vergleich">'
                 + ''.join(cards) + '</section>', unsafe_allow_html=True)

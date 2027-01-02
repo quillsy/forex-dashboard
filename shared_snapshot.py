@@ -606,6 +606,33 @@ def _check_abs_transition(old, incoming):
             raise Invalid()
 
 
+def confirmed_inflation_months(data, now):
+    """Project the two confirmed source months using the active transition checks."""
+    import live_data
+    try:
+        now = live_data._check_instant(now)
+        if now is None or _time(data['completed_at']) > now:
+            return None
+        shown, projected = [], {}
+        for code in ('AUD', 'CHF'):
+            record = data['currencies'][code]['Inflation']
+            if not live_data.eligible(record, now, 'Inflation', code, batch=data)[0]:
+                return None
+            observation = record['observation']
+            proof = live_data._read_frontier('Inflation', observation)
+            if (not proof or proof['date'] != observation['date']
+                    or proof['date'][:7] != observation['reference_period']):
+                return None
+            shown.append(datetime.strptime(proof['date'], '%Y-%m-%d').strftime('%m.%Y'))
+            projected[code] = {'Inflation': dict(record, release_frontier=proof)}
+        # Validate against the stored deadlines in memory. Never save a
+        # projection as a replacement for the collector's original proof.
+        _check_inflation_transition(data, {'currencies': projected})
+        return tuple(shown)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def _check_inflation_transition(old, incoming):
     """Do not lose a known release or reopen an interrupted Swiss file switch."""
     import live_data

@@ -50,6 +50,8 @@ def batch(completed_at):
             # monthly August observation. Keep all completeness assertions.
             observation.update(date='2026-06-30', reference_period='2026-Q2',
                                frequency='quarterly', seasonal_adjustment='SA')
+        if factor != 'Geldpolitik':
+            observation['checked_at'] = NOW.isoformat()
         records[factor] = live_data.build_record(factor, 20.0, observation, 'FRESH', NOW.isoformat())
     records['PMI'] = {'validation': 'UNVERIFIED', 'reason': 'Nutzungsrecht ungeklärt'}
     return {'model_version': live_data.MODEL, 'completed_at': completed_at,
@@ -85,6 +87,75 @@ def write_batch(ns, data, now=NOW, curr='CHF', old_details=None, total=999, core
 # Exercise completeness and expiry as if the CHF benchmark were qualified.
 def fixture_bond(code, obs):
     return code == 'CHF' and obs.get('series_id') == 'fixture-chf'
+
+
+class RawMetricTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tree = ast.parse(Path(__file__).with_name("app.py").read_text())
+        block, = [node for node in ast.walk(tree) if isinstance(node, ast.With)
+                  and any(isinstance(v, ast.Constant) and v.value == "Rohdaten & Indikatoren"
+                          for v in ast.walk(node.body[0]))]
+        end = next(i for i, stmt in enumerate(block.body)
+                   if any(isinstance(v, ast.Constant) and v.value == "fx_table_raw_core"
+                          for v in ast.walk(stmt)))
+        cls.script = compile(ast.Module(block.body[:end + 1], []), "<raw-metrics>", "exec")
+
+    def render(self, freshness="AGING", *, live=True, released=True, quote=0.0):
+        import csv
+        import io
+        import pandas as pd
+        from dashboard_ui import format_policy_rate, table_csv
+
+        details = {"Geldpolitik": 0.0 if released else None, "GDP": 0.0,
+                   "_freshness": {"Geldpolitik": freshness, "GDP": freshness},
+                   "_observations": {"Geldpolitik": {"policy_rate": 0.0, "yield_2y": quote},
+                                     "GDP": {"value": 0.0}},
+                   "_display_status": {"GDP": "Amtlich vorläufig · letzter Abruf fehlgeschlagen"},
+                   "_blocking_reasons": {"Geldpolitik": "Frist abgelaufen"}}
+        before = copy.deepcopy(details)
+        table = Mock()
+        context = readers()
+        context.update(st=Mock(), pd=pd, live_data=live_data, sel_curr_fund="JPY",
+                       POLICY_RATE_DEFINITIONS=live_data.POLICY_RATE_DEFINITIONS,
+                       CORE_FACTOR_WEIGHTS=live_data.FACTORS, details_f=details, cats_d=details.copy(),
+                       rates_obj={}, format_score=lambda x: "N/A" if x is None else str(x),
+                       format_policy_rate=format_policy_rate, render_table=table,
+                       use_live_core_cache=lambda: live,
+                       _policy_official_display=lambda *args: {
+                           "live_status": "Leitzins amtlich bestätigt.", "rate": 0.0,
+                           "rate_effective_date": "2026-09-01"})
+        exec(self.script, context)
+        frame = table.call_args.args[1]
+        rows = list(csv.DictReader(io.StringIO(table_csv(frame).decode("utf-8-sig"))))
+        self.assertEqual(frame["Status"].tolist(), [r["Status"] for r in rows])
+        self.assertEqual(details, before)
+        return rows
+
+    def test_age_belongs_to_quote_and_preserves_existing_status(self):
+        rows = self.render()
+        self.assertEqual(rows[0]["Status"], "Leitzins amtlich bestätigt.")
+        self.assertEqual(rows[0]["Bezugsdatum"], "Gültig ab 2026-09-01")
+        self.assertEqual(rows[0]["Quelle"], live_data.POLICY_RATE_DEFINITIONS["JPY"]["central_bank"])
+        self.assertIn("mit 2J-Rendite", rows[0]["Modell-Score"])
+        self.assertEqual(rows[1]["Status"], "Geprüft · Älterer Stand")
+        self.assertEqual(rows[-1]["Status"], "Amtlich vorläufig · letzter Abruf fehlgeschlagen · Älterer Stand")
+
+    def test_no_age_label_for_missing_or_blocked_quote(self):
+        missing = self.render(quote=None)
+        self.assertNotIn("Älterer Stand", missing[1]["Status"])
+        self.assertEqual(missing[0]["Modell-Score"], "Kein Einzel-Score")
+        rows = self.render(released=False)
+        self.assertEqual(rows[1]["Status"], "Gesperrt: Frist abgelaufen")
+        self.assertEqual(rows[1]["Wert"], "N/A")
+        self.assertEqual(rows[0]["Status"], "Leitzins amtlich bestätigt. Geldpolitik noch gesperrt.")
+        self.assertNotEqual(rows[0]["Wert"], "N/A")
+        self.assertEqual(rows[0]["Modell-Score"], "Kein Einzel-Score")
+        self.assertEqual(rows[1]["Modell-Score"], "Geldpolitik gesperrt")
+
+    def test_no_age_label_for_fresh_or_historical_data(self):
+        for rows in (self.render("FRESH"), self.render(live=False)):
+            self.assertFalse(any("Älterer Stand" in r["Status"] for r in rows))
 
 
 @patch.object(live_data, '_verified_2y', new=fixture_bond)
@@ -167,16 +238,20 @@ class CompletedLiveBatchTests(unittest.TestCase):
         snapshot = next(iter(ns['save_live_signals'].call_args.args[0].values()))
         self.assertEqual(snapshot['core_status'], 'INSUFFICIENT DATA')
         self.assertEqual(snapshot['data_quality'], 35)
+        self.assertIsNone(snapshot['trend_score'])
+        self.assertIsNone(snapshot['surprise_score'])
         self.assertEqual(ns['live_data'].mock_calls, [])
 
     def test_successful_check_is_distinct_from_failed_attempt_and_batch_end(self):
         ns = writer()
         data = batch(NOW.isoformat())
         prior = (NOW - timedelta(minutes=35)).isoformat()
-        cpi = data["currencies"]["CHF"]["Inflation"]
+        # Canadian CPI has no independent observation clock. CHF HICP has one.
+        data["currencies"]["CAD"] = data["currencies"].pop("CHF")
+        cpi = data["currencies"]["CAD"]["Inflation"]
         cpi.update(checked_at=prior, last_error="SOURCE_UNAVAILABLE", last_attempt_at=NOW.isoformat())
         cpi["observation"].update(checked_at=None, needs_hourly_check=True)
-        self.assertTrue(write_batch(ns, data))
+        self.assertTrue(write_batch(ns, data, curr="CAD"))
         snapshot = next(iter(ns["save_live_signals"].call_args.args[0].values()))
         self.assertEqual(snapshot["factor_checked_at"]["Inflation"], prior)
         self.assertNotIn("PMI", snapshot["factor_checked_at"])

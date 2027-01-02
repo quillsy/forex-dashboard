@@ -16,6 +16,9 @@ def _appointment(item):
 
 def _positioning(rows, base, quote, now):
     """Only automatic CFTC rows that already passed the dashboard publication checks."""
+    now = live._check_instant(now)
+    if now is None:
+        return []
     result = []
     for code in (base, quote):
         matches = [r for r in rows or () if r.get("currency") == code]
@@ -29,9 +32,14 @@ def _positioning(rows, base, quote, now):
             continue
         try:
             current, previous = (date.fromisoformat(row[k]) for k in ("as_of", "previous_as_of"))
-            fetched = live.timestamp(row["fetched_at"])
-            if (not fetched or not timedelta(0) <= now - fetched < timedelta(hours=1)
-                    or current > fetched.date()
+            # The sidebar can have passed its publication check just before
+            # the next release, while this pair snapshot was taken after it.
+            planned, fetched, checked, upcoming = (live._strict_stamp(row[k]) for k in
+                ("scheduled_release_at", "fetched_at", "checked_at", "_cot_next"))
+            if (not all((planned, fetched, checked, upcoming))
+                    or not planned <= fetched <= checked <= now < upcoming
+                    or now - fetched >= timedelta(hours=1)
+                    or current > fetched.date() or (now.date() - current).days > 10
                     or current - timedelta(days=current.weekday())
                     != previous - timedelta(days=previous.weekday()) + timedelta(weeks=1)):
                 continue

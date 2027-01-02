@@ -254,6 +254,12 @@ class LiveCOTParserTests(unittest.TestCase):
                 values["Market and Exchange Names"] = wrong_name
                 self.assert_blocked(self.parse([values], code=code), "INVALID")
 
+    def test_non_ascii_lookalikes_are_not_official_labels(self):
+        for column in ("Market and Exchange Names", "Market_and_Exchange_Names"):
+            values = frame(code="099741")
+            values[column] = "EURO FX - CH\u0131CAGO MERCANTILE EXCHANGE"
+            self.assert_blocked(self.parse([values], code="099741"), "INVALID")
+
     def test_exact_duplicate_reports_do_not_inflate_sample_or_change_rank(self):
         values = frame()
         result = self.parse([values, values.copy(deep=True)])
@@ -307,6 +313,52 @@ class LiveCOTPublicationIntegrationTests(unittest.TestCase):
         context.update(changes)
         self.ns["load_live_cot_context"].return_value = context
         return self.ns["get_live_cot_details"]("GBP", now or self.now)
+
+    def test_reject_ambiguous_receipt_before_displaying_time(self):
+        for suffix in ("-00:00", ".0000001Z", "Z ", "+00:00:00"):
+            result = self.read(fetched_at=self.fetched[:-1] + suffix)
+            self.assertNotEqual(result["status"], "VALID")
+            self.assertIsNone(result["fetched_at"])
+            self.assertIsNone(result["percentile"])
+            self.assertNotIn("net_contracts", result)
+
+    def test_no_read_for_invalid_replay_clocks(self):
+        for bad in (False, 0, "", "now", pd.NaT, self.now.replace(tzinfo=None),
+                    pd.Timestamp(self.now) + pd.Timedelta(nanoseconds=1)):
+            rows = self.ns["get_live_cot_rows"](bad)
+            self.assertEqual(len(rows), 8)
+            self.assertTrue(all(r["status"] == "INVALID" and r["checked_at"] is None for r in rows))
+            self.assertEqual(self.ns["get_live_cot_details"]("GBP", bad)["status"], "INVALID")
+        self.ns["load_live_cot_context"].assert_not_called()
+
+    def test_read_finishing_just_after_expiry_clears_net_and_rank(self):
+        self.assertEqual(self.read()["status"], "VALID")
+        end = pd.Timestamp(self.fetched) + timedelta(hours=1)
+        clock = self.ns["_live_cot_now"]
+        for delta in (0, 1):
+            last = end + timedelta(microseconds=delta)
+            for view in ("rows", "details"):
+                instants = iter((end, end, last))
+                def read_clock(t=None):
+                    return clock(t) if t is not None else next(instants)
+                with patch.dict(self.ns, _live_cot_now=read_clock):
+                    if view == "rows":
+                        rows = self.ns["get_live_cot_rows"]()
+                        self.assertEqual({r["checked_at"] for r in rows}, {last.isoformat()})
+                        item = next(r for r in rows if r["currency"] == "GBP")
+                    else:
+                        item = self.ns["get_live_cot_details"]("GBP")
+                    self.assertEqual(item["status"], "STALE" if delta else "VALID")
+                    self.assertEqual(item.get("net_contracts") is None, bool(delta))
+                    self.assertEqual(item["percentile"] is None, bool(delta))
+
+    def test_backwards_or_lost_clock_after_input_read(self):
+        stamp = pd.Timestamp(self.now)
+        for ticks in ((stamp, stamp - timedelta(seconds=1)),
+                      (stamp, stamp + timedelta(seconds=1), stamp),
+                      (stamp, stamp, ValueError("unavailable"))):
+            with patch.dict(self.ns, _live_cot_now=Mock(side_effect=ticks)):
+                self.assertEqual(self.ns["get_live_cot_details"]("GBP")["status"], "INVALID")
 
     def test_same_central_data_preserves_real_fifty_and_fetch_provenance(self):
         result = self.read()
@@ -383,7 +435,10 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
 
     def weekly_row(self, values, now=NOW):
         self.ns["load_live_cot_context"].return_value = snapshot(values)
-        return next(r for r in self.ns["get_live_cot_rows"](now) if r["currency"] == "GBP")
+        row = next(r for r in self.ns["get_live_cot_rows"](now) if r["currency"] == "GBP")
+        # This fixture mocks the publication hook, including both release times.
+        row.update(scheduled_release_at=now.isoformat(), _cot_next=(now + timedelta(days=7)).isoformat())
+        return row
 
     def test_long_and_short_changes_do_not_conflate_covering_and_buying(self):
         values = frame()
@@ -395,6 +450,24 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
         from swing_review import _positioning
         self.assertIn("Long -2 · Short -10 · Netto +8", _positioning([row], "GBP", "USD", NOW)[0])
         self.assertFalse(_positioning([row], "GBP", "USD", NOW + timedelta(hours=1)))
+
+    def test_swing_notes_recheck_cot_deadline_at_pair_snapshot(self):
+        from swing_review import _positioning
+        row = self.weekly_row(frame())
+        due = NOW + timedelta(seconds=5)
+        row.update(fetched_at=NOW.isoformat(), _cot_next=due.isoformat())
+        before = due - timedelta(microseconds=1)
+        self.assertTrue(_positioning([row], "GBP", "USD", before))
+        self.assertFalse(_positioning([row], "GBP", "USD", due))
+        self.assertFalse(_positioning([row], "GBP", "USD", due + timedelta(microseconds=1)))
+        self.assertFalse(_positioning([row], "GBP", "USD", before.replace(tzinfo=None)))
+        for key in ("scheduled_release_at", "fetched_at", "checked_at", "_cot_next"):
+            for bad in (None, "", NOW.replace(tzinfo=None).isoformat(), "2026-10-12T12:00:00-00:00"):
+                self.assertFalse(_positioning([{**row, key: bad}], "GBP", "USD", before))
+        for change in (dict(checked_at=due.isoformat()), dict(scheduled_release_at=before.isoformat()),
+                       dict(fetched_at=before.isoformat()),
+                       dict(as_of="2026-10-01", previous_as_of="2026-09-24")):
+            self.assertFalse(_positioning([{**row, **change}], "GBP", "USD", before))
 
     def test_positioning_omits_manual_missing_and_inconsistent_rows(self):
         from swing_review import _positioning
@@ -546,6 +619,19 @@ class LiveCOTRowsAndManualTests(unittest.TestCase):
         self.assertEqual(usd["sample_size"], 0)
         self.assertIn("nicht automatisch verifiziert", usd["source"])
         self.assertNotIn("USD", COT_SYMBOLS)
+
+    def test_manual_percentile_does_not_round_to_false_extremes_on_screen_or_export(self):
+        import cot_export
+        for rank, text in ((0, "0.0%"), (0.01, "0.01%"), (50.0, "50.0%"), (99.99, "99.99%"), (100, "100.0%")):
+            self.ns["load_live_manual_cot"].return_value = {"USD": manual(rank)}
+            row = self.ns["get_live_cot_rows"](NOW)[0]
+            self.assertEqual(row["Perzentil"], text)
+            self.assertIn("keine amtlichen Kontraktzahlen", row["Status / Warnung"])
+            cot_export._check_display(row, NOW.date())
+            if rank in (0.01, 99.99):
+                copy_row = {**row, "Perzentil": f"{rank:.1f}%"}
+                with self.assertRaises(ValueError):
+                    cot_export._check_display(copy_row, NOW.date())
 
     def test_valid_manual_is_identified_when_it_overrides_automatic_context(self):
         result = self.details(manual(0.0), frame())

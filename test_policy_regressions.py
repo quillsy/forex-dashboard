@@ -434,6 +434,100 @@ class PolicyRegressions(unittest.TestCase):
         self.p['_policy_html'] = html
         return text, BeautifulSoup(table, 'html.parser')
 
+    def test_ecb_failure_keeps_only_the_step_and_http_code(self):
+        import requests
+        for step in ('API', 'TABLE', 'INDEX', 'YEAR', 'DECISION'):
+            with self.subTest(step=step):
+                self.ecb_pending_fixture()
+                error = requests.HTTPError('not-for-export', response=SimpleNamespace(status_code=503))
+                original = self.p['_policy_html']
+                def html(currency, url):
+                    phase = ('TABLE' if 'key_ecb_interest_rates' in url else
+                             'INDEX' if url.endswith('index.en.html') else
+                             'YEAR' if url.endswith('year.html') else 'DECISION')
+                    if phase == step:
+                        raise error
+                    if phase == 'INDEX' and step == 'YEAR':
+                        return BeautifulSoup('<div data-snippets="year.html"></div>', 'html.parser')
+                    return original(currency, url)
+                if step == 'API':
+                    self.p['_policy_request'] = Mock(side_effect=error)
+                self.p['_policy_html'] = Mock(side_effect=html)
+                result = self.p['fetch_official_policy_rate_live']('EUR')
+                self.assertEqual(result['error'], f'ECB_{step}_HTTP_503')
+                self.assertNotIn('not-for-export', str(result))
+                if step == 'API':
+                    self.p['_policy_html'].assert_not_called()
+
+    def test_ecb_invalid_api_data_does_not_make_another_request(self):
+        import requests
+        for error, suffix in ((requests.exceptions.JSONDecodeError('bad', 'x', 0), 'CONTENT'),
+                              (ValueError('RATE_CLOCK_UNCONFIRMED'), 'CLOCK'),
+                              (ValueError('unexpected-text'), 'CONTENT')):
+            self.p['_policy_request'] = Mock(return_value=SimpleNamespace(json=Mock(side_effect=error)))
+            self.p['_policy_html'] = Mock(side_effect=AssertionError())
+            result = self.p['fetch_official_policy_rate_live']('EUR')
+            self.assertEqual(result['error'], 'ECB_API_' + suffix)
+            self.p['_policy_html'].assert_not_called()
+
+    def test_ecb_pending_change_without_api_is_identified_and_stays_blocked(self):
+        import requests
+        self.ecb_pending_fixture()
+        self.p['_policy_request'] = Mock(side_effect=requests.Timeout())
+        result = self.p['fetch_official_policy_rate_live']('EUR')
+        self.assertEqual(result, {'evidence': [], 'error': 'ECB_PENDING_CURRENT'})
+        self.assertEqual(self.p['_policy_ecb_message'](result['error']),
+                         'EZB · angekündigte Änderung · aktuell gültiger Satz ungeklärt')
+
+    def test_ecb_message_does_not_echo_untrusted_input(self):
+        decode = self.p['_policy_ecb_message']
+        for invalid in (None, {}, True, 'HTTPError', 'ECB_API_HTTP_5000', 'ECB_API_HTTP_５００',
+                        'ECB_OTHER_CLOCK', 'ECB_TABLE_HTTP_300', 'ECB_INDEX_FAILED trailing',
+                        'ECB_PENDING_CURRENT\n', 'ECB_INDEX_CONTENT/anything'):
+            self.assertIsNone(decode(invalid))
+        self.assertEqual(decode('ECB_API_HTTP_503'), 'EZB · Einlagenzins-API · HTTP 503')
+        unknown = type('NotForExport', (Exception,), {})('hidden-detail')
+        self.assertEqual(self.p['_policy_ecb_error']('TABLE', unknown), 'ECB_TABLE_FAILED')
+
+    def test_ecb_attempt_time_and_status_gate_the_diagnostic(self):
+        display = self.p['_policy_official_display']
+        obj = self.p['_policy_empty']('EUR')
+        obj.update(last_attempt_error='ECB_TABLE_TIMEOUT', last_attempt_at=NOW.isoformat())
+        self.assertIn('Zinstabelle · Zeitüberschreitung', display('EUR', obj)['live_status'])
+        for stamp in ('', None, 'not-a-time', (NOW + timedelta(microseconds=1)).isoformat()):
+            self.assertNotIn('Zeitüberschreitung', display('EUR', dict(obj, last_attempt_at=stamp))['live_status'])
+        self.assertNotIn('Zeitüberschreitung', display('USD', obj)['live_status'])
+        newer = dict(obj, verified_at=NOW.isoformat(), last_attempt_at=(NOW-timedelta(seconds=1)).isoformat())
+        self.assertNotIn('Zeitüberschreitung', display('EUR', newer)['live_status'])
+
+    def test_ecb_http_failure_and_recovery_preserve_the_clock(self):
+        import requests
+        self.ecb_pending_fixture()
+        first = self.p['_policy_now']()
+        self.p['POLICY_RATE_DEFINITIONS'] = {'EUR': self.p['POLICY_RATE_DEFINITIONS']['EUR']}
+        refresh = self.p['refresh_all_verified_policy_rates']
+        original = refresh()['EUR']
+        self.assertIn('verified_at', original)
+        self.assertEqual(original['verified_at'], first.isoformat())
+        request = self.p['_policy_request']
+        self.p['_policy_request'] = Mock(side_effect=requests.HTTPError('do-not-write',
+            response=SimpleNamespace(status_code=503)))
+        self.p['_policy_now'] = lambda: first + timedelta(minutes=35)
+        failed = refresh()['EUR']
+        self.assertEqual(failed['last_attempt_error'], 'ECB_API_HTTP_503')
+        self.assertEqual(failed['verified_at'], original['verified_at'])
+        self.assertEqual(failed['verification_evidence'], original['verification_evidence'])
+        self.assertNotIn('do-not-write', Path(self.p['POLICY_RATES_CACHE_FILE']).read_text())
+        view = self.p['_policy_official_display']
+        self.assertIn('HTTP 503', view('EUR', failed)['live_status'])
+        self.p['_policy_now'] = lambda: first + timedelta(hours=1)
+        self.assertIsNone(view('EUR', failed)['rate'])
+        self.p['_policy_request'] = request
+        recovered = refresh()['EUR']
+        self.assertNotIn('last_attempt_error', recovered)
+        self.assertNotIn('HTTP 503', view('EUR', recovered)['live_status'])
+        self.assertEqual(view('EUR', recovered)['rate'], original['rate'])
+
     def test_ecb_future_announcement_does_not_activate_early(self):
         self.ecb_pending_fixture()
         result = self.p['fetch_official_policy_rate_live']('EUR')
@@ -511,6 +605,170 @@ class PolicyRegressions(unittest.TestCase):
             if url.endswith('~a.en.html') else html(currency, url))
         self.assertIn('error', self.p['fetch_official_policy_rate_live']('EUR'))
 
+    def test_policy_document_requires_complete_response_at_requested_address(self):
+        import requests
+        for code, hosts in self.p['POLICY_OFFICIAL_HOSTS'].items():
+            url = 'https://' + sorted(hosts)[0] + '/official'
+            for fault in ('valid', 'partial', 'range', 'history', 'query', 'other', 'missing', 'status'):
+                with self.subTest(currency=code, case=fault):
+                    response = requests.Response()
+                    response.status_code = 200
+                    response.url = url + '?series=policy'
+                    if fault == 'partial':
+                        response.status_code = 206
+                    elif fault == 'range':
+                        response.headers['Content-Range'] = 'bytes 0-3/7'
+                    elif fault == 'history':
+                        response.history = [requests.Response()]
+                    elif fault == 'query':
+                        response.url = url + '?series=unconfirmed'
+                    elif fault == 'other':
+                        response.url += '/different'
+                    elif fault == 'missing':
+                        response.history = None
+                    elif fault == 'status':
+                        response.status_code = None
+                    get = self.p['requests'].get = Mock(return_value=response)
+                    args = code, url, {'series': 'policy'}
+                    if fault == 'valid':
+                        self.assertIs(self.p['_policy_request'](*args), response)
+                    else:
+                        with self.assertRaisesRegex(ValueError, '^INVALID_POLICY_RESPONSE$'):
+                            self.p['_policy_request'](*args)
+                    self.assertIs(get.call_args.kwargs['allow_redirects'], False)
+                    get.assert_called_once()
+
+    def test_policy_confirmation_requires_current_receipts_in_this_window(self):
+        old = self.valid()
+        for first, last in ((-1, 0), (0, 1), (-2, -1)):
+            proofs = self.valid()['verification_evidence']
+            for row, offset in zip(proofs, (first, last)):
+                row['retrieved_at'] = (NOW + timedelta(microseconds=offset)).isoformat()
+            result = self.refresh(old, {'evidence': proofs})
+            self.assertEqual(result['verified_at'], old['verified_at'])
+            self.assertEqual(result['last_attempt_error'], 'POLICY_CLOCK_UNCONFIRMED')
+
+    def test_policy_attempt_does_not_refresh_on_clock_failure_or_expiry(self):
+        proofs = self.valid()['verification_evidence']
+        self.p['fetch_official_policy_rate_live'] = Mock(return_value={'evidence': proofs})
+        for end in (None, '', NOW.replace(tzinfo=None), NOW-timedelta(seconds=1), NOW+timedelta(hours=1)):
+            self.p['_policy_now'] = lambda: end
+            result = self.p['_policy_fetch_window']('USD', None, NOW)
+            self.assertEqual(result['error'], 'POLICY_CLOCK_UNCONFIRMED')
+        self.p['_policy_now'] = lambda: NOW + timedelta(hours=1, microseconds=-1)
+        self.assertNotIn('error', self.p['_policy_fetch_window']('USD', None, NOW))
+        self.p['_policy_now'] = lambda: None
+        self.p['fetch_official_policy_rate_live'].reset_mock()
+        self.assertEqual(self.p['refresh_all_verified_policy_rates'](), {})
+        self.p['fetch_official_policy_rate_live'].assert_not_called()
+
+    def test_policy_receipt_order_with_later_replacement_of_boj_terms(self):
+        start = NOW - timedelta(seconds=2)
+        for currency in ('USD', 'JPY'):
+            proofs = self.valid(currency)['verification_evidence']
+            proofs[1]['retrieved_at'] = (NOW-timedelta(seconds=1)).isoformat()
+            self.p['fetch_official_policy_rate_live'] = Mock(return_value={'evidence': proofs})
+            self.assertIn('error', self.p['_policy_fetch_window'](currency, None, start))
+            if currency == 'JPY':
+                proofs[0].update(source_url='https://www.boj.or.jp/en/',
+                                 superseded_terms_source='https://www.boj.or.jp/en/mopo/measures/term_cond/yoryo36.htm')
+                self.assertNotIn('error', self.p['_policy_fetch_window'](currency, None, start))
+
+    def test_rate_request_guard_covers_unusable_times_and_transport_failures(self):
+        from official_yields import timed_rate_request
+        import requests
+        for begin, end in ((None,NOW), (NOW, None), (NOW, NOW.replace(tzinfo=None)),
+                           (NOW, NOW-timedelta(microseconds=1)), (NOW, OSError())):
+            for failure in (None, requests.Timeout()):
+                client = Mock()
+                client.get.side_effect = failure
+                with self.assertRaisesRegex(ValueError, '^RATE_CLOCK_UNCONFIRMED$'):
+                    timed_rate_request(client, 'offline', clock=Mock(side_effect=[begin,end]))
+                self.assertEqual(client.get.call_count, int(begin is not None))
+        client = Mock()
+        client.get.side_effect = requests.Timeout()
+        with self.assertRaises(requests.Timeout):
+            timed_rate_request(client, 'offline', clock=lambda: NOW)
+
+    def test_policy_dates_must_be_calendar_days_in_cache(self):
+        for field in ('last_policy_decision_date', 'rate_effective_date'):
+            for value in ('2026-7-02', 'July 2026', '2026-07-02T00:00:00Z', '2026-02-29'):
+                record = self.valid()
+                record[field] = value
+                self.assertFalse(self.p['_policy_proofs_valid'](record))
+                self.assertFalse(live_data._policy_evidence_matches('USD', record,
+                    live_data._strict_stamp(record['verified_at']), NOW))
+
+    def test_ecb_series_identity_and_unambiguous_time_index(self):
+        key = '0:0:0:0:0:0:0'
+        dims = {'series': [{'values': [{'id': code}]} for code in ('B','U2','EUR','4F','KR','DFR','LEV')],
+                'observation': [{'id': 'TIME_PERIOD', 'values': [{'id': '2026-01-02'}, {'id': '2026-01-05'}]}]}
+        source = {'structure': {'dimensions': dims},
+                  'dataSets': [{'series': {key: {'observations': {'1': [0.0], '0': [0.25]}}}}]}
+        parse = self.p['_policy_deposit_rows']
+        self.assertEqual(parse(source), [('2026-01-02',0.25), ('2026-01-05',0.0)])
+        for fault in ('instrument', 'dataset', 'series', 'duplicate', 'negative', 'gap', 'alias', 'date', 'null'):
+            with self.subTest(fault=fault):
+                payload = deepcopy(source)
+                axes = payload['structure']['dimensions']
+                series = payload['dataSets'][0]['series']
+                values = series[key]['observations']
+                if fault == 'instrument':
+                    axes['series'][5]['values'][0]['id'] = 'other'
+                elif fault == 'dataset':
+                    payload['dataSets'].append(payload['dataSets'][0])
+                elif fault == 'series':
+                    series['1'] = series[key]
+                elif fault == 'duplicate':
+                    axes['observation'][0]['values'][1]['id'] = '2026-01-02'
+                elif fault == 'negative':
+                    values['-1'] = values.pop('1')
+                elif fault == 'gap':
+                    values.pop('1')
+                elif fault == 'alias':
+                    values['01'] = values.pop('1')
+                elif fault == 'date':
+                    axes['observation'][0]['values'][1]['id'] = '2026-02-30'
+                elif fault == 'null':
+                    values['1'] = [None]
+                with self.assertRaisesRegex(ValueError, '^INVALID_POLICY_SERIES$'):
+                    parse(payload)
+
+    def test_collection_clock_cannot_predate_a_rate_transfer(self):
+        from official_yields import timed_rate_request
+        from provider_transport import CollectorTransport
+        clock = Mock(return_value=NOW)
+        client = Mock()
+        client.get.return_value = Mock(status_code=200, headers={})
+        session = CollectorTransport(client=client, clock=clock)
+        url = 'https://www.federalreserve.gov/official'
+        timed_rate_request(session, url, clock=clock)
+        self.assertEqual(session.rate_clock_floor, NOW)
+        earlier = NOW - timedelta(microseconds=1)
+        with self.assertRaisesRegex(ValueError, 'RATE_CLOCK_UNCONFIRMED'):
+            timed_rate_request(session, url, clock=lambda: earlier)
+        client.get.assert_called_once()
+        with patch.object(live_data, 'now_utc', return_value=earlier), patch.object(live_data, 'load', return_value={}), \
+                patch.object(live_data, 'save') as save:
+            with self.assertRaisesRegex(ValueError, 'INVALID_COLLECTION_CLOCK'):
+                live_data.collect(SimpleNamespace(requests=session))
+            save.assert_not_called()
+
+    def test_rate_clock_includes_transport_receipt_and_does_not_change_limits(self):
+        from official_yields import timed_rate_request
+        from provider_transport import CollectorTransport
+        for status in (200, 503):
+            with self.subTest(status=status):
+                client = Mock()
+                client.get.return_value = Mock(status_code=status, headers={})
+                after = NOW + timedelta(microseconds=1)
+                session = CollectorTransport(client=client, clock=Mock(side_effect=[NOW,after,after]))
+                with self.assertRaisesRegex(ValueError, 'RATE_CLOCK_UNCONFIRMED'):
+                    timed_rate_request(session, 'https://www.federalreserve.gov/doc', clock=lambda: NOW)
+                self.assertNotIn('rate_check', client.get.call_args.kwargs)
+                self.assertEqual(session.rate_clock_floor, after)
+                self.assertEqual('www.federalreserve.gov' in session.cooldown, status==503)
+
     def test_ecb_api_contract_rejects_partial_and_redirect_before_fallback(self):
         url = "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV"
         self.p['_policy_html'] = Mock(side_effect=AssertionError('Unexpected fallback'))
@@ -523,9 +781,9 @@ class PolicyRegressions(unittest.TestCase):
                 get.assert_called_once()
                 response.json.assert_not_called()
                 self.p['_policy_html'].assert_not_called()
-        ok = Mock(status_code=200, url=url + '?format=jsondata')
+        ok = Mock(status_code=200, url=url + '?format=jsondata', history=[], headers={})
         self.p['requests'].get = Mock(return_value=ok)
-        self.assertIs(self.p['_policy_request']('EUR', url), ok)
+        self.assertIs(self.p['_policy_request']('EUR', url, {'format':'jsondata'}), ok)
 
     def test_ecb_api_invalid_json_schema_or_http_error_cannot_use_fallback(self):
         import requests
@@ -769,16 +1027,6 @@ class PolicyRegressions(unittest.TestCase):
         with self.assertRaises(requests.HTTPError):
             self.p['_policy_boj_latest_decision']()
         self.assertEqual(session.client.get.call_count, 2)
-
-    def test_boj_success_must_be_the_complete_requested_page(self):
-        for kwargs in (dict(status=206), dict(status=200, suffix='?other'),
-                       dict(status=200, history=True), dict(status=200, headers={'Content-Range':'bytes 0-5/100'})):
-            with self.subTest(case=kwargs):
-                session = self._boj_transport(**kwargs)
-                with self.assertRaisesRegex(ValueError, 'INVALID_POLICY_RESPONSE'):
-                    self.p['_policy_boj_latest_decision']()
-                self.assertEqual(session.client.get.call_count, 1)
-                self.assertIs(session.client.get.call_args.kwargs['allow_redirects'], False)
 
     def test_boj_year_opening_empty_or_404_index_uses_last_decision_once(self):
         import requests

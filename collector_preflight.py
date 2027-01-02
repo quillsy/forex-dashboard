@@ -107,10 +107,26 @@ def _watchdog_slot(raw, now):
     return (slot, daily) if WATCHDOG_GRACE <= age <= max_delay else None
 
 
-def preflight_decision(event, schedule, watchdog_slot="", root=Path("."), now=None,
+_SYSTEM_CLOCK = object()
+
+
+def preflight_decision(event, schedule, watchdog_slot="", root=Path("."), now=_SYSTEM_CLOCK,
                        dispatch_mode=""):
     """Return (run_collector, mode); invalid watchdog inputs fail closed."""
-    now = now or datetime.now(timezone.utc)
+    # This job runs before third-party packages are installed.
+    now = datetime.now(timezone.utc) if now is _SYSTEM_CLOCK else now
+    try:
+        if not isinstance(now, datetime) or now.tzinfo is None:
+            return False, "live"
+        offset = now.utcoffset()
+        if offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1):
+            return False, "live"
+        utc = now.astimezone(timezone.utc)
+        if utc.astimezone(now.tzinfo).replace(tzinfo=None) != now.replace(tzinfo=None):
+            return False, "live"
+        now = utc
+    except (ValueError, TypeError, OverflowError):
+        return False, "live"
     if event == "workflow_dispatch":
         if dispatch_mode == "manual" and not watchdog_slot:
             return True, "live"
@@ -147,7 +163,7 @@ def preflight_decision(event, schedule, watchdog_slot="", root=Path("."), now=No
     return not _recent_attempt(root, now), "daily" if _daily_due(root, now) else "live"
 
 
-def should_collect(event, schedule, root=Path("."), now=None, watchdog_slot="",
+def should_collect(event, schedule, root=Path("."), now=_SYSTEM_CLOCK, watchdog_slot="",
                    dispatch_mode=""):
     """Compatibility wrapper for the scheduled collector tests."""
     return preflight_decision(event, schedule, watchdog_slot, root, now, dispatch_mode)[0]

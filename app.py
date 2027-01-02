@@ -140,31 +140,39 @@ def _policy_rate(value):
 
 
 def _policy_url_allowed(currency, url):
-    from urllib.parse import urlparse
-    parsed = urlparse(url)
-    return parsed.scheme == "https" and parsed.hostname in POLICY_OFFICIAL_HOSTS.get(currency, set()) and not parsed.username
+    from urllib.parse import urlsplit
+    if not isinstance(url, str) or not url or any(c.isspace() or ord(c) < 32 for c in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return bool(parsed.scheme == "https" and parsed.hostname in POLICY_OFFICIAL_HOSTS.get(currency, set())
+                    and parsed.username is None and parsed.password is None and parsed.port in (None, 443)
+                    and parsed.path and not parsed.fragment)
+    except ValueError:
+        return False
 
 
 def _policy_request(currency, url, params=None):
+    """Require the requested series or document before reading the response body."""
+    from collections.abc import Mapping
+    from requests import Request
+    from official_yields import timed_rate_request
     if not _policy_url_allowed(currency, url):
         raise ValueError("UNAPPROVED_POLICY_SOURCE")
     headers = {"User-Agent": "ForexDashboard/2.6 official policy verification"} if currency == "GBP" else {}
-    deposit_api = (currency == "EUR" and url ==
-                   "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV")
-    options = {"allow_redirects": False} if deposit_api or currency == "JPY" else {}
-    response = requests.get(url, params=params, timeout=(5, 15), headers=headers, **options)
+    response = timed_rate_request(requests, url, clock=_policy_now, params=params, timeout=(5, 15),
+                                  headers=headers, allow_redirects=False)
+    status = getattr(response, "status_code", None)
+    if type(status) is not int:
+        raise ValueError("INVALID_POLICY_RESPONSE")
     response.raise_for_status()
-    if currency == "JPY":
-        from collections.abc import Mapping
-        if (response.status_code != 200 or getattr(response, "history", None) != []
-                or response.url != url or not isinstance(getattr(response, "headers", None), Mapping)
-                or any(not isinstance(k, str) or k.lower() == "content-range" for k in response.headers)):
-            raise ValueError("INVALID_POLICY_RESPONSE")
-    if deposit_api and (response.status_code != 200 or response.url.split("?", 1)[0] != url):
-        # A partial or redirected response is not a transport outage.
-        raise ValueError("INVALID_ECB_API_RESPONSE")
-    if not _policy_url_allowed(currency, response.url):
-        raise ValueError("UNAPPROVED_POLICY_REDIRECT")
+    # Do not expose request parameters in exceptions or policy evidence.
+    expected = Request("GET", url, params=params).prepare().url
+    fields = getattr(response, "headers", None)
+    if (status != 200 or getattr(response, "history", None) != []
+            or getattr(response, "url", None) != expected or not isinstance(fields, Mapping)
+            or any(not isinstance(k, str) or k.lower() == "content-range" for k in fields)):
+        raise ValueError("INVALID_POLICY_RESPONSE")
     return response
 
 
@@ -417,12 +425,101 @@ def _policy_boj_current_guideline(soup):
     return _policy_rate(matches[0])
 
 
+def _policy_deposit_rows(payload):
+    """Read exactly one SDMX time series. Index keys cannot alias another day."""
+    import re
+    try:
+        datasets = payload["dataSets"]
+        dimensions = payload["structure"]["dimensions"]
+        if not isinstance(datasets, list) or len(datasets) != 1:
+            raise ValueError
+        series = datasets[0]["series"]
+        time = dimensions["observation"]
+        if (not isinstance(series, dict) or len(series) != 1 or not isinstance(time, list)
+                or len(time) != 1 or time[0].get("id", "TIME_PERIOD") != "TIME_PERIOD"):
+            raise ValueError
+        key, entry = next(iter(series.items()))
+        if not re.fullmatch(r"0(?::0)*", key):
+            raise ValueError
+        # Some archived responses only carry the time dimension. If the
+        # series dimensions are present they must identify the deposit rate.
+        if "series" in dimensions:
+            axes = dimensions["series"]
+            target = ("B", "U2", "EUR", "4F", "KR", "DFR", "LEV")
+            if (not isinstance(axes, list) or len(axes) != len(target) or len(key.split(":")) != len(target)
+                    or any(len(axis["values"]) != 1 or axis["values"][0]["id"] != expected
+                           for axis, expected in zip(axes, target))):
+                raise ValueError
+        periods = time[0]["values"]
+        obs = entry["observations"]
+        if (not isinstance(periods, list) or not periods or not isinstance(obs, dict)
+                or len(obs) != len(periods)):
+            raise ValueError
+        rows, seen = [], set()
+        for i, period in enumerate(periods):
+            day = period["id"]
+            cell = obs[str(i)]
+            if (type(day) is not str or day in seen or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day)
+                    or not _policy_date(day) or not isinstance(cell, list) or not cell
+                    or type(cell[0]) not in (int, float)):
+                raise ValueError
+            seen.add(day)
+            rows.append((day, _policy_rate(cell[0])))
+        return rows
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, OverflowError):
+        raise ValueError("INVALID_POLICY_SERIES") from None
+
+
+def _policy_ecb_error(step, exc):
+    """Report only the operation and a bounded category, never response text."""
+    from requests import exceptions as errors
+    if isinstance(exc, errors.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        reason = f"HTTP_{status}" if type(status) is int and 400 <= status <= 599 else "HTTP"
+    elif isinstance(exc, errors.JSONDecodeError):
+        reason = "CONTENT"
+    elif isinstance(exc, errors.Timeout):
+        reason = "TIMEOUT"
+    elif isinstance(exc, errors.RequestException):
+        reason = "TRANSPORT"
+    elif type(exc) is ValueError and exc.args == ("RATE_CLOCK_UNCONFIRMED",):
+        reason = "CLOCK"
+    elif type(exc) is ValueError and exc.args == ("ECB_CURRENT_RATE_UNCONFIRMED",):
+        reason = "CURRENT"
+    elif isinstance(exc, (ValueError, KeyError, TypeError, IndexError)):
+        reason = "CONTENT"
+    else:
+        reason = "FAILED"
+    return f"ECB_{step}_{reason}"
+
+
+def _policy_ecb_message(error):
+    """Decode only codes created by the collector. No arbitrary cache strings."""
+    import re
+    if type(error) is not str or len(error) > 40:
+        return None
+    steps = {"API": "Einlagenzins-API", "TABLE": "Zinstabelle", "INDEX": "Beschlussübersicht",
+             "YEAR": "Jahresübersicht", "DECISION": "Zinsbeschluss", "PENDING": "angekündigte Änderung"}
+    causes = {"HTTP": "HTTP-Fehler", "TIMEOUT": "Zeitüberschreitung", "TRANSPORT": "Abruf fehlgeschlagen",
+              "CONTENT": "Angaben nicht bestätigt", "CLOCK": "Prüfzeit ungültig",
+              "CURRENT": "aktuell gültiger Satz ungeklärt", "FAILED": "Prüfung fehlgeschlagen"}
+    prefix, _, detail = error.partition("_")
+    step, _, cause = detail.partition("_")
+    if prefix != "ECB" or step not in steps:
+        return None
+    label = causes.get(cause)
+    if re.fullmatch(r"HTTP_[45][0-9]{2}", cause):
+        label = f"HTTP {int(cause[-3:])}"
+    return f"EZB · {steps[step]} · {label}" if label else None
+
+
 def fetch_official_policy_rate_live(currency, fred_key=None):
     """Fetch two independent official documents. No inferred or default rates."""
     import re
     from urllib.parse import urljoin
     number = r"([+-]?\d+(?:\.\d+|[¼½¾]|[\s‐‑–-]+\d+/\d+)?)"
     evidence = []
+    ecb_step = None
     try:
         if currency == "USD":
             url = "https://api.stlouisfed.org/fred/series/observations"
@@ -446,6 +543,7 @@ def fetch_official_policy_rate_live(currency, fred_key=None):
             evidence.append(_policy_evidence(currency, statement, lower, upper_bound=upper, last_policy_decision_date=decision))
 
         elif currency == "EUR":
+            ecb_step = "API"
             url = "https://data-api.ecb.europa.eu/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV"
             from requests.exceptions import RequestException, HTTPError
             try:
@@ -458,24 +556,27 @@ def fetch_official_policy_rate_live(currency, fred_key=None):
                 api_response = None
             if api_response is not None:
                 payload = api_response.json()
-                series = next(iter(payload["dataSets"][0]["series"].values()))["observations"]
-                dates = payload["structure"]["dimensions"]["observation"][0]["values"]
-                evidence.append(_policy_history_evidence(currency, url, [(dates[int(k)]["id"], v[0]) for k, v in series.items()]))
+                evidence.append(_policy_history_evidence(currency, url, _policy_deposit_rows(payload)))
             url2 = "https://www.ecb.europa.eu/stats/policy_and_exchange_rates/key_ecb_interest_rates/html/index.en.html"
+            ecb_step = "TABLE"
             table_soup = _policy_html(currency, url2)
             secondary, _ = _policy_table_history(currency, url2, table_soup, ecb=True)
             # The decision index explicitly advertises its public year snippets.
             index = "https://www.ecb.europa.eu/press/govcdec/mopo/html/index.en.html"
+            ecb_step = "INDEX"
             index_soup = _policy_html(currency, index)
             snippets = index_soup.select_one("[data-snippets]")
             if snippets:
+                ecb_step = "YEAR"
                 year_soup = _policy_html(currency, urljoin(index, snippets["data-snippets"].split(",")[0]))
             else:
                 year_soup = index_soup
             decision, statement = _policy_latest_link(currency, index, year_soup, r"ecb\.mp(\d{6})~[^/]+\.en\.html$")
+            ecb_step = "DECISION"
             text = _policy_text(_policy_html(currency, statement))
             value = _policy_match_rate(text, [r"deposit facility.{0,180}?(?:at|to|be)\s+" + number + r"\s*%"])
             if abs(value - secondary["rate"]) > 1e-8:
+                ecb_step = "PENDING"
                 pending = _policy_ecb_pending(text, decision, table_soup, secondary["rate"], api_response is not None)
                 secondary.update(pending)
             secondary["last_policy_decision_date"] = decision
@@ -622,27 +723,30 @@ def fetch_official_policy_rate_live(currency, fred_key=None):
         # Never propagate URLs/request objects or secrets into logs/cache/UI.
         if type(exc) is ValueError and exc.args == ("POLICY_HISTORY_CONFLICT",):
             return {"evidence": evidence, "error": "POLICY_HISTORY_CONFLICT"}
+        if ecb_step is not None:
+            return {"evidence": evidence, "error": _policy_ecb_error(ecb_step, exc)}
         return {"evidence": evidence, "error": type(exc).__name__}
 
 
 def _policy_timestamp(value):
     """Policy proofs use offset-aware ISO times. Never assume a local time zone."""
-    if not isinstance(value, str) or "T" not in value:
-        raise ValueError("POLICY_TIMESTAMP_INVALID")
-    stamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-    if stamp.utcoffset() is None:
+    stamp = live_data._strict_stamp(value)
+    if stamp is None:
         raise ValueError("POLICY_TIMESTAMP_INVALID")
     return stamp
 
 
 def _policy_proofs_valid(obj, check_age=True):
     try:
+        instant = live_data._check_instant(_policy_now())
+        if instant is None:
+            return False
         currency, rate = obj["currency"], _policy_rate(obj["rate"])
         verified = _policy_timestamp(obj.get("verified_at"))
         if verified is None or pd.isna(verified):
             return False
-        verified_age = (_policy_now() - verified).total_seconds()
-        if verified_age < -300 or (check_age and verified_age > POLICY_VERIFICATION_MAX_AGE_DAYS * 86400):
+        verified_age = (instant - verified).total_seconds()
+        if verified_age < 0 or (check_age and verified_age > POLICY_VERIFICATION_MAX_AGE_DAYS * 86400):
             return False
         proofs = obj.get("verification_evidence", [])
         if (not isinstance(proofs, list) or len(proofs) != 2
@@ -655,22 +759,23 @@ def _policy_proofs_valid(obj, check_age=True):
                 return False
             if "valid_until" in proof:
                 deadline = _policy_timestamp(proof["valid_until"])
-                if pd.isna(deadline) or _policy_now() >= deadline:
+                if pd.isna(deadline) or instant >= deadline:
                     return False
             checked = _policy_timestamp(proof["retrieved_at"])
             if pd.isna(checked):
                 return False
-            age = (_policy_now() - checked).total_seconds()
-            if age < -300 or (check_age and age > POLICY_VERIFICATION_MAX_AGE_DAYS * 86400):
+            age = (instant - checked).total_seconds()
+            if age < 0 or (check_age and age > POLICY_VERIFICATION_MAX_AGE_DAYS * 86400):
                 return False
         effective = _policy_date(obj.get("rate_effective_date"))
         decision = _policy_date(obj.get("last_policy_decision_date"))
-        today = _policy_now().date().isoformat()
+        today = instant.date().isoformat()
         if currency == "JPY":
             from zoneinfo import ZoneInfo
-            today = _policy_now().astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
-        return bool(effective and decision and effective <= today and decision <= today)
-    except (KeyError, TypeError, ValueError, OverflowError):
+            today = instant.astimezone(ZoneInfo("Asia/Tokyo")).date().isoformat()
+        return bool(effective and decision and effective == obj["rate_effective_date"]
+                    and decision == obj["last_policy_decision_date"] and effective <= today and decision <= today)
+    except (AttributeError, OSError, KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
@@ -824,12 +929,47 @@ def _policy_official_display(currency, cached, reason=""):
                  else "OCR unbestätigt. Der automatische RBNZ-Abruf erfordert eine Freigabe.")
     else:
         label = "Aktuelle amtliche Leitzinsbelege fehlen oder sind widersprüchlich."
+    if currency == "EUR" and status in ("🟡 LAST VERIFIED", "🔴 LIVE CHECK DUE", "🔴 OFFICIAL SOURCE UNAVAILABLE"):
+        message = _policy_ecb_message(cached.get("last_attempt_error"))
+        if message:
+            attempted = live_data._strict_stamp(cached.get("last_attempt_at"))
+            verified = live_data._strict_stamp(cached.get("verified_at"))
+            now = live_data._check_instant(_policy_now())
+            if (attempted and now and attempted <= now
+                    and (cached.get("verified_at") is None or (verified and verified <= attempted))):
+                label += " " + message + "."
     display["live_status"] = label
     return display
 
 
 def get_all_verified_policy_rates():
     return {currency: _policy_from_cache(currency) for currency in POLICY_RATE_DEFINITIONS}
+
+
+def _policy_fetch_window(currency, fred_key, start):
+    """A fresh confirmation must be supported by this attempt's two receipts."""
+    result = fetch_official_policy_rate_live(currency, fred_key)
+    if not isinstance(result, dict):
+        return {"error": "INCOMPLETE_OFFICIAL_VERIFICATION", "evidence": []}
+    proofs = result.get("evidence", [])
+    if not isinstance(proofs, list) or not all(isinstance(p, dict) for p in proofs):
+        return {"error": "INCOMPLETE_OFFICIAL_VERIFICATION", "evidence": []}
+    if result.get("error") or len(proofs) != 2:
+        return result
+    try:
+        finish = live_data._check_instant(_policy_now())
+        first, second = (_policy_timestamp(p["retrieved_at"]) for p in proofs)
+        # When a BOJ statement supersedes the terms page, the homepage
+        # replacing the first proof was actually read after the statement.
+        if (currency == "JPY" and proofs[0].get("source_url") == "https://www.boj.or.jp/en/"
+                and proofs[0].get("superseded_terms_source") ==
+                "https://www.boj.or.jp/en/mopo/measures/term_cond/yoryo36.htm"):
+            first, second = second, first
+        if finish is not None and start <= first <= second <= finish < start + timedelta(hours=1):
+            return result
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        pass
+    return {"error": "POLICY_CLOCK_UNCONFIRMED", "evidence": proofs}
 
 
 def refresh_all_verified_policy_rates(fred_key=None):
@@ -846,7 +986,13 @@ def refresh_all_verified_policy_rates(fred_key=None):
             old = dict(existing) if isinstance(existing, dict) else _policy_empty(currency)
             if not _policy_proofs_valid(old, check_age=False):
                 old = _policy_empty(currency)
-            checked = _policy_now()
+            try:
+                checked = live_data._check_instant(_policy_now())
+            except (OSError, OverflowError, TypeError, ValueError):
+                checked = None
+            if checked is None:
+                # A failed clock cannot support a new confirmation or a request.
+                continue
             now = checked.isoformat()
             # Refresh before the next collector interval reaches the CORE proof deadline.
             try:
@@ -866,7 +1012,7 @@ def refresh_all_verified_policy_rates(fred_key=None):
                 recent = False
             if recent and policy_rate_is_usable(old):
                 continue
-            result = fetch_official_policy_rate_live(currency, fred_key)
+            result = _policy_fetch_window(currency, fred_key, checked)
             proofs = result.get("evidence", []) if isinstance(result, dict) else []
             candidate = _policy_empty(currency)
             if len(proofs) == 2 and not result.get("error"):
@@ -909,7 +1055,7 @@ def refresh_all_verified_policy_rates(fred_key=None):
 
 
 # ----------------- Dashboard appearance -----------------
-from dashboard_ui import CSS as DASHBOARD_CSS, render_header, render_table, render_chart, plain_text
+from dashboard_ui import CSS as DASHBOARD_CSS, render_header, render_table, render_chart, plain_text, format_policy_rate
 st.markdown(DASHBOARD_CSS, unsafe_allow_html=True)
 
 # ----------------- Load API Keys from Env & Secrets -----------------
@@ -1896,8 +2042,16 @@ def get_fcs_correlation_data(key):
             if not df.empty:
                 prices[p] = df.tail(30).set_index("date")["close"]
         if len(prices) == len(pairs):
-            rdf = pd.DataFrame(prices).ffill().bfill()
-            return rdf.corr(), datetime.now(), True
+            # Like the historical view, require five common observed dates.
+            # Filling either side of a gap creates prices that were never quoted.
+            rdf = pd.DataFrame(prices).dropna()
+            if (len(rdf) < 5 or rdf.index.has_duplicates
+                    or (rdf <= 0).any().any() or not np.isfinite(rdf.to_numpy()).all()):
+                return None, datetime.now(), False
+            corr = rdf.corr()
+            if not np.isfinite(corr.to_numpy()).all():
+                return None, datetime.now(), False
+            return corr, datetime.now(), True
         else:
             raise ValueError("Failed to retrieve all pairs for correlation")
     except Exception:
@@ -2306,7 +2460,7 @@ def get_official_2y_data(curr, target_date):
     import csv
     import re
     from source_contracts import publication_hold
-    from official_yields import validate_yield_response
+    from official_yields import timed_rate_request, validate_yield_response
     if publication_hold(curr, "Geldpolitik"):
         return None
     try:
@@ -2319,7 +2473,7 @@ def get_official_2y_data(curr, target_date):
             endpoint = "https://api.statistiken.bundesbank.de/rest/data/BBSSY/D.REN.EUR.A610.000000WT0202.A"
             params = {"format": "csv", "lang": "en", "startPeriod": start.strftime("%Y-%m-%d"),
                       "endPeriod": end.strftime("%Y-%m-%d")}
-            response = requests.get(endpoint, params=params, timeout=12, allow_redirects=False)
+            response = timed_rate_request(requests, endpoint, params=params, timeout=12, allow_redirects=False)
             validate_yield_response(response, endpoint, params)
             # Read raw rows before any padding or missing-value conversion.
             # A missing flags field is different from an explicitly empty one.
@@ -2360,7 +2514,7 @@ def get_official_2y_data(curr, target_date):
             series = "BD.CDN.2YR.DQ.YLD"
             endpoint = f"https://www.bankofcanada.ca/valet/observations/{series}/json"
             params = {"start_date": start.strftime("%Y-%m-%d"), "end_date": end.strftime("%Y-%m-%d")}
-            response = requests.get(endpoint, params=params, timeout=12, allow_redirects=False)
+            response = timed_rate_request(requests, endpoint, params=params, timeout=12, allow_redirects=False)
             validate_yield_response(response, endpoint, params)
             payload = response.json()
             if not isinstance(payload, dict) or not isinstance(payload.get("seriesDetail"), dict):
@@ -2442,7 +2596,10 @@ def get_genuine_2y_yield_historical(curr, target_date, fred_key=FRED_KEY, eodhd_
     if curr == "JPY" and pd.Timestamp(target_date).date() == datetime.now().date():
         from official_yields import fetch_japan_mof_2y
         observation = fetch_japan_mof_2y(target_date, client=requests)
-        if observation and observation_freshness(observation["observation_date"], target_date, 5, 15) in {"FRESH", "AGING"}:
+        if (observation and observation.get("series_id") == "2Y"
+                and observation_freshness(observation["observation_date"], target_date, 5, 15) in {"FRESH", "AGING"}):
+            if curve is not None:
+                curve["series_id"] = observation["series_id"]
             return selected(observation)
     if curr == "USD" and pd.Timestamp(target_date).date() == datetime.now().date():
         from official_yields import fetch_treasury_2y
@@ -2991,6 +3148,8 @@ def get_historical_correlation_matrix(target_date):
                         df_pairs["EUR/GBP"] = df_raw["GBP"] / df_raw["EUR"]
                         
                         corr = df_pairs.corr(method="pearson")
+                        if not np.isfinite(corr.to_numpy()).all():
+                            return None, False
                         return corr, True
     except Exception:
         pass
@@ -3995,8 +4154,24 @@ def get_gdp_yoy_value(curr: str, target_date=None):
 
 def _pmi_observation(curr, target_date=None):
     """Only score the two original indices together for one evidenced month."""
+    from pair_comparison import release_day
+    unavailable = {"value": None, "freshness": "UNAVAILABLE"}
+    if curr not in live_data.CURRENCIES:
+        return unavailable
+    try:
+        # Date-only evaluations refer to the start of the UTC day. Preserve
+        # precise instants for local month-end and UTC expiry checks.
+        instant = pd.Timestamp(live_data.now_utc() if target_date is None else target_date)
+        if pd.isna(instant) or isinstance(target_date, (int, float, np.number)):
+            return unavailable
+        instant = instant.tz_localize("UTC") if instant.tzinfo is None else instant.tz_convert("UTC")
+        target = instant.tz_localize(None)
+        local_month = release_day(curr, instant).strftime("%Y-%m")
+    except (TypeError, ValueError, OverflowError):
+        return unavailable
     data = get_all_pmi_data(FRED_KEY, EODHD_KEY, target_date=target_date) or {}
-    row = dict(data.get(curr) or {})
+    supplied_pair = data.get(curr) if isinstance(data, dict) else None
+    row = dict(supplied_pair) if isinstance(supplied_pair, dict) else {}
     # Only the normalized pair may enter this calculation. Event metadata
     # must not be discarded to turn a raw, preliminary or future release
     # into a usable monthly pair. No provider adapter is currently approved.
@@ -4006,7 +4181,6 @@ def _pmi_observation(curr, target_date=None):
     if (row.keys() - fields or row.get("frequency", "monthly") != "monthly"
             or row.get("unit", "index") != "index"):
         row = {}
-    target = target_date if target_date is not None else datetime.now()
     periods = set()
     statuses = []
     for component in ("m", "s"):
@@ -4017,7 +4191,7 @@ def _pmi_observation(curr, target_date=None):
             row.get(f"{component}_ref"), target, 45, 90, monthly=True, with_period=True)
         flag = f"{component}_freshness"
         # A month still in progress cannot be inferred to be final.
-        if period and period == pd.Timestamp(target).strftime("%Y-%m"):
+        if period and (period >= local_month or period >= target.strftime("%Y-%m")):
             status = "UNAVAILABLE"
         if flag in row and row[flag] != status:
             status = "UNAVAILABLE"
@@ -4040,15 +4214,21 @@ def _pmi_observation(curr, target_date=None):
         if (row.get("freshness", expected) == expected and supplied is not None
                 and abs(supplied - average) <= 1e-10):
             status, mean = expected, average
+    if mean is not None and not live_data.pmi_sources_present(row):
+        status, mean = "UNAVAILABLE", None
     if mean is not None:
         # Keep the reference period separate from any publication timestamp.
         month = next(iter(periods)) + "-01"
         row.update(date=month, m_ref=month, s_ref=month, frequency="monthly", unit="index")
-    row["freshness"] = status
-    row["value"] = mean
-    # Previous releases, event labels and raw provider metadata are not part
-    # of the paired observation. Only pass the current public fields onward.
-    return {field: value for field, value in row.items() if field not in ("m_prev", "s_prev")}
+        # Use the same exclusive month-end cutoff as the stored pair, even
+        # when the caller supplied a month label with a time of day.
+        status = live_data.current_freshness(
+            {"freshness": status, "observation": row}, target, "PMI")
+        if status in ("FRESH", "AGING"):
+            row.update(freshness=status, value=mean)
+            return {k: v for k, v in row.items() if k not in ("m_prev", "s_prev")}
+    # Retain no individual sector reading or provider text for a rejected pair.
+    return {"value": None, "freshness": status}
 
 
 def get_composite_pmi_score(curr: str, target_date=None):
@@ -4136,9 +4316,16 @@ def get_surprise_points(curr: str, category: str, target_date=None) -> float:
 
 
 def detect_market_regime(curr: str, target_date=None) -> str:
+    from math import isfinite
+    from numbers import Real
+    unknown = "Unbekannt (Kontext unvollständig)"
+
+    def valid(value):
+        return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+
     try:
         vix = get_vix_value(target_date)
-        if vix is None:
+        if not valid(vix) or vix <= 0:
             return "Unbekannt (VIX nicht geprüft)"
         if vix > 22.0:
             return "Risk-Off"
@@ -4146,6 +4333,8 @@ def detect_market_regime(curr: str, target_date=None) -> str:
             return "Risk-On"
             
         cpi = get_cpi_yoy_value(curr, target_date)
+        if not valid(cpi):
+            return unknown
         if cpi > 3.0:
             return "Inflation"
             
@@ -4155,21 +4344,30 @@ def detect_market_regime(curr: str, target_date=None) -> str:
         else:
             dt_str = pd.to_datetime(target_date).strftime("%Y-%m-%d")
             
-        pmi_avg = _pmi_observation(curr, dt_str)["value"]
+        pmi_avg = _pmi_observation(curr, target_date)["value"]
+        if not valid(pmi_avg):
+            return unknown
         gdp = get_gdp_yoy_value(curr, target_date)
-        if pmi_avg is not None and gdp is not None and pmi_avg < 50.0 and gdp < 1.0:
+        if not valid(gdp):
+            return unknown
+        if pmi_avg < 50.0 and gdp < 1.0:
             return "Growth"
             
-        yield_val, _, _ = get_fred_data_historical(YIELD_SERIES[curr], dt_str, fred_key)
-        if yield_val is not None and yield_val > 4.0:
+        yield_val, observed, confirmed = get_fred_data_historical(YIELD_SERIES[curr], dt_str, fred_key)
+        if (confirmed is not True or not valid(yield_val) or observed is None
+                or pd.Timestamp(observed).date().isoformat() != dt_str):
+            return unknown
+        if yield_val > 4.0:
             return "Monetary Policy"
             
         unrate = get_unemployment_value(curr, target_date)
+        if not valid(unrate):
+            return unknown
         if unrate < 4.0:
             return "Labour Market"
             
     except Exception:
-        pass
+        return unknown
     return "Normal"
 
 def compute_macro_momentum(curr: str, target_date=None) -> float:
@@ -4461,7 +4659,7 @@ def compute_currency_details(curr: str, target_date=None, include_context=True, 
 
     if 'PMI' in requested_factors:
         try:
-            pmi = _pmi_observation(curr, dt_str)
+            pmi = _pmi_observation(curr, target_date)
             observations["PMI"] = pmi
             freshness["PMI"] = pmi["freshness"]
             if pmi["value"] is not None:
@@ -4549,7 +4747,7 @@ def compute_currency_professional_score_and_regime_custom(curr: str, weights: di
     try:
         regime = detect_market_regime(curr, target_date)
     except Exception:
-        regime = "Normal"
+        regime = "Unbekannt (Kontext unvollständig)"
 
     scores["_diagnostic_partial_score"] = core_score
     if scores["_completeness"] < 50.0 or core_score is None:
@@ -4817,10 +5015,9 @@ def load_manual_cot():
         return {}
 
 def _live_cot_now(now=None):
-    checked = pd.Timestamp.now(tz="UTC") if now is None else pd.Timestamp(now)
-    if pd.isna(checked):
-        raise ValueError("COT-Prüfzeit ist ungültig.")
-    return checked.tz_localize("UTC") if checked.tzinfo is None else checked.tz_convert("UTC")
+    from cot_freshness import _aware
+    instant = pd.Timestamp.now(tz="UTC") if now is None else now
+    return pd.Timestamp(_aware(instant))
 
 
 def _live_cot_result(now, status="UNAVAILABLE", reason="Keine COT-Daten verfügbar.", input_mode="automatic"):
@@ -4830,9 +5027,15 @@ def _live_cot_result(now, status="UNAVAILABLE", reason="Keine COT-Daten verfügb
             "input_mode": input_mode, "checked_at": now.isoformat() if now is not None else None}
 
 
-def _live_cot_number(value):
+def _live_cot_number(value, *, percentile=False):
     if isinstance(value, (bool, np.bool_)):
         return None
+    if isinstance(value, str):
+        value = value.strip()
+        pattern = r"[+-]?[0-9]+(?:[.,][0-9]+)?" if percentile else r"[+-]?[0-9]+"
+        if not re.fullmatch(pattern, value):
+            return None
+        value = value.replace(",", ".")
     try:
         number = float(value)
         return number if np.isfinite(number) else None
@@ -4880,7 +5083,7 @@ def _live_cot_manual_details(entry, now):
     result["source"] = "Manueller externer Kontext · nicht automatisch verifiziert"
     if not isinstance(entry, dict):
         return result
-    percentile = _live_cot_number(entry.get("percentile"))
+    percentile = _live_cot_number(entry.get("percentile"), percentile=True)
     if percentile is None or not 0 <= percentile <= 100:
         result["reason"] = "Manuelles Perzentil fehlt oder liegt nicht endlich zwischen 0 und 100."
         return result
@@ -4889,11 +5092,11 @@ def _live_cot_manual_details(entry, now):
     if pd.isna(parsed_date) or not isinstance(raw_date, str) or parsed_date.strftime("%Y-%m-%d") != raw_date:
         result["reason"] = "Manuelles Berichtsdatum muss ein gültiges YYYY-MM-DD sein."
         return result
-    result["as_of"] = parsed_date.strftime("%Y-%m-%d")
     age = (now.normalize() - parsed_date).days
     if age < 0:
         result["reason"] = "Manuelles Berichtsdatum liegt in der Zukunft."
         return result
+    result["as_of"] = parsed_date.strftime("%Y-%m-%d")
     if age > 10:
         result.update(status="STALE", reason="Manuelles Berichtsdatum ist älter als zehn Kalendertage.")
         return result
@@ -4918,9 +5121,16 @@ def _live_cot_manual_details(entry, now):
 
 def parse_live_cot_frames(symbol_code, frames, now):
     """Validate live legacy-futures positioning without changing historical COT logic."""
+    from datetime import timezone
     try:
+        # Legacy offline frame callers supply naive UTC. The live boundary
+        # validates explicit zoned clocks before this parser is reached.
+        if isinstance(now, datetime) and now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        if now is None:
+            raise ValueError("Missing frame time")
         checked = _live_cot_now(now)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return _live_cot_result(None, "INVALID", "COT-Prüfzeit ist ungültig.")
     result = _live_cot_result(checked)
     code = _live_cot_contract_code(symbol_code)
@@ -4958,12 +5168,11 @@ def parse_live_cot_frames(symbol_code, frames, now):
             matching = frame[frame[code_col].map(_live_cot_contract_code) == code].copy()
             if matching.empty:
                 continue
-            from cot_context import market_name
+            from cot_context import market_name, matches_market_name
             expected_market = market_name(code)
             for column in ("Market and Exchange Names", "Market_and_Exchange_Names"):
                 if expected_market and column in matching:
-                    names = matching[column].map(lambda value: " ".join(str(value).upper().split()))
-                    if (names != expected_market).any():
+                    if not matching[column].map(lambda value: matches_market_name(value, expected_market)).all():
                         result.update(status="INVALID", reason="COT-Kontraktkennung und amtlicher Marktname widersprechen sich.")
                         return result
             date_col = next((column for column in ("As of Date in Form YYYY-MM-DD", "As of Date in Form YYMMDD")
@@ -5002,11 +5211,11 @@ def parse_live_cot_frames(symbol_code, frames, now):
             return result
         selected = pd.concat(selected_frames, ignore_index=True).sort_values("as_of")
         latest = selected["as_of"].max()
-        result["as_of"] = latest.strftime("%Y-%m-%d")
         age = (checked.normalize() - latest).days
         if age < 0:
             result.update(status="INVALID", reason="Der neueste COT-Bericht liegt in der Zukunft.")
             return result
+        result["as_of"] = latest.strftime("%Y-%m-%d")
         if age > 10:
             result.update(status="STALE", reason="COT-Berichtsdatum ist älter als zehn Kalendertage.")
             return result
@@ -5022,14 +5231,15 @@ def parse_live_cot_frames(symbol_code, frames, now):
         sample = selected.dropna(subset=["long", "short"]).drop_duplicates("as_of").tail(156)
         # From the first Monday of the twice-weekly schedule, Monday and
         # Wednesday are distinct series. Never roll Tuesday history into them.
-        switch = pd.Timestamp("2026-12-14", tz="UTC")
+        from cot_freshness import DUAL_AS_OF_START
+        switch = pd.Timestamp(DUAL_AS_OF_START, tz="UTC")
         twice_weekly = latest >= switch
         if twice_weekly:
             if latest.weekday() not in (0, 2):
                 result.update(status="INVALID", reason="COT-Stichtag passt nicht zum neuen Berichtsrhythmus.")
                 return result
             sample = sample[(sample["as_of"] >= switch) &
-                            (sample["as_of"].dt.weekday == latest.weekday())]
+                            (sample["as_of"].dt.day_of_week == latest.weekday())]
         result["sample_size"] = len(sample)
         if not twice_weekly and len(sample) < 5:
             result["reason"] = "Weniger als fünf gültige eindeutige COT-Berichte verfügbar."
@@ -5115,10 +5325,18 @@ def collect_live_cot_context():
     return collect_context(requests)
 
 
-def _live_cot_inputs(now):
+def _live_cot_inputs(now=None, *, export_view=None):
+    """Use one end-of-read instant across all currencies. Explicit times are replays."""
+    invalid = (None, [], {}, None)
+    try:
+        started = _live_cot_now(now)
+    except (TypeError, ValueError, OverflowError):
+        return invalid
     context, frames = None, []
     try:
         directory = live_data.selected_live_directory()
+        if export_view is not None:
+            export_view.before_read(directory)
         revision = directory.name if re.fullmatch(r"[0-9a-f]{40}", directory.name) else "bundled"
         context = load_live_cot_context(revision)
         if isinstance(context, dict) and context.get("records"):
@@ -5130,10 +5348,26 @@ def _live_cot_inputs(now):
     except Exception:
         context = None
     try:
-        manual = load_live_manual_cot() if operator_is_authorized() else {}
+        central_done = _live_cot_now() if now is None else started
+        if central_done < started:
+            return invalid
+    except (TypeError, ValueError, OverflowError):
+        return invalid
+    try:
+        private = operator_is_authorized()
+        manual = load_live_manual_cot() if private else {}
     except Exception:
+        private = True
         manual = {"_store_error": True}
-    return frames, manual if isinstance(manual, dict) else {"_store_error": True}, context
+    if export_view is not None:
+        export_view.bind_access(private, manual, operator_is_authorized, load_live_manual_cot)
+    try:
+        checked = _live_cot_now() if now is None else started
+        if checked < central_done:
+            return invalid
+    except (TypeError, ValueError, OverflowError):
+        return invalid
+    return checked, frames, manual if isinstance(manual, dict) else {"_store_error": True}, context
 
 
 def _live_cot_publication(result, context, now):
@@ -5144,7 +5378,11 @@ def _live_cot_publication(result, context, now):
         from cot_freshness import parse_cftc_release_calendar, check_cot_freshness
         if not isinstance(context, dict) or context.get("last_error"):
             raise ValueError("COT_RECEIPT_UNAVAILABLE")
-        result["fetched_at"] = context.get("fetched_at")
+        from cot_context import _timestamp
+        fetched = _timestamp(context["fetched_at"])
+        if fetched > now.to_pydatetime() or _timestamp(context["calendar_checked_at"]) != fetched:
+            raise ValueError("COT_CALENDAR_CHECK_DIFFERS_FROM_WEEKLY_RECEIPT")
+        result["fetched_at"] = context["fetched_at"]
         calendar = parse_cftc_release_calendar(context["calendar_html"])
         if not calendar.covers_cadence(now.to_pydatetime()):
             raise ValueError("COT_CALENDAR_CADENCE_UNCONFIRMED")
@@ -5152,12 +5390,10 @@ def _live_cot_publication(result, context, now):
             raise ValueError("COT_CONTRACT_NOT_IN_CURRENT_REPORT")
         if result["as_of"] != context["weekly_as_of"]:
             raise ValueError("COT_HISTORY_DIFFERS_FROM_CURRENT_REPORT")
-        if pd.Timestamp(context["calendar_checked_at"]) != pd.Timestamp(context["fetched_at"]):
-            raise ValueError("COT_CALENDAR_CHECK_DIFFERS_FROM_WEEKLY_RECEIPT")
-        fetched = pd.Timestamp(context["fetched_at"]).to_pydatetime()
         check = check_cot_freshness(result["as_of"], calendar,
                                     now=now.to_pydatetime(), fetched_at=fetched)
         result["scheduled_release_at"] = check.get("scheduled_release_at")
+        result["_cot_next"] = check.get("next_scheduled_release_at")
         if check["status"] != "MATCHES_SCHEDULE":
             result.update(percentile=None,
                           status="STALE" if check["status"] == "STALE" else "UNAVAILABLE",
@@ -5168,6 +5404,9 @@ def _live_cot_publication(result, context, now):
             result["reason"] = "Mit erwartetem planmäßigem CFTC-Bericht abgeglichen. Tatsächliche Veröffentlichungszeit unbekannt."
             if result["percentile"] is None:
                 result["reason"] += " Für ein Perzentil fehlen noch vergleichbare Stichtage am selben Wochentag."
+                sample = result.get("sample_size")
+                if type(sample) is int and 0 <= sample < 5:
+                    result["reason"] += f" Bisher liegen {sample} von 5 benötigten Berichten vor."
     except Exception:
         result.update(percentile=None, status="UNAVAILABLE",
                       reason="Aktueller amtlicher COT-Bericht oder Veröffentlichungskalender nicht geprüft.")
@@ -5215,22 +5454,17 @@ def _live_cot_select(curr, frames, manual, now, context=None):
 
 
 def get_live_cot_details(curr, now=None):
-    try:
-        checked = _live_cot_now(now)
-    except (TypeError, ValueError):
+    checked, frames, manual, context = _live_cot_inputs(now)
+    if checked is None:
         return _live_cot_result(None, "INVALID", "COT-Prüfzeit ist ungültig.")
-    frames, manual, context = _live_cot_inputs(checked)
     return _live_cot_select(curr, frames, manual, checked, context)
 
 
 def get_live_cot_rows(now=None):
-    """Build one shared eight-currency view with four cached frames and one manual read."""
-    try:
-        checked = _live_cot_now(now)
-    except (TypeError, ValueError):
-        checked = None
-    frames, manual, context = _live_cot_inputs(checked) if checked is not None else ([], {}, None)
-    rows = []
+    """Build one shared eight-currency view after the central and manual reads."""
+    from cot_export import View, percentile_text
+    rows = View()
+    checked, frames, manual, context = _live_cot_inputs(now, export_view=rows)
     for curr in ("USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"):
         details = (_live_cot_select(curr, frames, manual, checked, context) if checked is not None
                    else _live_cot_result(None, "INVALID", "COT-Prüfzeit ist ungültig."))
@@ -5244,16 +5478,22 @@ def get_live_cot_rows(now=None):
             reason += f" Fehlende Wochen in der Stichprobe: {details['missing_weeks']}."
         if net is not None and change is None:
             reason += " Kein gültiger Bericht für die Vorwoche am vergleichbaren Stichtag."
+        if details["input_mode"] == "manual" and details["status"] == "VALID":
+            reason += " Aus der manuellen Angabe werden keine amtlichen Kontraktzahlen oder Wochenänderungen abgeleitet."
         rows.append(dict(details, currency=curr, **{
-            "Währung": curr, "Perzentil": f"{percentile:.1f}%" if percentile is not None else "N/A",
+            "Währung": curr, "Perzentil": percentile_text(percentile, details["input_mode"]),
             "Bericht (As-of)": details["as_of"] or "N/A",
             "Netto (Kontrakte)": str(net) if net is not None else "N/A",
             "Änderung zur Vorwoche": ("N/A" if change is None else format(change, "+d") if change else "0"),
             "Vorwoche (As-of)": details.get("previous_as_of") or "N/A",
-            "Stichprobe": str(details["sample_size"]) if details["input_mode"] == "automatic" else "Manuell",
+            "Stichprobe": ("Manuell" if details["input_mode"] == "manual" else
+                           "N/A" if details["status"] != "VALID" and not details.get("sample_size")
+                           else str(details["sample_size"])),
             "Planmäßiger Termin": details.get("scheduled_release_at") or "N/A",
             "Amtlicher Abruf": details.get("fetched_at") or "N/A",
-            "Quelle": details["source"], "Status / Warnung": status + " · " + reason}))
+            "Quelle": ("Manueller externer Kontext · nicht automatisch verifiziert"
+                       if details["input_mode"] == "manual" else details["source"]),
+            "Status / Warnung": status + " · " + reason}))
     return rows
 
 
@@ -5471,8 +5711,20 @@ def render_bias_box(signal_val, base_curr, quote_curr, base_total_score, quote_t
     st.markdown("".join(line.strip() for line in html_content.splitlines()), unsafe_allow_html=True)
 
 def format_score(value, digits=1):
-    number = finite_number(value)
-    return f"{number:+.{digits}f}" if number is not None else "N/A"
+    from dashboard_ui import signed_score
+    return signed_score(finite_number(value), digits=digits, missing="N/A")
+
+
+def currency_coverage_caption(details):
+    coverage = finite_number(details.get("_completeness")) if isinstance(details, dict) else None
+    if coverage is None or not 0 <= coverage <= 100:
+        return "CORE-Abdeckung ungeprüft."
+    label = f"Geprüft sind {coverage:g} % des CORE-Gewichts. "
+    if coverage < 50:
+        return label + "Für einen Einzel-Score sind mindestens 50 % erforderlich."
+    if coverage < 100:
+        return label + "Einzel-Score ab 50 %. Für ein Paar-Signal müssen beide Währungen 100 % erreichen."
+    return label + "Ein Paar-Signal erfordert 100 % auf beiden Seiten."
 
 
 def currency_snapshot_history_row(snapshot_id, snapshot):
@@ -5502,6 +5754,7 @@ def currency_snapshot_history_row(snapshot_id, snapshot):
             reason = observation.get("_display_status") if isinstance(observation, dict) else None
             reasons.append(f"{factor}: {text(reason) if reason else 'Grund nicht gespeichert'}")
 
+    from dashboard_ui import signed_score
     score = snapshot.get("core_score") if "core_score" in snapshot else snapshot.get("score")
     estimates = snapshot.get("provisional_factors")
     known_estimates = [factor for factor in ("Inflation", "Arbeitsmarkt", "GDP")
@@ -5510,7 +5763,7 @@ def currency_snapshot_history_row(snapshot_id, snapshot):
         "Snapshot ID": snapshot_id,
         "Datum": text(meta.get("date") or snapshot.get("date")),
         "Währung": text(meta.get("currency") or snapshot.get("currency")),
-        "BASE CORE": format_score(score),
+        "BASE CORE": signed_score(finite_number(score), missing="N/A"),
         "CORE-Abdeckung (gespeichert)": f"{quality:g}%" if quality is not None else "Unbekannt",
         "Einzelstatus (gespeichert)": text(snapshot.get("core_status")),
         "Amtlich vorläufig": ", ".join(known_estimates) or (
@@ -5520,11 +5773,15 @@ def currency_snapshot_history_row(snapshot_id, snapshot):
         "Modellversion": text(snapshot.get("model_version") or meta.get("model_version")),
         "Collectorabschluss (gespeichert)": text(snapshot.get("collector_completed_at")),
         "Freigabeprüfung (gespeichert)": text(snapshot.get("eligibility_checked_at")),
-        "Regime": text(snapshot.get("regime")),
+        "Regime": "Context nicht geprüft" if snapshot.get("regime") == "Context nicht geprüft" else "Unbekannt",
     }
     for factor, weight in (("Geldpolitik", 35), ("Inflation", 20),
                            ("Arbeitsmarkt", 20), ("PMI", 20), ("GDP", 5)):
-        row[f"{factor} ({weight}%)"] = format_score(factors.get(factor))
+        row[f"{factor} ({weight}%)"] = signed_score(finite_number(factors.get(factor)), missing="N/A")
+    from history_analysis import archived_inflation_time
+    supplemental_check = archived_inflation_time(snapshot)
+    row["Inflationsprüfung aus Altbestand (UTC)"] = (
+        supplemental_check.isoformat() if supplemental_check is not None else "—")
     return row
 
 
@@ -5589,12 +5846,8 @@ def render_articles_grid(articles_list):
 
 def pair_core_is_complete(details):
     """V2.8: five complete factors AND current collector validation."""
-    return (isinstance(details, dict)
-            and details.get("_live_checked") is True
-            and finite_number(details.get("_completeness")) == 100.0
-            and not details.get("_missing")
-            and all(finite_number(details.get(factor)) is not None
-                    for factor in ("Geldpolitik", "Inflation", "Arbeitsmarkt", "PMI", "GDP")))
+    from live_data import checked_coverage
+    return checked_coverage(details) == 100 and details.get("_live_checked") is True
 
 
 def get_pair_signal_and_badge(base, quote, model_weights=None):
@@ -5719,12 +5972,16 @@ if not getattr(st, "_mock_mode", False):
         st.markdown("### Verifizierte Leitzinsen")
         st.caption("Automatisch verifizierte Leitzinssätze (Official Central-Bank Sources):")
         
+        import fx_csv_transfer as policy_csv
+        policy_generation = policy_csv.receipt()
         rates_obj = get_all_verified_policy_rates()
+        policy_views = {}
         table_rows = []
         for c in ["USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"]:
             pol = rates_obj.get(c, {})
             if use_live_core_cache():
                 pol = _policy_official_display(c, pol)
+                policy_views[c] = pol
             last_rate = pol.get("last_verified_rate", pol.get("rate"))
             r_val = pol.get("rate")
             p_val = pol.get("previous_rate", r_val)
@@ -5733,9 +5990,9 @@ if not getattr(st, "_mock_mode", False):
                 "Currency": c,
                 "Central Bank": pol.get("central_bank", "Central Bank"),
                 "Policy Instrument": pol.get("instrument", "Policy Rate"),
-                ("Aktueller Live-Zins" if use_live_core_cache() else "Rate (siehe Status)"): f"{r_val:.2f}%" if r_val is not None else "N/A",
-                "Zuletzt belegte Rate": f"{last_rate:.2f}%" if last_rate is not None else "N/A",
-                "Previous Rate": f"{p_val:.2f}%" if p_val is not None else "N/A",
+                ("Aktueller Live-Zins" if use_live_core_cache() else "Rate (siehe Status)"): format_policy_rate(r_val),
+                "Zuletzt belegte Rate": format_policy_rate(last_rate),
+                "Previous Rate": format_policy_rate(p_val),
                 "Rate Effective": pol.get("rate_effective_date", "N/A"),
                 "Last Decision": pol.get("last_policy_decision_date", "N/A"),
                 "Verification Status": stat,
@@ -5743,6 +6000,8 @@ if not getattr(st, "_mock_mode", False):
                 "Source": pol.get("primary_source", "Central Bank"),
                 "Leitzinsstatus": pol.get("live_status", stat)
             })
+        if hasattr(policy_csv, "bind_policy"):
+            policy_csv.bind_policy(policy_views, live_data.now_utc(), policy_generation)
         render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", defer_download=operator_is_authorized(), display_columns=(0, 3, 11))
 
         if st.button('Gemeinsamen Datensatz neu anzeigen'):
@@ -5769,7 +6028,7 @@ if not getattr(st, "_mock_mode", False):
             st.caption("As-of ist der Positionsstichtag. Die CFTC nennt den planmäßigen Termin. Die tatsächliche Veröffentlichungszeit ist unbekannt. Netto und Abruf stehen in den Details. Ein Perzentil erfordert mindestens fünf vergleichbare Berichte.")
             render_table(st, pd.DataFrame(cot_live_rows)[[
                 "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
-                "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", defer_download=operator_is_authorized(), display_columns=(0, 1))
+                "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]], hide_index=True, title='COT-Status', key="fx_table_cot_sidebar", cot_rows=cot_live_rows, defer_download=operator_is_authorized(), display_columns=(0, 1, 7))
     
         if operator_is_authorized():
             with st.expander('API-Konfiguration', expanded=False):
@@ -5841,15 +6100,19 @@ if not getattr(st, "_mock_mode", False):
         else:
             base_details_raw = compute_currency_details(base_curr, None)
             quote_details_raw = compute_currency_details(quote_curr, None)
-            base_comp = base_details_raw.get("_completeness", 100.0)
-            quote_comp = quote_details_raw.get("_completeness", 100.0)
-            pair_completeness = (base_comp + quote_comp) / 2.0
-
-            if pair_completeness < 100.0:
-                st.warning(f" **CORE-Datenabdeckung: {base_curr} {base_comp:.0f}% · {quote_curr} {quote_comp:.0f}%**. "
-                           f"Fehlend bei {base_curr}: {', '.join(base_details_raw.get('_missing', [])) or 'keine'}; "
-                           f"bei {quote_curr}: {', '.join(quote_details_raw.get('_missing', [])) or 'keine'}. "
-                           "Abdeckung ist keine Trefferwahrscheinlichkeit.")
+            base_comp = live_data.checked_coverage(base_details_raw)
+            quote_comp = live_data.checked_coverage(quote_details_raw)
+            if base_comp != 100 or quote_comp != 100:
+                lines = []
+                for code, coverage, details in ((base_curr, base_comp, base_details_raw),
+                                                (quote_curr, quote_comp, quote_details_raw)):
+                    if coverage is None:
+                        lines.append(f"{code} · Abdeckung ungeprüft")
+                    else:
+                        missing = ", ".join(details.get("_missing", []))
+                        lines.append(f"{code} · {coverage}% des CORE-Gewichts" +
+                                     (f" · Es fehlen {missing}" if missing else ""))
+                st.warning("  \n".join(lines) + "  \nDie Abdeckung ist keine Trefferwahrscheinlichkeit.")
             st.caption(f"Modell {CURRENT_MODEL_VERSION}: Paar-Signale nur bei 100% CORE-Abdeckung beider Währungen. Einzelwährungsanalysen bleiben ab 50% sichtbar.")
 
 # ----------------- 6. TABS MODULES -----------------
@@ -6008,11 +6271,11 @@ def get_inflation_expectation_signal(base, quote, target_date=None):
     ed_base = get_inflation_expectations_data(base, target_date)
     ed_quote = get_inflation_expectations_data(quote, target_date)
     
-    exp_b = ed_base.get("oecd_expectation")
-    exp_q = ed_quote.get("oecd_expectation")
+    exp_b = finite_number(ed_base.get("oecd_expectation")) if isinstance(ed_base, dict) else None
+    exp_q = finite_number(ed_quote.get("oecd_expectation")) if isinstance(ed_quote, dict) else None
     
     if exp_b is None or exp_q is None:
-        return "Neutral 🟡", 0.0, "N/A"
+        return "N/A", None, "Für den Vergleich fehlen geprüfte Inflationserwartungen."
         
     diff = exp_b - exp_q
     
@@ -6124,6 +6387,7 @@ def _live_price_history(df, today_str):
 
 
 def compute_checklist_snapshot(model_weights):
+    from live_data import checked_coverage
     checklist = []
     pairs = ["EUR/USD", "GBP/USD", "USD/JPY", "USD/CHF", "AUD/USD", "USD/CAD", "NZD/USD", "EUR/GBP", "EUR/JPY", "GBP/JPY"]
     for pair in pairs:
@@ -6133,11 +6397,11 @@ def compute_checklist_snapshot(model_weights):
             _, b_reg, _, _, b_details = compute_currency_professional_score_and_regime_custom(base, model_weights)
             _, _, _, _, q_details = compute_currency_professional_score_and_regime_custom(quote, model_weights)
             
-            b_comp = b_details.get("_completeness", 0.0) if b_details else 0.0
-            q_comp = q_details.get("_completeness", 0.0) if q_details else 0.0
-            dq = (b_comp + q_comp) / 2.0
+            b_comp = checked_coverage(b_details)
+            q_comp = checked_coverage(q_details)
+            dq = (b_comp + q_comp) / 2.0 if None not in (b_comp, q_comp) else None
             
-            if divergence is None:
+            if divergence is None or dq != 100:
                 sig_text = "INSUFFICIENT DATA"
                 sig_strength = "N/A"
                 diff_val = None
@@ -6256,25 +6520,25 @@ def save_live_signal_snapshot(selected_pair, base_curr, quote_curr, base_score, 
             "confidence": None,  # Score magnitude is not a calibrated success probability.
             "regime": "Context nicht geprüft",
             "risk_on_off": "Unbekannt (VIX nicht geprüft)",
-            "data_quality": (base_details_raw.get("_completeness", 100.0) + quote_details_raw.get("_completeness", 100.0)) / 2.0
+            "data_quality": (base_details_raw["_completeness"] + quote_details_raw["_completeness"]) / 2.0
         },
         "base_currency_details": {
             "total_core_score": float(base_score),
             "factor_scores": {k: float(v) if v is not None else None for k, v in base_details_raw.items() if not k.startswith("_")},
             "original_weights": model_weights,
             "effective_weights": base_eff_weights,
-            "data_quality": base_details_raw.get("_completeness", 100.0),
+            "data_quality": base_details_raw["_completeness"],
             "missing_factors": base_details_raw.get("_missing", []),
-            "data_quality_status": "🟢 VALID" if base_details_raw.get("_completeness", 100.0) == 100.0 else "🟡 PARTIAL"
+            "data_quality_status": "🟢 VALID"
         },
         "quote_currency_details": {
             "total_core_score": float(quote_score),
             "factor_scores": {k: float(v) if v is not None else None for k, v in quote_details_raw.items() if not k.startswith("_")},
             "original_weights": model_weights,
             "effective_weights": quote_eff_weights,
-            "data_quality": quote_details_raw.get("_completeness", 100.0),
+            "data_quality": quote_details_raw["_completeness"],
             "missing_factors": quote_details_raw.get("_missing", []),
-            "data_quality_status": "🟢 VALID" if quote_details_raw.get("_completeness", 100.0) == 100.0 else "🟡 PARTIAL"
+            "data_quality_status": "🟢 VALID"
         },
         "market_context": {
             "vix": None,
@@ -6448,6 +6712,7 @@ def update_open_outcomes():
 
 
 def save_currency_snapshot(curr, total_score, core_score, corr_score, regime, details, model_weights, today_str):
+    from live_data import checked_coverage
     details = details or {}
     live_mode = use_live_core_cache(today_str)
     if not live_mode and today_str != datetime.now().date().isoformat():
@@ -6461,10 +6726,20 @@ def save_currency_snapshot(curr, total_score, core_score, corr_score, regime, de
         details = live_data.details(curr, now=checked_now, data=dataset)
         if details.get('_live_checked') is not True:
             raise ValueError('CURRENCY_REQUIRES_COMPLETED_LIVE_BATCH')
+        # Check scored inputs before eligibility filtering can hide a malformed batch.
+        for factor, row in dataset.get('currencies', {}).get(curr, {}).items():
+            if (factor in CORE_FACTOR_WEIGHTS and isinstance(row, dict)
+                    and row.get('validation') == 'VALID' and row.get('score') is not None
+                    and isinstance(row.get('observation'), dict)
+                    and live_data._confirmed_check(row, checked_now, dataset, curr, factor) is None):
+                raise ValueError('CURRENCY_INVALID_FACTOR_CHECK')
     signals = load_live_signals()
     snap_id = f"CURR_{curr}_{today_str}_{CURRENT_MODEL_VERSION}"
     if snap_id in signals:
         return False
+    coverage = checked_coverage(details)
+    if coverage is None:
+        raise ValueError("CURRENCY_UNVERIFIED_COVERAGE")
     model_weights = _live_snapshot_weights()
     if live_mode:
         # Scores and raw observations must describe this one batch at this time.
@@ -6585,16 +6860,16 @@ def save_currency_snapshot(curr, total_score, core_score, corr_score, regime, de
         "schema_version": "2.0",
         "total_score": float(total_score) if total_score is not None else None,
         "core_score": float(core_score) if core_score is not None else None,
-        "core_status": "INSUFFICIENT DATA" if (core_score is None or details.get("_completeness", 100.0) < 50.0) else "VALID",
+        "core_status": "INSUFFICIENT DATA" if (core_score is None or coverage < 50.0) else "VALID",
         "diagnostic_partial_score": float(details.get("_diagnostic_partial_score", 0.0)) if (details and "_diagnostic_partial_score" in details and details["_diagnostic_partial_score"] is not None) else None,
         "correction_score": float(corr_score) if corr_score is not None else None,
-        "trend_score": float(details.get("_trend_score", 0.0)) if details.get("_trend_score", 0.0) is not None else None,
-        "surprise_score": float(details.get("_surprise_score", 0.0)) if details.get("_surprise_score", 0.0) is not None else None,
+        "trend_score": finite_number(details.get("_trend_score")),
+        "surprise_score": finite_number(details.get("_surprise_score")),
         "regime": regime,
         "factor_scores": {k: float(v) if v is not None else None for k, v in details.items() if not k.startswith("_")},
         "original_weights": model_weights,
         "effective_weights": eff_weights,
-        "data_quality": details.get("_completeness", 100.0) if details else 100.0,
+        "data_quality": coverage,
         "missing_factors": details.get("_missing", []) if details else [],
         "freshness": details.get("_freshness", {}) if details else {},
         "raw_values": raw_values,
@@ -6713,47 +6988,16 @@ if not getattr(st, "_mock_mode", False):
     # ----------------- TAB 1: CURRENCY STRENGTH OVERVIEW -----------------
     with tab1, st.container():
         st.header("Währungsstärke")
-        st.caption("Die Rangfolge vergleicht Währungen ab 50 % CORE-Abdeckung. Bei Lücken beruhen die Werte auf unterschiedlichen Teilmengen. Für ein Paar-Signal müssen beide Währungen vollständig geprüft sein.")
-        
-        with st.expander("Analyseablauf", expanded=False):
-            st.info(" **3-Schritte Fundamentalanalyse Workflow:**\n"
-                    "1. **Einzelwährungen analysieren:** Stärkste Währung ( Bullish) und schwächste Währung ( Bearish) im Ranking identifizieren.\n"
-                    "2. **Paaranalyse öffnen:** Starke Basis gegen schwache Quote auswählen. Ein Paar-Signal wird erst bei 100% CORE-Abdeckung beider Währungen freigegeben.\n"
-                    "3. **Manuelle News-Prüfung:** Vor Trade-Einstieg manuelle Prüfung wichtiger Wirtschaftsdaten auf Forex Factory im Tab *News-Termine*.")
-
-        # Compute scores for all 8 currencies
-        g8_data = {}
-        for curr in CURRENCIES.keys():
-            f_score, regime, core_score, corr_score, cat_scores = compute_currency_professional_score_and_regime(curr)
-            details = cat_scores
-            g8_data[curr] = {
-                "score": f_score,
-                "core": core_score,
-                "corr": corr_score,
-                "regime": regime,
-                "categories": cat_scores,
-                "details": details
-            }
-            
-        sorted_curr_keys = sorted(CURRENCIES.keys(), key=lambda k: g8_data[k]["core"] if g8_data[k]["core"] is not None else -999.0, reverse=True)
-        
-        valid_scores = [k for k in CURRENCIES.keys() if g8_data[k]["core"] is not None]
-        strongest_c = weakest_c = "N/A"
-        if len(valid_scores) >= 2:
-            ordered = sorted(valid_scores, key=lambda k: g8_data[k]["core"])
-            if g8_data[ordered[-1]]["core"] > g8_data[ordered[-2]]["core"]:
-                strongest_c = ordered[-1]
-            if g8_data[ordered[0]]["core"] < g8_data[ordered[1]]["core"]:
-                weakest_c = ordered[0]
-            
         vix = get_vix_value()
-        cpi_us = get_cpi_yoy_value("USD", datetime.now().strftime("%Y-%m-%d"))
-        gdp_us = get_gdp_yoy_value("USD", datetime.now().strftime("%Y-%m-%d"))
+        cpi_us = get_cpi_yoy_value("USD") if vix is not None else None
+        gdp_us = get_gdp_yoy_value("USD") if vix is not None else None
         
         if vix is None:
             global_regime = "Unbekannt · VIX nicht geprüft"
         elif vix > 22.0:
             global_regime = "Risk-Off 🛡️"
+        elif cpi_us is None or gdp_us is None:
+            global_regime = "Unbekannt · US-Inflation oder BIP fehlt"
         elif vix < 14.0 and (gdp_us is not None and gdp_us > 1.5):
             global_regime = "Risk-On / Growth 🚀"
         elif (cpi_us is not None and cpi_us > 3.0) and (gdp_us is not None and gdp_us < 1.0):
@@ -6761,110 +7005,21 @@ if not getattr(st, "_mock_mode", False):
         else:
             global_regime = "Normales Marktregime 🟡"
             
-        m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-        with m_col1:
-            if strongest_c != "N/A":
-                st.metric("Stärkste Währung (BASE CORE)", f"{strongest_c} ({g8_data[strongest_c]['core']:+.1f})")
-            else:
-                st.metric("Stärkste Währung (BASE CORE)", "Kein eindeutiger Vergleich")
-        with m_col2:
-            if weakest_c != "N/A":
-                st.metric("Schwächste Währung (BASE CORE)", f"{weakest_c} ({g8_data[weakest_c]['core']:+.1f})")
-            else:
-                st.metric("Schwächste Währung (BASE CORE)", "Kein eindeutiger Vergleich")
-        with m_col3:
+        import dashboard_ui
+        def render_market():
             st.metric("Globale Marktphase", plain_text(f"{global_regime} (VIX: {vix:.1f})" if vix is not None else global_regime))
-        with m_col4:
-            st.metric("Modell-Baseline", "35/20/20/20/5 (Yield/CPI/Lab/PMI/GDP)")
-            
-        st.write("")
-        
-        # Visual horizontal bar chart based purely on BASE CORE
-        plot_keys = [k for k in sorted_curr_keys if g8_data[k]["core"] is not None]
-        if plot_keys:
-            st.caption("CORE-Abdeckung im Diagramm · " + " · ".join(
-                f"{k} {g8_data[k]['details']['_completeness']:.0f}%" for k in plot_keys))
-            fig_rank = go.Figure(go.Bar(
-                x=[g8_data[k]["core"] for k in reversed(plot_keys)],
-                y=[f"{k}" for k in reversed(plot_keys)],
-                orientation='h',
-                marker=dict(
-                    color=[('#397863' if st.context.theme.type == 'light' else '#81b8a4') if g8_data[k]["core"] >= 20.0 else ('#ab4f4a' if st.context.theme.type == 'light' else '#d18c89') if g8_data[k]["core"] <= -20.0 else ('#8b6a2f' if st.context.theme.type == 'light' else '#d2b37d') for k in reversed(plot_keys)]
-                ),
-                text=[f"{g8_data[k]['core']:+.1f}" for k in reversed(plot_keys)],
-                textposition='outside'
-            ))
-            fig_rank.update_layout(
-                title="<b>BASE CORE · Rangfolge</b>",
-                paper_bgcolor='rgba(0,0,0,0)',
-                plot_bgcolor='rgba(0,0,0,0)',
-                font=dict(family="Arial, Helvetica, sans-serif", color="#363b42" if st.context.theme.type == "light" else "#d9dde1", size=12),
-                xaxis=dict(showgrid=True, gridcolor='rgba(128,128,128,0.1)', zeroline=True, zerolinecolor='#4b5563'),
-                yaxis=dict(showgrid=False, tickangle=0),
-                height=340,
-                margin=dict(l=20, r=20, t=40, b=20)
-            )
-            render_chart(st, fig_rank, use_container_width=True)
+
+        if hasattr(dashboard_ui, "render_strength") and hasattr(live_data, "strength_snapshot"):
+            dashboard_ui.render_strength(st, render_market)
         else:
-            st.warning('Keine ausreichenden Daten zur Erstellung des Rankings vorhanden (Coverage < 50%).')
-            
-        st.subheader("Kennzahlen im Vergleich")
-        table_rows = []
-        total_score_label = "Score (nur CORE)" if use_live_core_cache() else "Gesamt-Score"
-        for rank_idx, curr in enumerate(sorted_curr_keys, 1):
-            d = g8_data[curr]
-            det = d["details"]
-            cats = d["categories"]
-            
-            comp = det.get("_completeness", 100.0)
-            missing = det.get("_missing", [])
-            
-            if d["core"] is None:
-                badge_str = "⚪ INSUFFICIENT DATA"
-            elif d["core"] >= 50.0:
-                badge_str = "🟢 STRONG BULLISH"
-            elif d["core"] >= 20.0:
-                badge_str = "🟢 BULLISH"
-            elif d["core"] > -20.0:
-                badge_str = "🟡 NEUTRAL"
-            elif d["core"] > -50.0:
-                badge_str = "🔴 BEARISH"
-            else:
-                badge_str = "🔴 STRONG BEARISH"
-                
-            status_dq = "🟢 100%" if comp == 100.0 else f"🟡 {comp:.0f}% ({', '.join(missing)})"
-            
-            table_rows.append({
-                "Rang": f"#{rank_idx}" if d["core"] is not None else "—",
-                "Währung": f"{curr}",
-                "CORE Score": f"{d['core']:+.1f}" if d['core'] is not None else "N/A",
-                "CORE-Abdeckung": f"{comp:.0f}%",
-                total_score_label: f"{d['score']:+.1f}" if d['score'] is not None else "N/A",
-                "Signal / Tendenz": badge_str,
-                "Geldpolitik (35%)": f"{cats.get('Geldpolitik', 0.0):+.1f}" if cats.get('Geldpolitik') is not None else "N/A",
-                "Inflation (20%)": f"{cats.get('Inflation', 0.0):+.1f}" if cats.get('Inflation') is not None else "N/A",
-                "Arbeitsmarkt (20%)": f"{cats.get('Arbeitsmarkt', 0.0):+.1f}" if cats.get('Arbeitsmarkt') is not None else "N/A",
-                "PMI (20%)": f"{cats.get('PMI', 0.0):+.1f}" if cats.get('PMI') is not None else "N/A",
-                "GDP (5%)": f"{cats.get('GDP', 0.0):+.1f}" if cats.get('GDP') is not None else "N/A",
-                "Korrektur": f"{d['corr']:+.1f}" if d['corr'] is not None and det.get('_context_status') != "NOT_COLLECTED" else "N/A",
-                "Regime": d["regime"],
-                "Datenqualität": status_dq
-            })
-            
-        st.caption("N/A bedeutet, dass ein Wert fehlt oder die Prüfung noch offen ist. "
-                   "Ein CORE-Score benötigt mindestens 50 % des Faktorengewichts. "
-                   "Für ein Paarsignal müssen beide Währungen vollständig geprüft sein. "
-                   "Beim PMI fehlen die Nutzungsrechte für die benötigten Originalreihen.")
-        df_curr_summary = pd.DataFrame(table_rows)
-        render_table(st, df_curr_summary, hide_index=True, use_container_width=True, title='Währungsrangliste', key="fx_table_ranking", layout="records", display_columns=(1, 2, 3, 5, 13, 6, 7, 8, 9, 10))
-        
-        st.write("")
+            st.info("Währungsübersicht wird aktualisiert. Bitte die Seite neu laden.")
         st.markdown("---")
     
     # ----------------- TAB 2: FUNDAMENTAL SCORE & DEEP-DIVE -----------------
     # During a rolling update the running server may still have the previous
     # table schema in memory. Keep the primary quotes usable in that case.
     bond_rows = live_data.bond_table(factor_rows)
+    archived_yields = None
     try:
         from signal_history import load_yield_points
     except ImportError:
@@ -6880,7 +7035,17 @@ if not getattr(st, "_mock_mode", False):
         bond.setdefault("Vergleichstag 1M", "—")
 
     import yield_panel
-    active_curves = yield_panel.prepare(bond_rows, factor_rows)
+    # A pinned directory with a missing batch is a failed live load. Only
+    # stand-alone unpinned tables use the compatibility presentation.
+    pinned_bonds = (hasattr(yield_panel, "prepare_live") and hasattr(live_data, "_RENDER_INPUT")
+                    and (live_data._RENDER_INPUT.get() is not None
+                         or live_data._RENDER_DIRECTORY.get() is not None))
+    if pinned_bonds:
+        active_curves = yield_panel.prepare_live(bond_rows, factor_rows, points=archived_yields)
+    elif hasattr(yield_panel, "_gap_reason") and hasattr(live_data, "_archive_rate"):
+        active_curves = yield_panel.prepare(bond_rows, factor_rows, points=archived_yields)
+    else:
+        active_curves = yield_panel.prepare(bond_rows, factor_rows)
     with tab2, st.container():
         st.header("CORE-Details")
         st.caption("Detaillierte Aufschlüsselung der makroökonomischen Faktoren, Berechnungsformeln und Zeitreihen für jede der 8 G8-Währungen.")
@@ -6890,18 +7055,37 @@ if not getattr(st, "_mock_mode", False):
         details_f = cats_d
         
         st.write(f"### Detaillierte Kennzahlen für {sel_curr_fund} ({CURRENCIES[sel_curr_fund]['name']})")
+        st.caption(currency_coverage_caption(details_f))
         
+        # A reloaded app can briefly share a worker with the previous data reader.
+        gap_labels = getattr(live_data, "factor_gap_labels", None)
+        def explain_gaps(code, scores):
+            if not callable(gap_labels) or not use_live_core_cache():
+                return {}
+            return gap_labels(factor_rows, code, scores)
+
+        detail_notes = explain_gaps(sel_curr_fund, cats_d)
         col_fd1, col_fd2, col_fd3, col_fd4, col_fd5 = st.columns(5)
         with col_fd1:
-            st.metric("Geldpolitik (35%)", f"{format_score(cats_d.get('Geldpolitik', 0.0))}")
+            st.metric("Geldpolitik (35%)", f"{format_score(cats_d.get('Geldpolitik'))}")
+            if "Geldpolitik" in detail_notes:
+                st.caption(detail_notes["Geldpolitik"])
         with col_fd2:
-            st.metric("Inflation (20%)", f"{format_score(cats_d.get('Inflation', 0.0))}")
+            st.metric("Inflation (20%)", f"{format_score(cats_d.get('Inflation'))}")
+            if "Inflation" in detail_notes:
+                st.caption(detail_notes["Inflation"])
         with col_fd3:
-            st.metric("Arbeitsmarkt (20%)", f"{format_score(cats_d.get('Arbeitsmarkt', 0.0))}")
+            st.metric("Arbeitsmarkt (20%)", f"{format_score(cats_d.get('Arbeitsmarkt'))}")
+            if "Arbeitsmarkt" in detail_notes:
+                st.caption(detail_notes["Arbeitsmarkt"])
         with col_fd4:
-            st.metric("PMI (20%)", f"{format_score(cats_d.get('PMI', 0.0))}")
+            st.metric("PMI (20%)", f"{format_score(cats_d.get('PMI'))}")
+            if "PMI" in detail_notes:
+                st.caption(detail_notes["PMI"])
         with col_fd5:
-            st.metric("GDP (5%)", f"{format_score(cats_d.get('GDP', 0.0))}")
+            st.metric("GDP (5%)", f"{format_score(cats_d.get('GDP'))}")
+            if "GDP" in detail_notes:
+                st.caption(detail_notes["GDP"])
             
         st.write("")
         
@@ -6910,10 +7094,12 @@ if not getattr(st, "_mock_mode", False):
         with col_deep1, st.container():
             st.subheader("Rohdaten & Indikatoren")
             observations = details_f.get("_observations", {})
-            if use_live_core_cache():
+            live_metrics = use_live_core_cache()
+            if live_metrics:
                 observations = {factor: live_core_observation_for_display(details_f, factor)
                                 for factor in CORE_FACTOR_WEIGHTS}
-                st.caption("Gesperrte Live-Werte bleiben ausgeblendet. Quelle und Bezugsdatum dienen nur der Diagnose; der Sperrgrund steht in der Statusangabe.")
+                st.caption("N/A bedeutet, dass ein geprüfter Wert fehlt. Die Statuszeile nennt den Grund. "
+                           "Quelle und Bezugsdatum können sich noch auf einen älteren Stand beziehen.")
             rate_val = observations.get("Geldpolitik", {}).get("policy_rate")
             y2_val = observations.get("Geldpolitik", {}).get("yield_2y")
             cpi_val = observations.get("Inflation", {}).get("value")
@@ -6922,18 +7108,23 @@ if not getattr(st, "_mock_mode", False):
             gdp_val = observations.get("GDP", {}).get("value")
 
             raw_metrics = [
-                {"Kategorie": "Zentralbank Leitzins", "Wert": f"{rate_val:.2f}%" if rate_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Geldpolitik', 0.0))} (Blended)"},
-                {"Kategorie": "2Y Sovereign Yield", "Wert": f"{y2_val:.3f}%" if y2_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Geldpolitik', 0.0))} (Blended)"},
-                {"Kategorie": live_data.inflation_index(sel_curr_fund) + " zum Vorjahr", "Wert": f"{cpi_val:.2f}%" if cpi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Inflation', 0.0))}"},
-                {"Kategorie": "Arbeitslosenquote", "Wert": f"{unemp_val:.2f}%" if unemp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Arbeitsmarkt', 0.0))}"},
-                {"Kategorie": "PMI Einkaufsmanagerindex", "Wert": f"{pmi_val:.1f}" if pmi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('PMI', 0.0))}"},
-                {"Kategorie": "Reales BIP-Wachstum (YoY)", "Wert": f"{gdp_val:.2f}%" if gdp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('GDP', 0.0))}"}
+                {"Kategorie": "Zentralbank Leitzins", "Wert": format_policy_rate(rate_val), "Modell-Score": f"{format_score(cats_d.get('Geldpolitik'))} (Blended)"},
+                {"Kategorie": "2Y Sovereign Yield", "Wert": f"{y2_val:.3f}%" if y2_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Geldpolitik'))} (Blended)"},
+                {"Kategorie": live_data.inflation_index(sel_curr_fund) + " zum Vorjahr", "Wert": f"{cpi_val:.2f}%" if cpi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Inflation'))}"},
+                {"Kategorie": "Arbeitslosenquote", "Wert": f"{unemp_val:.2f}%" if unemp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Arbeitsmarkt'))}"},
+                {"Kategorie": "PMI Einkaufsmanagerindex", "Wert": f"{pmi_val:.1f}" if pmi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('PMI'))}"},
+                {"Kategorie": "Reales BIP-Wachstum (YoY)", "Wert": f"{gdp_val:.2f}%" if gdp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('GDP'))}"}
             ]
             for row, factor in zip(raw_metrics, ("Geldpolitik", "Geldpolitik", "Inflation", "Arbeitsmarkt", "PMI", "GDP")):
                 observation = observations.get(factor, {})
                 row["Quelle"] = observation.get("source") or "N/A"
                 row["Bezugsdatum"] = str(observation.get("date") or "N/A")
                 row["Status"] = observation.get("_display_status") or "Historische Berechnung"
+                # Freshness of the monetary observation refers to the bond quote.
+                # The policy rate has its own check and is displayed separately.
+                if (live_metrics and row is not raw_metrics[0] and row["Wert"] != "N/A"
+                        and details_f.get("_freshness", {}).get(factor) == "AGING"):
+                    row["Status"] += " · Älterer Stand"
                 if factor == "PMI":
                     row["Quelle"] = " / ".join(str(observation.get(f"{c}_src") or "N/A") for c in ("m", "s"))
                     row["Bezugsdatum"] = " / ".join(str(observation.get(f"{c}_ref") or "N/A") for c in ("m", "s"))
@@ -6941,31 +7132,42 @@ if not getattr(st, "_mock_mode", False):
             # that source/date to the independently verified policy rate.
             raw_metrics[0]["Quelle"] = "Verified Policy Rate Center"
             raw_metrics[0]["Bezugsdatum"] = "Siehe Policy Rate Center"
-            if use_live_core_cache():
-                if rate_val is None:
-                    policy_view = _policy_official_display(
-                        sel_curr_fund, rates_obj.get(sel_curr_fund),
-                        details_f.get("_blocking_reasons", {}).get("Geldpolitik"))
-                    raw_metrics[0].update({"Status": policy_view["live_status"],
-                                           "Modell-Score": "Kein Einzel-Score"})
-                    if policy_view.get("rate") is not None:
-                        raw_metrics[0]["Wert"] = f"{policy_view['rate']:.2f}%"
-                        raw_metrics[0]["Status"] += " Geldpolitik noch gesperrt."
+            if live_metrics:
+                from dashboard_ui import policy_indicator
+                policy_view = _policy_official_display(
+                    sel_curr_fund, rates_obj.get(sel_curr_fund),
+                    details_f.get("_blocking_reasons", {}).get("Geldpolitik"))
+                raw_metrics[0].update(policy_indicator(
+                    policy_view, POLICY_RATE_DEFINITIONS[sel_curr_fund], rate_val,
+                    format_score(cats_d.get("Geldpolitik")) if y2_val is not None else None))
                 if pmi_val is None:
                     raw_metrics[4].update({"Quelle": "Originalreihen gesperrt", "Bezugsdatum": "—"})
+                if y2_val is None:
+                    raw_metrics[1]["Modell-Score"] = "Geldpolitik gesperrt"
+                elif raw_metrics[0]["Modell-Score"] != "Kein Einzel-Score":
+                    raw_metrics[1]["Modell-Score"] = f"{format_score(cats_d.get('Geldpolitik'))} (mit Leitzins)"
+                else:
+                    raw_metrics[1]["Modell-Score"] = "Kein gemeinsamer Zinsnachweis"
             render_table(st, pd.DataFrame(raw_metrics)[["Kategorie", "Wert", "Status", "Modell-Score", "Quelle", "Bezugsdatum"]],
-                         hide_index=True, use_container_width=True, title='Rohdaten & Indikatoren', key="fx_table_raw_core", layout="records")
+                         hide_index=True, use_container_width=True, title='Rohdaten & Indikatoren', key="fx_table_raw_core",
+                         policy_currency=sel_curr_fund if live_metrics else None, layout="records")
     
             st.subheader("Trend & Momentum")
             if use_live_core_cache():
                 st.caption("Die Änderungen der Zweijahresrendite stehen in Basispunkten (BP). "
                            "Die Vergleichstage findest du unter Renditen & Laufzeiten. Fehlende Werte bleiben offen.")
+                if pinned_bonds and hasattr(yield_panel, "recheck_live"):
+                    yield_panel.recheck_live(bond_rows, active_curves)
                 current_bond = next((r for r in bond_rows if r["Währung"] == sel_curr_fund), {})
                 trend_metrics = []
                 for horizon in ("1W", "1M"):
                     label = f"Veränderung {horizon} (2Y)"
                     trend_metrics.append({"Faktor": label, "Wert": current_bond.get(label, "N/A"),
-                                          "Vergleichstag": current_bond.get("Vergleichstag " + horizon, "—")})
+                                          "Vergleichstag": current_bond.get("Vergleichstag " + horizon, "—"),
+                                          "Währung": sel_curr_fund,
+                                          "Beobachtungstag": current_bond.get("Beobachtungstag", "—"),
+                                          "Status (2Y)": current_bond.get("Status (2Y)", "Gesperrt"),
+                                          "Datenhinweis": current_bond.get("Datenhinweis", "Keine bestätigte Rendite.")})
                 st.caption(current_bond.get("Datenhinweis", ""))
                 st.caption("Weitere Trendpunkte und die Modellkorrektur werden im Live-Betrieb nicht berechnet.")
             else:
@@ -6996,14 +7198,20 @@ if not getattr(st, "_mock_mode", False):
             st.write(f"- **{score_label}:** `{f_score_str}`")
             st.write(f"- **BASE CORE Score:** `{core_str}`")
             context_checked = details_f.get("_context_status") != "NOT_COLLECTED"
-            st.write(f"- **Trend-Faktoren (Trend Score):** `{details_f['_trend_score']:+.1f}`" if context_checked and details_f.get('_trend_score') is not None else "- **Trend-Faktoren (Trend Score):** `N/A`")
-            st.write(f"- **Surprise-Faktoren (Surprise Score):** `{details_f['_surprise_score']:+.1f}`" if context_checked and details_f.get('_surprise_score') is not None else "- **Surprise-Faktoren (Surprise Score):** `N/A`")
-            st.write(f"- **Positionierungs- & Context-Score:** `{corr_d:+.1f}`" if context_checked and corr_d is not None else "- **Positionierungs- & Context-Score:** `N/A`")
+            if context_checked:
+                st.write(f"- **Trend-Faktoren (Trend Score):** `{format_score(details_f.get('_trend_score'))}`")
+                st.write(f"- **Surprise-Faktoren (Surprise Score):** `{format_score(details_f.get('_surprise_score'))}`")
+                st.write(f"- **Positionierungs- & Context-Score:** `{format_score(corr_d)}`")
+            else:
+                st.caption("Das Live-Modell berechnet keine Zusatzpunkte für Trend, Überraschungen oder Positionierung. "
+                           "Renditeänderungen und COT-Berichte dienen der Einordnung.")
             st.write(f"- **Markt-Regime:** `{plain_text(reg_d)}`")
             st.write(f"- **Model Version:** `{CURRENT_MODEL_VERSION}` (Schema: `2.0`)")
             
             st.subheader("Aktualität & Datenqualität")
-            st.write(f"- **Datenvollständigkeit:** `{details_f.get('_completeness', 100.0):.0f}%`")
+            coverage = finite_number(details_f.get("_completeness"))
+            coverage_label = f"{coverage:g}%" if coverage is not None and 0 <= coverage <= 100 else "Ungeprüft"
+            st.write(f"- **Gewichtete CORE-Abdeckung:** `{coverage_label}`")
             freshness_map = details_f.get("_freshness", {})
             for factor, status in freshness_map.items():
                 badge_color = "🟢" if normalized_freshness(status) == "FRESH" else "🟡" if normalized_freshness(status) == "AGING" else "🔴"
@@ -7011,6 +7219,10 @@ if not getattr(st, "_mock_mode", False):
                 
             if details_f.get("_missing"):
                 st.warning(f" Fehlende/Stale Faktoren: {', '.join(details_f.get('_missing'))}")
+            elif (coverage != 100 or any(finite_number(details_f.get(factor)) is None
+                                         or normalized_freshness(freshness_map.get(factor)) not in ("FRESH", "AGING")
+                                         for factor in CORE_FACTOR_WEIGHTS)):
+                st.warning("Die vollständige Prüfung aller CORE-Faktoren ist nicht belegt.")
             elif any(normalized_freshness(status) == "AGING" for status in freshness_map.values()):
                 st.warning('Alle CORE-Faktoren verfügbar; einzelne Beobachtungen sind AGING. Die Datumsangaben oben beachten.')
             else:
@@ -7018,11 +7230,20 @@ if not getattr(st, "_mock_mode", False):
     
             st.subheader("Ergänzender Kontext")
             if use_live_core_cache():
-                for label in ("5Y Rendite", "10Y Rendite", "5Y minus 2Y", "10Y minus 5Y", "10Y minus 2Y"):
-                    st.write(f"- **{label}** · `{current_bond.get(label, 'N/A')}`")
+                if pinned_bonds and hasattr(yield_panel, "recheck_live"):
+                    yield_panel.recheck_live(bond_rows, active_curves)
+                curve_labels = ("5Y Rendite", "10Y Rendite", "5Y minus 2Y", "10Y minus 5Y", "10Y minus 2Y")
+                for label in curve_labels:
+                    value = current_bond.get(label)
+                    if value not in (None, "", "N/A", "—"):
+                        st.write(f"- **{label}** · `{value}`")
+                if any(current_bond.get(label) in (None, "", "N/A", "—") for label in curve_labels):
+                    st.caption("Renditekurve unvollständig. Für fehlende Laufzeiten und Abstände "
+                               "liegen keine gemeinsam geprüften Tageswerte vor. Details unter „Renditen & Laufzeiten“.")
                 if sel_curr_fund == "EUR" and "EUR" in active_curves:
                     st.caption("Source: Deutsche Bundesbank. Deutsche Referenzpapiere. Abstände selbst berechnet.")
-                st.caption("Beobachtungstag " + current_bond.get("Beobachtungstag", "—") + " · Ohne Einfluss auf CORE")
+                if current_bond.get("Beobachtungstag") not in (None, "", "N/A", "—"):
+                    st.caption("Beobachtungstag " + current_bond["Beobachtungstag"] + " · Ohne Einfluss auf CORE")
             else:
                 y5_det = get_yield_details(sel_curr_fund, YIELD_5Y_SERIES, FRED_KEY)
                 y5_val = y5_det.get("value") if y5_det else None
@@ -7030,7 +7251,10 @@ if not getattr(st, "_mock_mode", False):
             oecd_exp = get_inflation_expectations_data(sel_curr_fund)
             oecd_val = oecd_exp.get("oecd_expectation") if oecd_exp else None
             
-            st.write(f"- **OECD Inflation Expectations:** `{oecd_val:.2f}%`" if oecd_val is not None else "- **OECD Inflation Expectations:** `OECD Expectations unavailable`")
+            if oecd_val is not None:
+                st.write(f"- **OECD-Inflationserwartung** · `{oecd_val:.2f}%`")
+            else:
+                st.caption("Für die OECD-Inflationserwartung fehlt eine geprüfte Reihe im Live-Datensatz.")
     
     # ----------------- TAB 3: INTEREST RATES & 2Y YIELDS -----------------
     with tab3, st.container():
@@ -7064,10 +7288,10 @@ if not getattr(st, "_mock_mode", False):
             x=df_rates_plot["Zentralbank"],
             y=df_rates_plot["Zinssatz"],
             marker_color=[('#606973' if st.context.theme.type == 'light' else '#a4a8ae') if finite_number(r) is None else ('#397863' if st.context.theme.type == 'light' else '#81b8a4') if r > 4.0 else ('#8b6a2f' if st.context.theme.type == 'light' else '#d2b37d') if r > 1.5 else ('#ab4f4a' if st.context.theme.type == 'light' else '#d18c89') for r in df_rates_plot["Zinssatz"]],
-            text=[f"{r:.2f}%" if finite_number(r) is not None else "N/A" for r in df_rates_plot["Zinssatz"]],
+            text=[format_policy_rate(r) for r in df_rates_plot["Zinssatz"]],
             textposition='auto',
             customdata=df_rates_plot["Quelle"],
-            hovertemplate="<b>%{x}</b><br>Zinssatz: %{y:.2f}%<extra></extra>",
+            hovertemplate="<b>%{x}</b><br>Zinssatz · %{text}<extra></extra>",
             name="Zinssatz"
         ))
         fig_rates_g8.update_layout(
@@ -7086,6 +7310,8 @@ if not getattr(st, "_mock_mode", False):
             st.caption("Für nicht bestätigte Leitzinsen wird kein Balken angezeigt. Gründe stehen in der Seitenleiste unter „Verifizierte Leitzinsen“.")
         
         st.subheader("Renditen & Laufzeiten")
+        if pinned_bonds and hasattr(yield_panel, "recheck_live"):
+            yield_panel.recheck_live(bond_rows, active_curves)
         yield_panel.render(st, active_curves)
         # Keep older card templates readable during a rolling release.
         st.markdown('<style>section[aria-label="Renditen & Laufzeiten"] .fx-record-facts > div:has(.fx-unavailable)'
@@ -7095,8 +7321,15 @@ if not getattr(st, "_mock_mode", False):
                    "bei kürzeren Monaten mit dem Monatsende. Fehlt für den Vergleichstag ein geprüfter Archivwert, "
                    "bleibt die Änderung offen. Die Vergleiche fließen nicht in den CORE-Score ein.")
         st.caption("Bei N/A nennt die jeweilige Karte den Grund. Die Differenzen vergleichen Laufzeiten desselben Marktes und Stichtags.")
+        bond_display = (0, 3, 1, 12, 4, 5, 16, 17, 6, 7, 13, 8, 14, 9, 18, 10)
+        if bond_rows and "Alter der Rendite" in bond_rows[0]:
+            st.caption("Das Alter zählt Kalendertage vom Beobachtungstag bis zum angegebenen Datum am Markt. "
+                       "Die Prüfzeit des Faktors kann später liegen. Sie belegt keine genaue Veröffentlichungszeit.")
+            bond_display = (0, 3, 1, 12, 19, 20, 21, *bond_display[4:])
+        if pinned_bonds and hasattr(yield_panel, "recheck_live"):
+            yield_panel.recheck_live(bond_rows, active_curves)
         render_table(st, bond_rows, title="Renditen & Laufzeiten",
-                     key="fx_table_bonds", display_columns=(0, 3, 1, 12, 4, 5, 16, 17, 6, 7, 13, 8, 14, 18, 10))
+                     key="fx_table_bonds", display_columns=bond_display)
         with st.expander("Zweijahresrenditen bei den Herausgebern prüfen"):
             st.caption("Die Links öffnen externe Quellen. Für den Geldpolitik-Score sind Leitzins und "
                        "passende nominale Zweijahresrendite erforderlich. Die Links lösen keinen Import aus.")
@@ -7137,10 +7370,11 @@ if not getattr(st, "_mock_mode", False):
         st.header("Einkaufsmanagerindizes")
         st.caption("Werte über 50 zeigen eine Zunahme gegenüber dem Vormonat, Werte unter 50 einen Rückgang. Bei 50 bleibt die Aktivität unverändert.")
 
-        st.info("Beide saisonbereinigten Originalreihen müssen für denselben Monat vorliegen und zur Nutzung freigegeben sein. "
-                "Für Dienstleistungen zählt der eigene Aktivitätsindex. Ein Gesamtindex für beide Branchen reicht dafür nicht aus.")
+        st.info("Für den PMI müssen beide saisonbereinigten Originalreihen für denselben Berichtsmonat vorliegen. "
+                "Die endgültigen Ausgaben und die Nutzungsrechte müssen bestätigt sein. "
+                "Ein Gesamtindex über beide Branchen ersetzt keine der beiden Reihen.")
         required_surveys = {
-            "USD": "ISM Manufacturing PMI und Services PMI",
+            "USD": "ISM Manufacturing PMI und ISM Services PMI",
             "EUR": "S&P Global Eurozone Manufacturing und Services Business Activity",
             "GBP": "S&P Global UK Manufacturing und Services Business Activity",
             "JPY": "S&P Global Japan Manufacturing und Services Business Activity",
@@ -7149,6 +7383,12 @@ if not getattr(st, "_mock_mode", False):
             "AUD": "S&P Global Australia Manufacturing und Services Business Activity",
             "NZD": "BNZ / BusinessNZ Manufacturing PMI und Services PSI",
         }
+        survey_notes = {
+            "USD": "Der vollständige ISM Services PMI zählt. Business Activity ist hier nur ein Teilindex.",
+            "CHF": "Beide saisonbereinigten Branchenindizes stehen im selben Bericht.",
+            "NZD": "PMI und PSI erscheinen getrennt. Erst die zweite Ausgabe vervollständigt den Monat.",
+        }
+        sp_note = "Für Dienstleistungen zählt der Services Business Activity Index, auch im Composite-Bericht."
         pmi_rows = []
         for row in factor_rows:
             if row["Faktor"] != "PMI":
@@ -7157,6 +7397,7 @@ if not getattr(st, "_mock_mode", False):
             pmi_rows.append({"Währung": curr,
                              "Status": row["Status"],
                              "Benötigte Originalreihen": required_surveys[curr],
+                             "Auswahl der Reihen": survey_notes.get(curr, sp_note),
                              "Grund": row["Grund"] if row["Status"] == "Gesperrt" else "—"})
         render_table(st, pd.DataFrame(pmi_rows), hide_index=True, title="PMI-Datenstatus", key="fx_table_pmi_status")
         with st.expander("PMI-Originalberichte öffnen"):
@@ -7200,8 +7441,8 @@ if not getattr(st, "_mock_mode", False):
         st.caption("Globales Marktregime, Volatilität (VIX), Rohstoffeinflüsse und strukturelle Makrokorrekturen (Leistungsbilanz & Staatsverschuldung).")
         
         vix = get_vix_value()
-        cpi_us = get_cpi_yoy_value("USD", datetime.now().strftime("%Y-%m-%d"))
-        gdp_us = get_gdp_yoy_value("USD", datetime.now().strftime("%Y-%m-%d"))
+        cpi_us = get_cpi_yoy_value("USD") if vix is not None else None
+        gdp_us = get_gdp_yoy_value("USD") if vix is not None else None
         
         if vix is None:
             current_regime = "Unbekannt · VIX nicht geprüft"
@@ -7209,6 +7450,9 @@ if not getattr(st, "_mock_mode", False):
         elif vix > 22.0:
             current_regime = "Risk-Off 🛡️"
             regime_desc = "Erhöhte Volatilität und Risikoaversion. Sichere Häfen (USD, CHF, JPY) tendieren zur Stärke."
+        elif cpi_us is None or gdp_us is None:
+            current_regime = "Unbekannt · US-Inflation oder BIP fehlt"
+            regime_desc = "Für die Einordnung fehlen bestätigte US-Makrodaten."
         elif vix < 14.0 and (gdp_us is not None and gdp_us > 1.5):
             current_regime = "Risk-On / Inflationary Growth 🚀"
             regime_desc = "Risikobereitschaft am Markt ist hoch. Wachstums- und Rohstoffwährungen (AUD, NZD, CAD) sind gefragt."
@@ -7228,10 +7472,12 @@ if not getattr(st, "_mock_mode", False):
             st.write(regime_desc)
             
         st.write("")
-        st.subheader("Rohstoff-Sensitivität · AUD, CAD, NZD")
-        st.caption("Korrekturfaktoren für rohstoffgebundene G8-Währungen (Öl, Kupfer, Milch/Agrar).")
+        st.subheader("Rohstoffkontext · AUD, CAD, NZD")
         if use_live_core_cache():
-            st.caption("Struktur-Korrekturfaktoren sind im Live-Betrieb nicht geprüft und erscheinen als N/A. Die Währungstypen sind feste Kategorien, keine gemessene aktuelle Sensitivität.")
+            st.caption("Die Tabelle zeigt feste Währungstypen. Eine aktuelle Sensitivität gegenüber Öl, Kupfer "
+                       "oder Agrarpreisen wird im Live-Modell nicht gemessen. Der Korrekturfaktor bleibt deshalb offen.")
+        else:
+            st.caption("Korrekturfaktoren für rohstoffgebundene G8-Währungen (Öl, Kupfer, Milch/Agrar).")
         
         com_rows = []
         for c in ["AUD", "CAD", "NZD", "USD", "EUR", "GBP", "JPY", "CHF"]:
@@ -7242,7 +7488,9 @@ if not getattr(st, "_mock_mode", False):
                                             else format_score(corr_val)),
                 "Typ": "Rohstoffwährung" if c in ["AUD", "CAD", "NZD"] else "Sicherer Hafen" if c in ["USD", "CHF", "JPY"] else "Standard"
             })
-        render_table(st, pd.DataFrame(com_rows), hide_index=True, use_container_width=True, title='Rohstoffkontext', key="fx_table_context")
+        render_table(st, pd.DataFrame(com_rows), hide_index=True, use_container_width=True,
+                     title='Rohstoffkontext', key="fx_table_context",
+                     display_columns=(0, 2) if use_live_core_cache() else None)
     
     # ----------------- TAB 9: OFFICIAL RELEASES AND NEWS -----------------
     with tab9, st.container():
@@ -7329,24 +7577,38 @@ if not getattr(st, "_mock_mode", False):
                 st.subheader(f"{base_sel} Faktoren")
                 st.metric("BASE CORE Score", f"{b_core:+.1f}" if b_core is not None else "N/A",
                           delta=None if b_details.get("_context_status") == "NOT_COLLECTED" else f"Regime: {b_reg}")
+                st.caption(currency_coverage_caption(b_details))
+                pair_notes = explain_gaps(base_sel, b_details)
                 b_score_label = "Score (nur CORE; Context nicht geprüft)" if b_details.get("_context_status") == "NOT_COLLECTED" else "Gesamt/Kontext-Score"
                 st.write(f"- {b_score_label}: `{b_score_str}`")
-                st.write(f"- Geldpolitik: `{format_score(b_details.get('Geldpolitik', 0.0))}`")
-                st.write(f"- Inflation: `{format_score(b_details.get('Inflation', 0.0))}`")
-                st.write(f"- Arbeitsmarkt: `{format_score(b_details.get('Arbeitsmarkt', 0.0))}`")
-                st.write(f"- PMI: `{format_score(b_details.get('PMI'))}`")
-                st.write(f"- GDP: `{format_score(b_details.get('GDP', 0.0))}`")
+                st.write(f"- Geldpolitik: `{format_score(b_details.get('Geldpolitik'))}`"
+                         + (" · " + pair_notes["Geldpolitik"] if "Geldpolitik" in pair_notes else ""))
+                st.write(f"- Inflation: `{format_score(b_details.get('Inflation'))}`"
+                         + (" · " + pair_notes["Inflation"] if "Inflation" in pair_notes else ""))
+                st.write(f"- Arbeitsmarkt: `{format_score(b_details.get('Arbeitsmarkt'))}`"
+                         + (" · " + pair_notes["Arbeitsmarkt"] if "Arbeitsmarkt" in pair_notes else ""))
+                st.write(f"- PMI: `{format_score(b_details.get('PMI'))}`"
+                         + (" · " + pair_notes["PMI"] if "PMI" in pair_notes else ""))
+                st.write(f"- GDP: `{format_score(b_details.get('GDP'))}`"
+                         + (" · " + pair_notes["GDP"] if "GDP" in pair_notes else ""))
             with col_pb2:
                 st.subheader(f"{quote_sel} Faktoren")
-                st.metric("BASE CORE Score", f"{q_core:+.1f}" if q_core is not None else "N/A",
+                st.metric("QUOTE CORE Score", f"{q_core:+.1f}" if q_core is not None else "N/A",
                           delta=None if q_details.get("_context_status") == "NOT_COLLECTED" else f"Regime: {q_reg}")
+                st.caption(currency_coverage_caption(q_details))
+                pair_notes = explain_gaps(quote_sel, q_details)
                 q_score_label = "Score (nur CORE; Context nicht geprüft)" if q_details.get("_context_status") == "NOT_COLLECTED" else "Gesamt/Kontext-Score"
                 st.write(f"- {q_score_label}: `{q_score_str}`")
-                st.write(f"- Geldpolitik: `{format_score(q_details.get('Geldpolitik', 0.0))}`")
-                st.write(f"- Inflation: `{format_score(q_details.get('Inflation', 0.0))}`")
-                st.write(f"- Arbeitsmarkt: `{format_score(q_details.get('Arbeitsmarkt', 0.0))}`")
-                st.write(f"- PMI: `{format_score(q_details.get('PMI'))}`")
-                st.write(f"- GDP: `{format_score(q_details.get('GDP', 0.0))}`")
+                st.write(f"- Geldpolitik: `{format_score(q_details.get('Geldpolitik'))}`"
+                         + (" · " + pair_notes["Geldpolitik"] if "Geldpolitik" in pair_notes else ""))
+                st.write(f"- Inflation: `{format_score(q_details.get('Inflation'))}`"
+                         + (" · " + pair_notes["Inflation"] if "Inflation" in pair_notes else ""))
+                st.write(f"- Arbeitsmarkt: `{format_score(q_details.get('Arbeitsmarkt'))}`"
+                         + (" · " + pair_notes["Arbeitsmarkt"] if "Arbeitsmarkt" in pair_notes else ""))
+                st.write(f"- PMI: `{format_score(q_details.get('PMI'))}`"
+                         + (" · " + pair_notes["PMI"] if "PMI" in pair_notes else ""))
+                st.write(f"- GDP: `{format_score(q_details.get('GDP'))}`"
+                         + (" · " + pair_notes["GDP"] if "GDP" in pair_notes else ""))
     
     # ----------------- TAB 11: POSITIONING (COT) -----------------
     def render_cme_context_links():
@@ -7366,6 +7628,8 @@ if not getattr(st, "_mock_mode", False):
         st.caption("Ab dem 14. Dezember 2026 vergleichen wir Montage nur mit Montagen und Mittwoche nur mit Mittwochen. "
                    "Die Wochenänderung setzt den Stichtag genau sieben Tage zuvor voraus. Ein Perzentil erfordert mindestens fünf vergleichbare Berichte.")
         
+        st.caption("Die automatische Stichprobe zählt vergleichbare Berichte aus den letzten 156 gespeicherten "
+                   "Meldungen je Kontrakt. Bei zwei Meldungen pro Woche sind das meist bis zu 78 je Wochentag.")
         st.write("**Netto** ist die Zahl der Long- minus Short-Kontrakte der nichtkommerziellen Händler. "
                  "Die **Wochenänderung** zeigt die Differenz zur Vorwoche in Kontrakten.")
         st.caption("Das Perzentil zeigt, in wie viel Prozent der Berichte die Nettoposition kleiner oder gleich "
@@ -7401,7 +7665,7 @@ if not getattr(st, "_mock_mode", False):
         render_table(st, pd.DataFrame(cot_live_rows)[[
             "Währung", "Perzentil", "Bericht (As-of)", "Stichprobe", "Planmäßiger Termin", "Amtlicher Abruf", "Quelle", "Status / Warnung",
                 "Netto (Kontrakte)", "Änderung zur Vorwoche", "Vorwoche (As-of)"]],
-            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", defer_download=operator_is_authorized(), display_columns=(0, 1, 8, 9, 2, 10, 3, 7))
+            hide_index=True, use_container_width=True, title='COT-Perzentile', key="fx_table_cot_main", cot_rows=cot_live_rows, defer_download=operator_is_authorized(), display_columns=(0, 1, 8, 9, 2, 10, 3, 7))
 
         render_cme_context_links()
     
@@ -7430,7 +7694,8 @@ if not getattr(st, "_mock_mode", False):
             matched = sum("archived_inflation_check" in record for _, record in currency_records)
             if matched:
                 st.caption(f"Für {matched} ältere Inflationswerte wurde die Prüfzeit aus dem "
-                           "zugehörigen Sammellauf bestätigt. Die Einzelzeiten stehen im Zeitvergleich.")
+                           "zugehörigen Sammellauf bestätigt. Tabelle, Export und Zeitvergleich zeigen diese Zeiten. "
+                           "Ein Strich in der Zusatzspalte bedeutet, dass kein solcher Archivbeleg vorliegt.")
             gaps = sum(len(record["hourly_without_timestamp"]) for _, record in currency_records)
             if gaps:
                 st.caption(f"Bei {gaps} älteren Faktorwerten fehlt die eigene Prüfzeit. "
@@ -7459,7 +7724,8 @@ if not getattr(st, "_mock_mode", False):
                     render_table(st, pair_rows, title="Paarergebnisse", key="fx_table_pair_history",
                                  primary_columns=("FX-Paar", "Signal"))
                 else:
-                    st.info("Keine auswertbaren Paare verfügbar.")
+                    from history_analysis import pair_history_gap
+                    st.info(pair_history_gap(currency_records))
             with hist_sub3:
                 st.subheader("Datenexport")
                 st.caption("Der Export enthält die öffentlichen Tabellen aller Seiten. Rohdaten, interne Hinweise "

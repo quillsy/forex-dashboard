@@ -191,7 +191,7 @@ class LiveDataTests(unittest.TestCase):
         for restart in range(2):
             with tempfile.TemporaryDirectory() as folder:
                 path=Path(folder)/'live.json'
-                live.save({'model_version':live.MODEL,'currencies':{'EUR':{'GDP':prior}}},path)
+                live.save({'model_version':live.MODEL,'completed_at':now.isoformat(),'currencies':{'EUR':{'GDP':prior}}},path)
                 prior=live.load(path)['currencies']['EUR']['GDP']
             earlier = self.eurostat_gdp_period('2026-Q2',1.2)
             prior = live.build_record('GDP',20,earlier,'FRESH',now.isoformat(),prior)
@@ -641,7 +641,7 @@ class LiveDataTests(unittest.TestCase):
             'source': 'Statistics Canada',
         }, 'FRESH', NOW.isoformat())
         gdp = live.build_record('GDP', 5, {
-            'value': 1.1, 'date': '2026-06-30', 'reference_period': '2026-Q2',
+            'value': 1.1, 'date': '2026-06-30', 'checked_at': NOW.isoformat(), 'reference_period': '2026-Q2',
             'source': 'Statistics Canada',
         }, 'FRESH', NOW.isoformat())
         data = {'completed_at': NOW.isoformat(), 'currencies': {
@@ -714,7 +714,7 @@ class LiveDataTests(unittest.TestCase):
                 self.assertTrue(live.eligible(row, now, currency=currency)[0])
 
     def test_known_release_is_enforced_on_persisted_data_and_status(self):
-        row = live.build_record('Arbeitsmarkt', 20, {'value': 4.4, 'date': '2026-06-01',
+        row = live.build_record('Arbeitsmarkt', 20, {'value': 4.4, 'date': '2026-06-01', 'checked_at': NOW.isoformat(),
             'frequency': 'monthly', 'source': 'FRED'}, 'AGING', NOW.isoformat())
         data = {'model_version': live.MODEL, 'completed_at': NOW.isoformat(),
                 'currencies': {'AUD': {'Arbeitsmarkt': row}}}
@@ -774,6 +774,7 @@ class LiveDataTests(unittest.TestCase):
         self.assertTrue(live.eligible(row, before, currency='CHF')[0])
         self.assertFalse(live.eligible(row, due, currency='CHF')[0])
         row['checked_at'] = (due + timedelta(minutes=1)).isoformat()
+        row['observation']['checked_at'] = row['checked_at']
         allowed, reason = live.eligible(row, due + timedelta(minutes=1), currency='CHF')
         self.assertFalse(allowed)
         self.assertIn('2026-Q3', reason)
@@ -970,7 +971,7 @@ class LiveDataTests(unittest.TestCase):
         checked = datetime(2026, 9, 12, 12, tzinfo=timezone.utc)
         viewed = datetime(2026, 9, 24, 12, tzinfo=timezone.utc)
         row = live.build_record('Arbeitsmarkt', 20,
-            {'value': 3.0, 'date': '2026-07-31', 'reference_period': '2026-07',
+            {'value': 3.0, 'date': '2026-07-31', 'checked_at': checked.isoformat(), 'reference_period': '2026-07',
              'source': 'Statistics Bureau of Japan', 'frequency': 'monthly',
              'next_due_at': '2026-10-01T15:00:00+00:00'}, 'FRESH', checked.isoformat())
         data = {'model_version': live.MODEL, 'completed_at': checked.isoformat(),
@@ -1026,6 +1027,8 @@ class LiveDataTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'state.json'
             data={'model_version':live.MODEL,'currencies':{'EUR':{'GDP':self.record()}}}
+            data['completed_at'] = NOW.isoformat()
+            data['currencies']['EUR']['GDP']['observation']['checked_at'] = NOW.isoformat()
             live.save(data,path)
             loaded=live.load(path)
             self.assertEqual(loaded,data)
@@ -1076,6 +1079,8 @@ class LiveDataTests(unittest.TestCase):
         # September HICP is not published at this fixture's September 7 clock.
         records['Inflation'] = live.build_record('Inflation', 20,
             {'value': 1.8, 'date': '2026-08-31'}, 'FRESH', NOW.isoformat())
+        for factor in ('GDP', 'Arbeitsmarkt', 'Inflation'):
+            records[factor]['observation']['checked_at'] = NOW.isoformat()
         data={'completed_at':NOW.isoformat(),'currencies':{'EUR':records}}
         self.assertEqual(live.details('EUR',NOW,data)['_completeness'],80)
         with patch.object(live, 'publication_hold', return_value=None):  # Simulate licensed surveys.
@@ -1172,7 +1177,7 @@ class LiveDataTests(unittest.TestCase):
         self.assertEqual(gbp['Letzter Abruf'],'Fehlgeschlagen; kein geprüfter Wert')
 
     def test_individual_observation_visible_below_score_threshold_but_expired_hidden(self):
-        record=live.build_record('Arbeitsmarkt',20,{'value':5.6,'date':'2026-06-30',
+        record=live.build_record('Arbeitsmarkt',20,{'value':5.6,'date':'2026-06-30', 'checked_at': NOW.isoformat(),
             'frequency':'quarterly','next_due_at':'2026-11-03T11:00:00+00:00'},'FRESH',NOW.isoformat())
         expired=self.record()
         data={'completed_at':NOW.isoformat(),'currencies':{'NZD':{'Arbeitsmarkt':record,'GDP':expired}}}
@@ -1195,7 +1200,7 @@ class LiveDataTests(unittest.TestCase):
 
     def test_overview_preserves_official_provisional_flag(self):
         for flag in ('p', 'e'):
-            record=live.build_record('Inflation',20,{'value':3.2,'date':'2026-08-01',
+            record=live.build_record('Inflation',20,{'value':3.2,'date':'2026-08-01', 'checked_at': NOW.isoformat(),
                 'reference_period':'2026-08','provider_status':flag},'FRESH',NOW.isoformat())
             data={'completed_at':NOW.isoformat(),'currencies':{'EUR':{'Inflation':record}}}
             st=MagicMock()
@@ -1206,7 +1211,7 @@ class LiveDataTests(unittest.TestCase):
             self.assertEqual(eur['Inflation (% zum Vorjahr)'],'3.20 · 2026-08 (vorläufig) · HICP · EA21 fix')
 
     def test_bfs_provisional_flag_and_dataset_attribution_are_visible(self):
-        record=live.build_record('Inflation',20,{'value':0.9,'date':'2026-08-31',
+        record=live.build_record('Inflation',20,{'value':0.9,'date':'2026-08-31', 'checked_at': NOW.isoformat(),
             'reference_period':'2026-08','is_estimate':True,'source':'BFS',
             'source_title':'HVPI Schweiz (2025=100): Detailresultate seit 2005',
             'source_url':'https://dam-api.bfs.admin.ch/hub/api/dam/assets/36835033/master'},
@@ -1416,6 +1421,8 @@ class LiveDataTests(unittest.TestCase):
             base.mkdir(); runtime.mkdir()
             older = {'model_version': live.MODEL, 'completed_at': (NOW - timedelta(minutes=30)).isoformat(),
                      'currencies': {'EUR': {'GDP': self.record()}}}
+            previous = older['currencies']['EUR']['GDP']
+            previous['checked_at'] = previous['observation']['checked_at'] = older['completed_at']
             newer = {'model_version': live.MODEL, 'completed_at': NOW.isoformat(), 'currencies': {}}
             live.save(older, base / live.PATH); live.save(newer, runtime / live.PATH)
             with patch.object(live.Path, 'cwd', return_value=base), patch.object(live, 'runtime_directory', return_value=runtime), patch('shared_snapshot.bundled_snapshot_directory', return_value=base), patch('shared_snapshot.current_shared_directory', return_value=runtime), patch.object(live, 'now_utc', return_value=NOW), patch.dict(os.environ, {'FX_COLLECTOR': '0'}):
@@ -1495,6 +1502,7 @@ class FreshnessDeadlineDisplayTests(unittest.TestCase):
             'unit': 'percent of labour force' if monthly else 'percent YoY',
             'frequency': 'monthly' if monthly else 'quarterly', 'seasonal_adjustment': 'SA',
             'published_at': published, 'next_due_at': due, 'needs_hourly_check': hourly,
+            'checked_at': (self.CHECKED + timedelta(seconds=1)).isoformat(),
         }, 'FRESH', self.CHECKED.isoformat())
 
     def render(self, record, now=None, currency='AUD', factor='GDP'):
@@ -3198,6 +3206,8 @@ class ONSFollowingReleaseGateTests(unittest.TestCase):
         }
         data = {'model_version': live.MODEL, 'completed_at': before.isoformat(), 'currencies': {'GBP': rows}}
         core = load_core()
+        for name in ('GDP', 'Arbeitsmarkt'):
+            rows[name]['observation']['checked_at'] = before.isoformat()
         self.assertTrue(core['pair_core_is_complete'](live.details('GBP', before, data)))
         blocked = live.details('GBP', self.cpi_due, data)
         self.assertIsNone(blocked['Inflation'])

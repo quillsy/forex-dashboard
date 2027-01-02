@@ -577,6 +577,28 @@ class SharedSnapshotTests(unittest.TestCase):
                     with self.assertRaises(shared.Invalid):
                         shared._validate(docs, NOW)
 
+    def test_inflation_months_need_both_clocks_and_the_current_reader(self):
+        for saved in (True, False):
+            currencies = {code: {'Inflation': self._inflation_row(code, NOW)} for code in ('AUD', 'CHF')}
+            if not saved:
+                for rows in currencies.values():
+                    rows['Inflation'].pop('release_frontier', None)
+            data = {'currencies': currencies, 'completed_at': NOW.isoformat()}
+            original = copy.deepcopy(data)
+            expected = tuple(datetime.strptime(row['Inflation']['observation']['date'], '%Y-%m-%d').strftime('%m.%Y')
+                             for row in currencies.values())
+            self.assertEqual(shared.confirmed_inflation_months(data, NOW), expected)
+            with patch.object(shared, '_check_inflation_transition', side_effect=shared.Invalid):
+                self.assertIsNone(shared.confirmed_inflation_months(data, NOW))
+            for invalid in (None, '', NOW.replace(tzinfo=None), NOW - timedelta(seconds=1), NOW + timedelta(hours=1)):
+                self.assertIsNone(shared.confirmed_inflation_months(data, invalid))
+            self.assertEqual(data, original)
+            for code in ('AUD', 'CHF'):
+                for key in ('date', 'checked_at', 'reference_period', 'series_id'):
+                    broken = copy.deepcopy(data)
+                    broken['currencies'][code]['Inflation']['observation'][key] = 'unverified'
+                    self.assertIsNone(shared.confirmed_inflation_months(broken, NOW))
+
     def _assert_inflation_transition(self, currency, first, second, allowed):
         def batch(when, row):
             docs = fixture(when)

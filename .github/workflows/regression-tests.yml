@@ -44,6 +44,10 @@ jobs:
           test_economic_surprise test_options_context test_pmi_pit
           test_public_privacy test_live_release_integrity test_signal_history test_history_analysis test_dashboard_integrity test_ecb_reference test_ecb_daily test_release_calendar
           test_research_vintages test_niche_context test_mof_context test_shared_snapshot test_shared_snapshot_integration
+          test_aud_overview_gaps test_availability_ui test_bond_sources test_calendar_display_boundaries
+          test_correlation_evidence test_cot_integrity test_fx_csv_transfer test_policy_csv test_gap_notes
+          test_pair_dates test_ppi_display_guards test_ppi_exports test_small_observations
+          test_treasury_month_start test_yield_direction
           """.split()
           violations = Counter()
 

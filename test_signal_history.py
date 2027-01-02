@@ -35,6 +35,8 @@ def currency(missing=("PMI",)):
                   core_score=0 if enough else None, raw_values={"private": PRIVATE},
                   observations={k: {"_display_status": "Gesperrt: " + PRIVATE if k in missing else "Geprüft",
                                     "date": "2026-10-01", "url": PRIVATE} for k in FACTORS})
+    # At the start of November only the September US annual rate was known.
+    result["observations"]["Inflation"]["date"] = "2026-09-01"
     return result
 
 

@@ -8,7 +8,7 @@ import re
 import tempfile
 from xml.etree import ElementTree as ET
 
-from ecb_reference import CURRENCIES, SOURCE_PAGE, USAGE_POLICY, _reference_day
+from ecb_reference import CURRENCIES, SOURCE_PAGE, USAGE_POLICY, _reference_day, _reference_instant
 
 PUBLICATION = 'https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml'
 PATH = Path(__file__).resolve().parent / 'research_data' / 'ecb_daily.json'
@@ -34,8 +34,9 @@ def _checksum(data):
 
 def parse_bulletin(raw, retrieved):
     """Validate the exact source layout and preserve published decimal strings."""
+    retrieved = _reference_instant(retrieved)
     _check(isinstance(raw, bytes) and 0 < len(raw) <= MAX_BYTES and b'\x00' not in raw
-           and b'<!' not in raw and retrieved.utcoffset() is not None)
+           and b'<!' not in raw)
     root = ET.fromstring(raw.decode('utf-8-sig'))
     _check(root.tag == GESMES + 'Envelope' and
            [el.tag for el in root] == [GESMES + 'subject', GESMES + 'Sender', CUBE] and
@@ -83,14 +84,15 @@ def read_current(path, now):
 
 def decode_current(raw, now):
     try:
-        _check(isinstance(raw, bytes) and len(raw) <= 4096 and now.utcoffset() is not None)
+        now = _reference_instant(now)
+        _check(isinstance(raw, bytes) and len(raw) <= 4096)
         data = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique)
         _check(isinstance(data, dict))
         checksum = data.pop('checksum', None)
         _check(checksum == _checksum(data))
         _check(isinstance(data, dict) and set(data) == {'period','retrieved_at','source','source_sha256','rates'})
-        stamp = datetime.fromisoformat(data['retrieved_at'])
-        _check(stamp.utcoffset() is not None and stamp <= now and
+        stamp = _reference_instant(datetime.fromisoformat(data['retrieved_at']))
+        _check(stamp <= now and
                data['retrieved_at'] == stamp.astimezone(timezone.utc).isoformat() and
                _reference_day(stamp) == data['period'] == _reference_day(now))
         _check(data['source'] == PUBLICATION and re.fullmatch('[0-9a-f]{64}', data['source_sha256']))
@@ -104,8 +106,11 @@ def decode_current(raw, now):
 
 def collect(session, path, clock):
     """One bounded public document per due run. Never replace good data on failure."""
-    started = clock()
-    if read_current(path, started):
+    started = _reference_instant(clock())
+    cached = read_current(path, started)
+    if cached:
+        checked = _reference_instant(clock())
+        _check(started <= checked and _reference_day(checked) == cached['period'])
         return 'CURRENT'
     with session.get(PUBLICATION, timeout=(4, 8), stream=True, allow_redirects=False) as response:
         _check(response.status_code == 200 and response.url == PUBLICATION)
@@ -113,7 +118,7 @@ def collect(session, path, clock):
         for block in response.iter_content(8192):
             _check(len(block) + len(raw) <= MAX_BYTES)
             raw.extend(block)
-    finished = clock()
+    finished = _reference_instant(clock())
     _check(started <= finished and _reference_day(started) == _reference_day(finished))
     data = parse_bulletin(bytes(raw), finished)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -125,6 +130,9 @@ def collect(session, path, clock):
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
+            # A slow filesystem may cross the next TARGET cutoff after parsing.
+            publish = _reference_instant(clock())
+            _check(finished <= publish and _reference_day(publish) == data['period'])
             os.replace(tmp.name, path)
         finally:
             Path(tmp.name).unlink(missing_ok=True)
@@ -141,6 +149,7 @@ def pinned_bulletin(revision, runtime, now):
         return None
     cooldown = runtime / "ecb-reader-cooldown.json"
     try:
+        now = _reference_instant(now)
         if cooldown.exists():
             state = _decode(cooldown.read_bytes())
             if set(state) != {"retry_after_at"} or _time(state["retry_after_at"]) > now:
@@ -165,13 +174,20 @@ def pinned_bulletin(revision, runtime, now):
 
 def render_daily(ui, fallback=None):
     ui.subheader('Euro-Referenzkurse')
-    now = datetime.now(timezone.utc)
-    data = read_current(PATH, now)
-    if not data and fallback is not None:
-        try:
-            data = decode_current(fallback(), datetime.now(timezone.utc))
-        except Exception:
-            data = None
+    try:
+        started = _reference_instant(datetime.now(timezone.utc))
+        data = read_current(PATH, started)
+        if not data and fallback is not None:
+            raw = fallback()
+            checked = _reference_instant(datetime.now(timezone.utc))
+            _check(started <= checked)
+            data = decode_current(raw, checked)
+        elif data:
+            # The disk read itself may have crossed the Frankfurt cutoff.
+            checked = _reference_instant(datetime.now(timezone.utc))
+            _check(started <= checked and _reference_day(checked) == data['period'])
+    except Exception:
+        data = None
     if data:
         ui.caption(f"Einheiten je 1 EUR · Referenztag {data['period']} · "
                    f"Momentaufnahme vom {datetime.fromisoformat(data['retrieved_at']):%d.%m.%Y %H:%M UTC}")

@@ -12,7 +12,7 @@ from pathlib import Path
 from contextvars import ContextVar
 
 import requests as http
-from source_contracts import held_factor_payload, publication_hold, us_cpi_annual_error
+from source_contracts import held_factor_payload, publication_hold, us_cpi_annual_error, US_CPI_MISSING
 
 MODEL = "CORE_V2_8_2026_09"
 PATH = Path("live_core_data.json")
@@ -79,6 +79,9 @@ OBS_FIELDS = {"yield_5y", "yield_10y", "yield_5y_id", "yield_10y_id", "curve_dat
 OBS_FIELDS.update({"comparison_period_status", "provider_status", "release_date_known", "reference_start", "reference_end", "period_label", "is_estimate", "source_url", "next_due_precision", "needs_hourly_check", "transformation", "publication_basis", "geography", "release_stage", "license", "redistribution_status", "source_title", "bls_release_period", "bls_release_url", "bls_embargo_ends_at", "bls_proof_source", "bls_first_observed_at", "bls_api_raw_value", "bls_fred_raw_value"})
 
 
+_CURRENT = object()
+
+
 def now_utc():
     return datetime.now(timezone.utc)
 
@@ -89,6 +92,101 @@ def timestamp(value):
         return parsed.astimezone(timezone.utc) if parsed.tzinfo else None
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _check_instant(value):
+    """Validate a supplied clock before using it for expiry or publication."""
+    from datetime import datetime as instant
+    if not isinstance(value, instant) or value.tzinfo is None:
+        return None
+    try:
+        offset = value.utcoffset()
+        if offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1):
+            return None
+        utc = value.astimezone(timezone.utc)
+        # Nonexistent wall times in a spring-forward gap do not round-trip.
+        if utc.astimezone(value.tzinfo).replace(tzinfo=None) != value.replace(tzinfo=None):
+            return None
+        return utc
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def checked_coverage(details):
+    """Return a measured CORE weight, keeping unknown quality distinct from true zero."""
+    from numbers import Real
+
+    if not isinstance(details, dict):
+        return None
+    coverage = details.get("_completeness")
+    if not isinstance(coverage, Real) or number(coverage) is None:
+        return None
+    missing = []
+    actual = 0
+    for factor, weight in FACTORS.items():
+        # Older diagnostics omit null fields but must still list every missing factor.
+        value = details.get(factor)
+        if value is None:
+            missing.append(factor)
+        elif not isinstance(value, Real) or number(value) is None:
+            return None
+        else:
+            actual += weight
+    declared = details.get("_missing", [])
+    if (coverage != actual or not isinstance(declared, list) or len(declared) != len(missing)
+            or any(factor not in declared for factor in missing)):
+        return None
+    return actual
+
+
+def _us_cpi_field(currency, factor, obs):
+    return factor == "Inflation" and (currency == "USD" or (
+        currency is None and isinstance(obs, dict)
+        and (obs.get("series_id") == "CPIAUCNS" or obs.get("source") == "FRED / BLS")))
+
+
+_JP_GDP_GAP = "Japanisches BIP oder ESRI-Veröffentlichung nicht bestätigt"
+
+
+def _macro_gap(batch, currency, factor, now):
+    """Fixed explanations only. A stale FRED month alone does not establish a missing base."""
+    if (currency, factor) not in (("USD", "Inflation"), ("JPY", "GDP")):
+        return None
+    try:
+        record = batch["currencies"][currency][factor]
+        start = _strict_stamp(batch.get("last_attempt_at"))
+        end = _strict_stamp(batch.get("completed_at"))
+        if (start is None or end is None or not start <= end <= now
+                or _strict_stamp(record.get("last_attempt_at")) != start
+                or record.get("validation") != "UNVERIFIED" or record.get("score") is not None
+                or record.get("last_error")):
+            return None
+        obs = record["observation"]
+        if currency == "JPY":
+            if obs.get("value") is None and obs.get("date") is None and obs.get("source") == "Cabinet Office ESRI":
+                from official_macro import _JP_GDP_ERRORS
+                if record.get("reason") == "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt":
+                    return _JP_GDP_GAP
+                return next((label for label in _JP_GDP_ERRORS if record.get("reason") == label), None)
+            return None
+        from official_bls import PINNED_DUES
+        state = batch["bls_release_states"]["Inflation"]
+        pins = PINNED_DUES["Inflation"]
+        a, b = (_strict_stamp(pins[p]) for p in ("2026-10", "2026-11"))
+        if (record.get("reason") == "FRED-Periode entspricht nicht der neuesten amtlichen BLS-Ausgabe"
+                and obs.get("source") == "FRED / BLS" and obs.get("series_id") == "CPIAUCNS"
+                and obs.get("date") == "2026-09-01" and obs.get("reference_period") == "2026-09"
+                and obs.get("bls_release_period") in (None, "2026-09")
+                and state.get("period") == "2026-10" and a <= start <= end < b
+                and _strict_stamp(state.get("embargo_ends_at")) == a
+                and _strict_stamp(state.get("next_due_at")) == b):
+            return US_CPI_MISSING
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+_AUD_CPI_REVERT = "Australien · Ältere Inflationsausgabe als bereits bestätigt"
 
 
 def number(value):
@@ -149,7 +247,8 @@ def current_freshness(record, now, factor):
     age = (now.date() - reference).days
     if age < 0:
         return "UNAVAILABLE"
-    if age > max_days:
+    # The PMI cache expires at the beginning of day 90 after month end.
+    if age > max_days or (factor == "PMI" and age == max_days):
         return "STALE"
     return "AGING" if age > fresh_days or record["freshness"] == "AGING" else "FRESH"
 
@@ -197,12 +296,14 @@ def selected_live_directory():
     shared = current_shared_directory(root)
     bundled = bundled_snapshot_directory(directory, root)
     directory = root / "unavailable-snapshot"
-    now = now_utc()
+    now = _check_instant(now_utc())
+    if now is None:
+        return directory
     latest = None
     for candidate in (bundled, shared):
         if candidate is None:
             continue
-        completed = timestamp(_load_file(candidate / PATH).get("completed_at"))
+        completed = _strict_stamp(_load_file(candidate / PATH).get("completed_at"))
         if completed is not None and completed <= now and (latest is None or completed > latest):
             directory, latest = candidate, completed
     return directory
@@ -479,22 +580,33 @@ def _policy_evidence_matches(currency, policy, verified, completed):
         if (policy.get("currency") != currency or policy.get("instrument") != instrument
                 or rate is None or not -10 <= rate <= 30
                 or not isinstance(proofs, list) or len(proofs) != 2
-                or timestamp(policy.get("verified_at")) != verified):
+                or verified is None or _strict_stamp(policy.get("verified_at")) != verified
+                or (policy.get("verification_timestamp") is not None
+                    and _strict_stamp(policy["verification_timestamp"]) != verified)):
+            return False
+        for key in ("last_verified_at", "last_attempt_at"):
+            if policy.get(key) is not None:
+                stamp = _strict_stamp(policy[key])
+                if stamp is None or stamp > completed:
+                    return False
+        if verified > completed:
             return False
         today = completed.astimezone(ZoneInfo("Asia/Tokyo")).date() if currency == "JPY" else completed.date()
         for field in ("rate_effective_date", "last_policy_decision_date"):
-            if datetime.strptime(policy[field], "%Y-%m-%d").date() > today:
+            day = datetime.strptime(policy[field], "%Y-%m-%d").date()
+            if day.isoformat() != policy[field] or day > today:
                 return False
         links = set()
         for proof in proofs:
             url = proof["source_url"]
             parsed = urlsplit(url)
-            retrieved = timestamp(proof["retrieved_at"])
+            retrieved = _strict_stamp(proof["retrieved_at"])
             if (parsed.scheme != "https" or parsed.hostname not in POLICY_OFFICIAL_HOSTS[currency]
                     or parsed.username is not None or parsed.password is not None or parsed.port not in (443, None)
                     or parsed.fragment or not parsed.path or url != url.strip()
                     or proof["currency"] != currency or proof["instrument"] != instrument
                     or number(proof["rate"]) is None or abs(number(proof["rate"]) - rate) > 1e-8
+                    or ("valid_until" in proof and _strict_stamp(proof["valid_until"]) is None)
                     or retrieved is None or retrieved > completed
                     or completed - retrieved > timedelta(days=POLICY_VERIFICATION_MAX_AGE_DAYS)):
                 return False
@@ -507,7 +619,7 @@ def _policy_evidence_matches(currency, policy, verified, completed):
 _YIELD_GAPS = {
     "GBP": "Auswahl und Wechsel der zweijährigen Referenzanleihe ungeklärt",
     "CHF": "Die SNB-Spotkurve belegt keine zweijährige Schlussrendite",
-    "AUD": "F2 erscheint wöchentlich. Berechnung der Zweijahresreihe ungeklärt",
+    "AUD": "Die RBA veröffentlicht den interpolierten Zweijahrespunkt in F2 wöchentlich. Eine täglich bestätigte Referenzanleihe fehlt",
     "NZD": "Automatisierter Abruf und Originalreihe der Zweijahresrendite nicht bestätigt",
 }
 _RBNZ_HOLD = "RBNZ: Freigabe für automatisierten Zugriff fehlt; 2J-Rendite ebenfalls ungeprüft"
@@ -542,7 +654,7 @@ def _yield_times(currency, observation, completed):
     """Optional timestamps must already have been known at the batch cut-off."""
     for key in ("checked_at", "published_at", "policy_verified_at"):
         if observation.get(key) is not None:
-            stamp = timestamp(observation[key])
+            stamp = _strict_stamp(observation[key])
             if stamp is None or completed is None or stamp > completed:
                 return False
     if observation.get("release_date_known") is not None:
@@ -564,7 +676,7 @@ def _yield_metadata(currency, record, completed):
             or (obs.get("needs_hourly_check") is not None and type(obs["needs_hourly_check"]) is not bool)
             or any(obs.get(k) is not None and type(obs[k]) not in (float, int)
                    for k in ("policy_rate", "yield_2y"))
-            or any(item.get(key) is not None and timestamp(item[key]) is None for item, key in
+            or any(item.get(key) is not None and _strict_stamp(item[key]) is None for item, key in
                    ((record, "expires_at"), (record, "next_due_at"), (obs, "next_due_at")))
             or not _yield_times(currency, obs, completed)):
         return False
@@ -595,7 +707,8 @@ def _yield_for_display(currency, observation, valid):
 
 def _verified_2y(currency, observation):
     """Match only the live collector's nominal two-year contracts and daily periods."""
-    from official_yields import JAPAN_MOF_CURRENT_URL, TREASURY_TEXTVIEW_URL, TREASURY_XML_URL, TREASURY_SOURCE
+    from official_yields import (JAPAN_MOF_CURRENT_URL, TREASURY_TEXTVIEW_URL,
+                                 TREASURY_XML_URL, TREASURY_SOURCE, possible_yield_day)
 
     if (observation.get("frequency") != "daily" or observation.get("unit") != "percent per annum"
             or observation.get("reference_period") not in (None, observation.get("date"))):
@@ -610,14 +723,12 @@ def _verified_2y(currency, observation):
         day = datetime.strptime(observation["date"], "%Y-%m-%d").date()
     except (KeyError, TypeError, ValueError):
         return False
-    if day.isoformat() != observation["date"] or day.weekday() >= 5:
+    if day.isoformat() != observation["date"] or not possible_yield_day(currency, day):
         return False
     source = observation.get("source")
     series = observation.get("series_id")
     url = observation.get("source_url")
     if currency == "USD" and series == "BC_2YEAR (FRED equivalent DGS2)":
-        if (day.month, day.day) == (1, 1):
-            return False
         return ((source == TREASURY_SOURCE and url == TREASURY_XML_URL + "?data=daily_treasury_yield_curve")
                 or (source == TREASURY_SOURCE + " (TextView)"
                     and url == TREASURY_TEXTVIEW_URL + "?type=daily_treasury_yield_curve"))
@@ -667,18 +778,25 @@ def _bound_policy_deadlines(data, directory):
             continue
         policy = policies.get(currency, {}) if isinstance(policies, dict) else {}
         policy = policy if isinstance(policy, dict) else {}
-        verified = timestamp(policy.get("verification_timestamp") or policy.get("verified_at")
+        verified = _strict_stamp(policy.get("verification_timestamp") or policy.get("verified_at")
                              or policy.get("last_verified_at"))
-        completed = timestamp(data.get("completed_at"))
+        completed = _strict_stamp(data.get("completed_at"))
         observation = record.get("observation", {})
         if not isinstance(observation, dict):
             record.update(validation="UNVERIFIED", reason="Leitzins-Aktualitätsbeleg fehlt oder ist widersprüchlich")
             continue
+        # Inspect the original field before binding the separate policy cache.
+        # A newer confirmation must not extend an existing observation.
+        attached = observation.get("policy_verified_at")
+        original = _strict_stamp(attached)
+        if attached is not None and (original is None or completed is None or original > completed):
+            record.update(validation="UNVERIFIED", reason="Leitzins-Aktualitätsbeleg fehlt oder ist widersprüchlich")
+            continue
         proofs = policy.get("verification_evidence", [])
-        limits = [timestamp(value) for value in
+        limits = [_strict_stamp(value) for value in
                   (record.get("next_due_at"), observation.get("next_due_at")) if value is not None]
         if isinstance(proofs, list):
-            limits.extend(timestamp(p["valid_until"]) for p in proofs
+            limits.extend(_strict_stamp(p["valid_until"]) for p in proofs
                           if isinstance(p, dict) and "valid_until" in p)
         else:
             limits.append(None)
@@ -698,8 +816,10 @@ def _bound_policy_deadlines(data, directory):
         if not _monetary_score_matches(record):
             record.update(validation="UNVERIFIED", reason="Geldpolitik-Score passt nicht zu Leitzins und 2J-Rendite")
             continue
-        limits.extend(timestamp(p["retrieved_at"]) + timedelta(days=POLICY_VERIFICATION_MAX_AGE_DAYS)
+        limits.extend(_strict_stamp(p["retrieved_at"]) + timedelta(days=POLICY_VERIFICATION_MAX_AGE_DAYS)
                       for p in proofs)
+        if original is not None and original < verified:
+            limits.append(original + timedelta(hours=1))
         deadline = min(limits + [verified + timedelta(hours=1)]).isoformat()
         record["next_due_at"] = deadline
         observation.update(next_due_at=deadline, policy_verified_at=verified.isoformat(), needs_hourly_check=True)
@@ -779,6 +899,22 @@ def _source_due(record, observation):
             or (inner is None and observation.get("next_due_at") is not None)):
         return None
     bound = None
+    if (record.get("factor") == "Arbeitsmarkt" and observation.get("source") == "ONS"
+            and observation.get("series_id") == "MGSX/LMS" and not record.get("last_error")
+            and outer is None and inner is None and observation.get("next_due_precision") is None):
+        # Older snapshots lack the successor. A schedule for the exact
+        # observed window may tighten a limit, never refresh a reading.
+        from official_ons import LABOUR_URL, ons_labour_december_due
+        checked = _strict_stamp(record.get("checked_at"))
+        received = _strict_stamp(observation.get("checked_at"))
+        vintage = observation.get("release_date_known")
+        if (observation.get("source_url") == LABOUR_URL and checked and received and checked <= received
+                and isinstance(vintage, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", vintage)):
+            try:
+                day = datetime.strptime(vintage, "%Y-%m-%d").date()
+                bound = ons_labour_december_due(day, checked, received, observation)
+            except (TypeError, ValueError, OverflowError):
+                return None
     if record.get("factor") == "Inflation" and observation.get("series_id") == "CPI/3.10001.10.50.M":
         from official_inflation import abs_cpi_cutoff
         day = observation.get("date")
@@ -788,16 +924,25 @@ def _source_due(record, observation):
             saved = _strict_stamp(floor["next_due_at"])
             if saved is not None and (bound is None or saved < bound):
                 bound = saved
+    if record.get("factor") == "Geldpolitik":
+        verified = _strict_stamp(observation.get("policy_verified_at"))
+        if verified is not None:
+            try:
+                bound = verified + timedelta(hours=1)
+            except OverflowError:
+                return None
     return min((v for v in (outer, inner, bound) if v is not None), default=None)
 
 
-def eligible(record, now=None, factor=None, currency=None, *, batch=None):
+def eligible(record, now=_CURRENT, factor=None, currency=None, *, batch=None):
     """Check a record or, with its live batch, also verify the inflation contract.
 
     Standalone records are used to track release deadlines before assembly.
     A completed live snapshot must also prove the source and recomputed score.
     """
-    now = now or now_utc()
+    now = _check_instant(now_utc() if now is _CURRENT else now)
+    if now is None:
+        return False, "Ungültige Prüfzeit"
     if not isinstance(record, dict):
         return False, "Daten fehlen oder sind nicht validiert"
     # Also applies to unverified placeholders, before any cached reason
@@ -841,6 +986,10 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     if not isinstance(observation, dict) or factor not in FACTORS:
         return False, "Belegte Faktor-Beobachtung fehlt"
     if factor == "Inflation":
+        if _us_cpi_field(currency, factor, observation):
+            error = us_cpi_annual_error(observation)
+            if error:
+                return False, error
         if type(record["score"]) not in (int, float) or not -100 <= record["score"] <= 100:
             return False, "CORE-Score außerhalb des gültigen Bereichs"
         if batch is not None and (all(code in batch.get("currencies", {}) for code in CURRENCIES)
@@ -859,7 +1008,7 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
             factor != "Geldpolitik" or currency not in (None, "USD") or not _treasury_dispute(record, now)):
         return False, "Widersprüchliche Treasury-Laufzeiten"
     if factor == "Geldpolitik" and currency is not None:
-        cutoff = timestamp(batch.get("completed_at")) if batch is not None else now
+        cutoff = _strict_stamp(batch.get("completed_at")) if batch is not None else now
         if not _yield_times(currency, observation, cutoff):
             return False, "Zeitangaben der Zweijahresrendite nicht bestätigt"
         if not _verified_2y(currency, observation):
@@ -988,13 +1137,27 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     if any(record.get(field) is not None and _strict_stamp(record[field]) is None
            for field in ("published_at", "next_due_at", "checked_at", "expires_at")):
         return False, "Ungültige Zeitangabe"
-    checked = _strict_stamp(record.get("checked_at"))
-    if (identity in (_AUD_CPI, _SWISS_HICP) and "release_frontier" in record
-            and batch is not None and _confirmed_check(record, now, batch, currency, factor) is None):
-        return False, "Erfolgreiche Aktualitätsprüfung fehlt"
-    if checked is None or checked > now:
+    if isinstance(batch, dict) and "completed_at" in batch:
+        end = _strict_stamp(batch["completed_at"])
+        if end is None or end > now:
+            return False, "Kein abgeschlossener Live-Datensatz"
+    # During assembly the factor clock precedes the source read. The end
+    # of its permissible window is only known once the batch is complete.
+    if ((currency == "AUD" or observation.get("source") == "ABS") and factor in ("GDP", "Arbeitsmarkt")
+            and batch is not None and not _abs_window_matches(record, batch)):
+        return False, "ABS-Prüfzeiten passen nicht zum Datenlauf"
+    checked = _confirmed_check(record, now, batch, currency, factor)
+    if checked is None:
         return False, "Erfolgreiche Aktualitätsprüfung fehlt"
     if factor == "Geldpolitik":
+        cutoff = _strict_stamp(batch.get("completed_at")) if batch is not None else now
+        if cutoff is None or (record.get("published_at") is not None
+                              and _strict_stamp(record["published_at"]) > cutoff):
+            return False, "Veröffentlichung nach Abschluss der Prüfung"
+        if observation.get("policy_verified_at") is not None:
+            proof = _strict_stamp(observation["policy_verified_at"])
+            if proof is None or proof > cutoff or now - proof >= timedelta(hours=1):
+                return False, "Aktuelle Leitzinsprüfung fehlt"
         if reference > checked:
             return False, "Handelstag liegt nach der Renditeprüfung"
         # An expiry copied from another day cannot extend the 2Y contract.
@@ -1032,7 +1195,13 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
             return False, "ONS-Arbeitsmarkt-Veröffentlichung liegt in der Zukunft"
         from official_ons import ons_labour_december_due
         try:
-            ons_labour_december_due(vintage_day, checked, now)
+            # A later factor timestamp cannot move an old ONS read beyond
+            # the official release. The collector can start just before a
+            # boundary and complete just after it.
+            source_checked = _strict_stamp(observation.get("checked_at"))
+            if "checked_at" in observation and source_checked is None:
+                raise ValueError("ONS_CHECK_TIME_INVALID")
+            ons_labour_december_due(vintage_day, min(checked, source_checked or checked), now, observation)
         except ValueError:
             return False, "ONS-Arbeitsmarkt: aktueller LMS-Stand zur Veröffentlichung nicht bestätigt"
         new_vintage = vintage_day is not None and vintage_day.isoformat() >= LABOUR_2026_OCTOBER_DATE
@@ -1090,8 +1259,38 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     return True, "Geprüft" if not record.get("last_error") else "Gespeicherte Daten gültig; Quelle gestört"
 
 
-def details(currency, now=None, data=None):
-    now = now or now_utc()
+def strength_snapshot():
+    """One generation and one evaluation instant for every currency in this view."""
+    pinned = _RENDER_DIRECTORY.get() is not None and os.environ.get("FX_COLLECTOR") != "1"
+    batch = _RENDER_INPUT.get() if pinned else None
+    if batch is None:
+        batch = load()
+    at = _check_instant(now_utc())
+    if at is None:
+        return None, {}
+    rows = {}
+    for code in CURRENCIES:
+        detail = details(code, now=at, data=batch)
+        factors = {f: detail[f] for f in FACTORS if detail.get(f) is not None}
+        weights = {f: FACTORS[f] / 100.0 for f in factors}
+        coverage = sum(FACTORS[f] for f in factors)
+        score = None
+        if coverage >= 50:
+            score = sum(value * weights[f] for f, value in factors.items()) / sum(weights.values())
+        two_year = detail["_observations"].get("Geldpolitik", {})
+        failed = (batch.get("currencies", {}).get(code, {}).get("Geldpolitik", {}).get("last_error")
+                  if "Geldpolitik" in factors else None)
+        rows[code] = {"score": score, "weight": coverage, "factors": factors,
+                      "policy_retry_failed": failed == "POLICY_RECHECK_FAILED",
+                      "yield_retry_failed": failed == "SOURCE_UNAVAILABLE",
+                      "yield_day": two_year.get("date") if "Geldpolitik" in factors else None}
+    return at, rows
+
+
+def details(currency, now=_CURRENT, data=None):
+    now = _check_instant(now_utc() if now is _CURRENT else now)
+    if now is None:
+        data = {}
     if data is None:
         # Only the read-only input is shared within a pinned render. Expiry,
         # eligibility, scores and the deep-copied output are evaluated anew.
@@ -1102,13 +1301,18 @@ def details(currency, now=None, data=None):
             if pinned:
                 _RENDER_INPUT.set(data)
     records = data.get("currencies", {}).get(currency, {})
-    completed = timestamp(data.get("completed_at"))
+    completed = _strict_stamp(data.get("completed_at"))
     result = {"BCI": None, "_observations": {}, "_freshness": {}, "_live_reasons": {}, "_display_status": {},
               "_blocking_reasons": {}, "_live_checked": completed is not None and completed <= now}
     for factor in FACTORS:
         record = records.get(factor, {})
         record = record if isinstance(record, dict) else {}
-        valid, reason = eligible(record, now, factor=factor, currency=currency, batch=data)
+        if now is None:
+            valid, reason = False, "Ungültige Prüfzeit"
+        else:
+            valid, reason = eligible(record, now, factor=factor, currency=currency, batch=data)
+        if result["_live_checked"] and not valid:
+            reason = _macro_gap(data, currency, factor, now) or reason
         if not result['_live_checked'] and valid:
             valid, reason = False, 'Kein abgeschlossener Live-Datensatz'
         result[factor] = number(record.get("score")) if valid else None
@@ -1495,6 +1699,14 @@ def _public_pmi_fields(obs):
     return all(v is None or public.get(k) == v for k, v in obs.items())
 
 
+def pmi_sources_present(obs):
+    """Check sector labels, without treating them as proof of publication rights."""
+    missing = {"", "N/A", "NA", "NONE", "UNAVAILABLE", "UNKNOWN", "NULL", "NAN", "-", "—"}
+    labels = {key: obs.get(key) for key in ("m_src", "s_src")}
+    return (all(type(v) is str and v.strip().upper() not in missing for v in labels.values())
+            and _public_pmi_fields(labels))
+
+
 def _pmi_pair_matches(record, reference, now, currency, batch):
     """Recheck the stored pair independently of the collector and any cached total."""
     obs = record["observation"]
@@ -1527,10 +1739,8 @@ def _pmi_pair_matches(record, reference, now, currency, batch):
                 return False
     except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
         return False
-    for key in ("m_src", "s_src"):
-        label = obs.get(key)
-        if not isinstance(label, str) or label.strip().upper() in ("", "N/A", "NA", "NONE", "UNAVAILABLE", "UNKNOWN"):
-            return False
+    if not pmi_sources_present(obs):
+        return False
     m, s, mean = (obs.get(k) for k in ("m_last", "s_last", "value"))
     if (any(type(v) not in (int, float) or not 0 < v <= 100 for v in (m, s, mean))
             or type(record.get("score")) not in (int, float)):
@@ -1739,26 +1949,14 @@ _YIELD_SERIES = {
 
 
 def _yield_frontier(currency, day, now):
+    from official_yields import possible_yield_day
     if currency not in _YIELD_SERIES or not isinstance(day, str):
         return None
     try:
         observed = datetime.strptime(day, "%Y-%m-%d").date()
     except ValueError:
         return None
-    if currency == "USD":
-        from pair_comparison import release_day
-        # A UTC date change cannot establish a US trading day. Keep the
-        # previous cut-off and reject days which have not begun in New York.
-        if not isinstance(now, datetime) or (observed.month, observed.day) == (1, 1):
-            return None
-        try:
-            offset = now.utcoffset()
-            if (offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1)
-                    or observed > release_day("USD", now)):
-                return None
-        except (KeyError, OverflowError, TypeError, ValueError):
-            return None
-    if day != observed.isoformat() or observed > now.date() or observed.weekday() >= 5:
+    if day != observed.isoformat() or observed > now.date() or not possible_yield_day(currency, observed):
         return None
     source, series = _YIELD_SERIES[currency]
     return dict(source=source, series_id=series, date=day, latest_date=day,
@@ -1907,17 +2105,33 @@ def collect(app, path=PATH):
     from source_contracts import validate_fred_metadata
     from official_bls import BlsInvalid, REPORTS, _raw_decimal, fetch_release_state
     from provider_transport import CollectorTransport
+    session = app.requests if isinstance(getattr(app, "requests", None), CollectorTransport) else http
     previous = load(path)
+    last_clock = None
+
+    def checked_clock():
+        nonlocal last_clock
+        instant = _check_instant(now_utc())
+        if instant is None or (last_clock is not None and instant < last_clock):
+            raise ValueError("INVALID_COLLECTION_CLOCK")
+        if isinstance(session, CollectorTransport):
+            # A decision document or yield reply may have been received after
+            # the previous collector sample. Never save a batch before it.
+            if session.rate_clock_floor is not None and instant < session.rate_clock_floor:
+                raise ValueError("INVALID_COLLECTION_CLOCK")
+            session.rate_clock_floor = instant
+        last_clock = instant
+        return instant
+
     # This deployment can read the successor format but cannot preserve
     # its locks while collecting. Stop before any source read or checkpoint.
     if any({"release_frontier", "pending_hicp_asset", "excluded_hicp_asset", "unresolved_hicp"}
            .intersection(previous.get("currencies", {}).get(code, {}).get("Inflation", {}))
            for code in ("AUD", "CHF")):
         raise RuntimeError("NEW_RELEASE_STATE_REQUIRES_UPDATED_COLLECTOR")
-    checked_at = now_utc().isoformat()
+    checked_at = checked_clock().isoformat()
     data = {"model_version": MODEL, "last_attempt_at": checked_at, "currencies": {}}
     metadata = {}
-    session = app.requests if isinstance(getattr(app, "requests", None), CollectorTransport) else http
     durable = isinstance(session, CollectorTransport) and session.durable
     operational = copy.deepcopy(previous)
     operational.setdefault("model_version", MODEL)
@@ -2054,7 +2268,7 @@ def collect(app, path=PATH):
         retained = {}
         for factor in FACTORS:
             prior = prior_records.get(factor)
-            if not record_not_due(prior, currency, factor, now_utc()):
+            if not record_not_due(prior, currency, factor, checked_clock()):
                 continue
             if currency == "USD" and factor in bls_states:
                 check = bls_states[factor]
@@ -2135,7 +2349,7 @@ def collect(app, path=PATH):
                                            next_due_at=state["next_due_at"],
                                            provider_status="Amtlicher BLS-PDF-Veröffentlichungsbeleg" if state.get("proof_source") == "BLS_PDF" else "Amtlicher DOL-PDF-Veröffentlichungsbeleg",
                                            publication_basis="Amtliche DOL/BLS-Mitteilung: Berichtsmonat, Embargo-Ende als früheste Freigabe und geplanter Folgetermin; tatsächliche Verfügbarkeit erst bei Prüfung bestätigt")
-                    if now_utc() >= timestamp(state["next_due_at"]):
+                    if checked_clock() >= timestamp(state["next_due_at"]):
                         validation, reason = "UNVERIFIED", "Neue BLS-Veröffentlichung fällig; Folgeperiode nicht bestätigt"
             if factor in ("Arbeitsmarkt", "GDP") and currency not in ("EUR", "GBP") and not (factor == "Arbeitsmarkt" and currency in ("CHF", "NZD", "JPY", "CAD")) and currency not in ("AUD", "JPY", "CAD") and not (factor == "GDP" and currency in ("CHF", "USD", "NZD")):
                 contract = fred_contract(observation.get("series_id"), factor)
@@ -2177,7 +2391,7 @@ def collect(app, path=PATH):
                 if verified is None:
                     verified = policy.get("last_verified_at")
                 verified_at = timestamp(verified)
-                policy_now = now_utc()
+                policy_now = checked_clock()
                 if verified_at is None or verified_at > policy_now or policy_now - verified_at >= timedelta(hours=1):
                     validation, reason = "UNVERIFIED", "Aktuelle Leitzinsprüfung fehlt"
                 else:
@@ -2210,7 +2424,7 @@ def collect(app, path=PATH):
             data["currencies"][currency][factor] = record
     # Snapshot validation recomputes every count at completed_at. Use one
     # instant even if a source deadline falls between two factor checks.
-    completed = now_utc()
+    completed = checked_clock()
     counts = [eligible(record, completed, factor=factor, currency=currency)[0]
               for currency, records in data["currencies"].items() for factor, record in records.items()]
     data["eligible_factors"] = sum(counts)
@@ -2223,11 +2437,11 @@ def collect(app, path=PATH):
 
 def _freshness_check_label(record, observation, now):
     """Display the earliest existing freshness boundary, without qualifying data."""
-    checked = timestamp(record.get("checked_at"))
-    expires = timestamp(record.get("expires_at"))
+    checked = _strict_stamp(record.get("checked_at"))
+    expires = _strict_stamp(record.get("expires_at"))
     due = _source_due(record, observation)
     if (checked is None or checked > now or expires is None
-            or any(item.get("next_due_at") is not None and timestamp(item["next_due_at"]) is None
+            or any(item.get("next_due_at") is not None and _strict_stamp(item["next_due_at"]) is None
                    for item in (record, observation))):
         return "Nicht bestätigt"
     deadlines = [(expires, "Altersgrenze; neuerer Wert erforderlich")]
@@ -2290,14 +2504,405 @@ def _provisional(observation):
 SUPPORTS_OFFICIAL_POLICY_DISPLAY = True
 
 
+ABS_SERIES_PAUSED = "Lokale Abrufpause für die ABS-Datenreihe. In diesem Versuch wurde keine Anfrage gesendet."
+
+
+def _abs_notice(data, status):
+    """Explain a matched collection run, never attribute a host error to a series."""
+    try:
+        summary = status["components"]["live_core"]
+        start, end = (_strict_stamp(data[k]) for k in ("last_attempt_at", "completed_at"))
+        count = data["eligible_factors"]
+        if (type(count) is not int or not 0 <= count <= 40 or type(summary["eligible_factors"]) is not int
+                or data["status"] != "PARTIAL" or not start or not end or start >= end
+                or any(summary[k] != data[k] for k in ("completed_at", "status", "eligible_factors"))):
+            return None
+        aud = data["currencies"]["AUD"]
+        jobs, gdp, cpi = (aud[k] for k in ("Arbeitsmarkt", "GDP", "Inflation"))
+        if (jobs["validation"] != "VALID" or jobs["last_error"] != "SOURCE_UNAVAILABLE"
+                or jobs["observation"]["source"] != "ABS" or gdp["observation"]["source"] != "ABS"
+                or gdp["validation"] != "UNVERIFIED" or gdp["score"] is not None or gdp.get("last_error")
+                or cpi["validation"] != "VALID" or cpi.get("last_error")
+                or not _strict_stamp(cpi["last_attempt_at"]) < start
+                or not _strict_stamp(jobs["checked_at"]) < start
+                or any(row["last_attempt_at"] != data["last_attempt_at"] for row in (jobs, gdp))):
+            return None
+        api, web = (status["providers"][host] for host in ("data.api.abs.gov.au", "www.abs.gov.au"))
+
+        def matches(row, outcome, total):
+            expected = {outcome: total} if total else {}
+            return (row["status"] == outcome and type(row["requests_this_run"]) is int
+                    and row["requests_this_run"] == total and row["outcomes_this_run"] == expected
+                    and (not total or type(row["outcomes_this_run"][outcome]) is int)
+                    and row.get("retry_after_at") is None
+                    and (outcome == "HTTP_503" or row.get("last_failure_at") is None))
+
+        attempt, checked = (_strict_stamp(api[k]) for k in ("last_attempt_at", "last_checked_at"))
+        if (matches(api, "HTTP_503", 1) and matches(web, "NOT_REQUESTED", 0)
+                and ((web.get("last_attempt_at") is None and web.get("last_checked_at") is None)
+                     or _strict_stamp(web["last_attempt_at"]) <= _strict_stamp(web["last_checked_at"]) < start)
+                and start <= attempt <= checked <= _strict_stamp(api["last_failure_at"]) <= end):
+            return ("Australien · Im letzten Datenlauf meldete die ABS-Datenbank einen Fehler (Status 503). "
+                    "Die Veröffentlichungsseite wurde in diesem Lauf nicht abgerufen.")
+        if (matches(api, "SUCCESS", 2) and matches(web, "HTTP_503", 1)
+                and start <= _strict_stamp(web["last_attempt_at"]) <= _strict_stamp(web["last_checked_at"])
+                <= _strict_stamp(web["last_failure_at"]) <= attempt <= checked <= end):
+            return ("Australien · Die ABS-Datenbank antwortete im letzten Datenlauf zweimal erfolgreich. "
+                    "Die Veröffentlichungsseite meldete einen Fehler (Status 503). "
+                    "Damit fehlt die Bestätigung der Ausgabe.")
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        pass
+    return None
+
+
+def _abs_run_notice(data, generation):
+    from fx_csv_transfer import receipt
+    from shared_snapshot import _decode, MAX_BYTES
+    try:
+        if not generation or not data["currencies"]["AUD"]["Arbeitsmarkt"].get("last_error"):
+            return None
+        path = Path(generation[0]) / "data_collection_status.json"
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            status = _decode(stream.read(MAX_BYTES + 1))
+        message = _abs_notice(data, status)
+        if message and generation == receipt():
+            return message
+    except (OSError, KeyError, TypeError, IndexError, AttributeError, ValueError, RecursionError, OverflowError):
+        pass
+    return None
+
+
+def _overview_gap(row):
+    """Fixed display text only. Never copy a provider message or qualify a value."""
+    if (not isinstance(row, dict) or row.get("Status") != "Gesperrt"
+            or "Wert" not in row or row["Wert"] is not None):
+        return None
+    code, factor = row.get("Währung"), row.get("Faktor")
+    if type(code) is not str or code not in CURRENCIES or type(factor) is not str or factor not in FACTORS:
+        return None
+    reason, attempt = row.get("Grund"), row.get("Letzter Abruf")
+    hold = publication_hold(code, factor)
+    if hold and reason == hold and attempt == "Abruf gesperrt":
+        if factor == "PMI":
+            return "PMI-Nutzungsfreigabe offen"
+        if code == "CAD" and factor == "Geldpolitik":
+            return "Öffentliche Nutzung der 2J-Reihe ungeklärt"
+    if code == "CHF" and factor == "Inflation":
+        for message in (_SWISS_UNKNOWN, _SWISS_INTERRUPTED, _SWISS_PENDING):
+            if reason == message:
+                return message
+    if (factor == "Geldpolitik" and code in _YIELD_SERIES
+            and reason in ("Aktuelle Leitzinsprüfung fehlt",
+                           "Aktuelle Leitzinsprüfung fehlt · Leitzinsprüfung fehlgeschlagen")):
+        if row.get("Leitzinsstatus") == "Mögliche Zinsänderung noch nicht bestätigt.":
+            return "2J · Mögliche Zinsänderung unbestätigt"
+        return "2J · Aktuelle Leitzinsprüfung fehlt"
+    if factor == "Geldpolitik" and attempt == "Keine geprüfte 2J-Reihe":
+        if code == "NZD" and reason == _RBNZ_HOLD:
+            return "Abruffreigabe offen · 2J-Reihe ungeprüft"
+        if code in _YIELD_GAPS and reason == _YIELD_GAPS[code]:
+            return {"GBP": "Auswahl der 2J-Referenzanleihe offen",
+                    "CHF": "2J-Schlussrendite nicht belegt",
+                    "AUD": "Tägliche 2J-Reihe nicht bestätigt",
+                    "NZD": "Abruf und 2J-Reihe ungeklärt"}.get(code)
+    if code == "USD" and factor in ("Arbeitsmarkt", "Inflation") and type(reason) is str:
+        if (reason == "Neue Veröffentlichung oder Prüfung fällig"
+                and attempt in ("Siehe Prüfzeit", "Fehlgeschlagen · Vorwert gesperrt")):
+            return factor + " · US-Prüffrist erreicht"
+        if attempt == "Keine bestätigte Prüfung":
+            # A missing release is distinct from a delay or a limit on the alternate API.
+            message = {
+                "BLS-Termin/Beleg unbekannt": "BLS-Termin oder Beleg fehlt",
+                "Amtlicher BLS-Veröffentlichungstermin für die aktuelle Ausgabe unbekannt": "BLS-Termin unbestätigt",
+                "Aktuelle amtliche BLS-Ausgabe nicht bestätigt": "BLS-Ausgabe unbestätigt",
+                "BLS-Folgeausgabe fällig; amtliche Veröffentlichung nicht bestätigt": "Neue BLS-Ausgabe unbestätigt",
+                "Neue BLS-Veröffentlichung fällig; Folgeperiode nicht bestätigt": "Neuer BLS-Berichtsmonat unbestätigt",
+                "Nächste amtliche BLS-Ausgabe wird innerhalb einer Stunde erneut geprüft": "Prüfpause für den BLS-Bericht",
+                "BLS-Veröffentlichungsquelle vorübergehend nicht erreichbar": "BLS-Bericht vorübergehend nicht erreichbar",
+                "BLS-Veröffentlichungsquelle nicht bestätigt": "Quelle des BLS-Berichts unbestätigt",
+                "BLS-Kalender oder veröffentlichte Ausgabe nicht eindeutig": "BLS-Kalender oder Ausgabe uneindeutig",
+                "BLS-PDF-Versuchsmarke ungültig": "Letzter Abrufversuch des BLS-Berichts ungeklärt",
+                "BLS-API-Fallback erst 24 Stunden nach geplantem Termin zulässig": "BLS-Ersatzabruf frühestens 24 Stunden nach Plantermin",
+                "BLS-API-Tageslimit für diesen Faktor erreicht": "BLS-Ersatzabruf im letzten Lauf durch Tageslimit gesperrt",
+                "BLS-API-Versuchszähler ungültig": "Zähler für BLS-Ersatzabrufe ungültig",
+                "BLS-API-Referenzperiode entspricht nicht dem Kalender": "Berichtsmonat der BLS-API unbestätigt",
+                "Neuere amtliche BLS-Referenzperiode veröffentlicht": "Neuer BLS-Berichtsmonat liegt vor",
+                "FRED-Periode entspricht nicht der neuesten amtlichen BLS-Ausgabe": "FRED-Reihe oder Berichtsmonat passt nicht zum BLS-Bericht",
+                "BLS- und FRED-Rohwert für denselben Monat nicht bestätigt": "Abgleich von BLS und FRED offen",
+            }.get(reason)
+            if message:
+                return factor + " · " + message
+    if attempt == "Keine bestätigte Prüfung":
+        if (code, factor) == ("USD", "Geldpolitik"):
+            if reason == _TREASURY_NOT_FOUND:
+                return "2J · US-Treasury meldet 404"
+            if reason == _TREASURY_UNVERIFIED:
+                return "2J · Treasury-Reihe nicht bestätigt"
+        if (code, factor) == ("USD", "Inflation") and reason == US_CPI_MISSING:
+            return "US-Jahresrate · Oktoberindex 2025 fehlt"
+        if (code, factor) == ("JPY", "GDP"):
+            from official_macro import _JP_GDP_ERRORS
+            if reason == _JP_GDP_GAP:
+                return "BIP · ESRI-Nachweis fehlt"
+            return next(("BIP · " + label for label in _JP_GDP_ERRORS if reason == label), None)
+    if code == "AUD":
+        if type(reason) is not str:
+            return None
+        if factor == "Inflation" and reason == "Aktualität seit über einer Stunde unbestätigt":
+            return "Inflation · Stündliche Bestätigung fehlt"
+        if factor == "Inflation" and reason == _AUD_CPI_DUE:
+            return "Inflation · Prüffrist abgelaufen, neue Ausgabe unbestätigt"
+        if factor == "Inflation" and reason == "ABS-CPI-API liefert eine ältere Referenzperiode als die amtliche Veröffentlichung":
+            return "Inflation · API liegt hinter der amtlichen Ausgabe"
+        if factor == "Inflation" and reason == "ABS-CPI-Daten oder amtlicher Veröffentlichungsstand nicht bestätigt":
+            return "Inflation · Daten oder amtliche Ausgabe nicht bestätigt"
+        if factor == "Inflation" and reason == _AUD_CPI_REVERT:
+            return "Inflation · Rücksprung auf älteren Berichtsmonat gesperrt"
+        if factor == "Inflation" and reason == "Australien · Inflationsmonat und gespeicherter Stand widersprechen sich":
+            return "Inflation · Berichtsmonat weicht vom bestätigten Stand ab"
+        if factor == "Inflation" and attempt == "Keine bestätigte Prüfung":
+            if reason == "ABS-CPI-API und amtliche Veröffentlichungsseite widersprechen sich":
+                return "Inflation · API und amtliche Ausgabe nennen unterschiedliche Monate"
+            if reason == "Australien · Inflationsausgabe ungeprüft":
+                return "Inflation · Ausgabe nicht bestätigt"
+            if reason == "ABS-CPI-Quelle vorübergehend nicht erreichbar":
+                return "Inflation · Quelle vorübergehend nicht erreichbar"
+        if factor not in ("Arbeitsmarkt", "GDP"):
+            return None
+        label = "BIP" if factor == "GDP" else "Arbeitsmarkt"
+        if reason == "ABS-Prüfzeiten passen nicht zum Datenlauf":
+            return label + " · Prüfzeiten passen nicht zum Datenlauf"
+        if attempt == "Keine bestätigte Prüfung":
+            from official_macro import ABS_DIAGNOSTICS
+            for stage, (_, message) in ABS_DIAGNOSTICS.items():
+                if (reason == message and (stage not in ("inputs", "csv_prior", "csv_growth") or factor == "GDP")
+                        and (stage != "changed" or factor == "Arbeitsmarkt")):
+                    return label + " · " + message
+            if reason == ABS_SERIES_PAUSED:
+                return label + " · Abruf wegen lokaler Pause ausgelassen"
+            if reason == "Amtliche Quelle vorübergehend nicht erreichbar":
+                return label + " · Quelle vorübergehend nicht erreichbar"
+            if reason == "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt":
+                return label + " nicht bestätigt"
+        if (attempt == "Fehlgeschlagen · Vorwert gesperrt"
+                and reason == "Aktualität seit über einer Stunde unbestätigt"
+                and str(row.get("Aktualitätsprüfung fällig", "")).startswith("Fällig seit ")):
+            return label + " · Prüffrist abgelaufen, Abruf fehlgeschlagen"
+    if (factor in ("Inflation", "Arbeitsmarkt", "GDP")
+            and reason == "Aktualität seit über einer Stunde unbestätigt"
+            and attempt in ("Siehe Prüfzeit", "Fehlgeschlagen · Vorwert gesperrt")
+            and row.get("Aktualität") == "UNAVAILABLE"):
+        # A missed recheck alone proves neither an outage nor a new release.
+        from pair_comparison import CONTRACTS
+        contract = CONTRACTS.get((code, factor))
+        checked = _strict_stamp(row.get("Erfolgreich geprüft"))
+        if not contract or row.get("Quelle") != contract[0] or checked is None:
+            return None
+        try:
+            due = (checked + timedelta(hours=1)).isoformat()
+        except OverflowError:
+            return None
+        if row.get("Aktualitätsprüfung fällig") != f"Fällig seit {due} (stündliche Prüfung)":
+            return None
+        label = "BIP" if factor == "GDP" else factor
+        if (code, factor) == ("CHF", "Inflation"):
+            label = "Schweizer HVPI"
+        failed = " · Abruf fehlgeschlagen" if attempt == "Fehlgeschlagen · Vorwert gesperrt" else ""
+        return label + " · Stündliche Bestätigung fehlt" + failed
+    return None
+
+
+def _gap_requirement(row):
+    """Public release requirements, derived only from the same unavailable row."""
+    if not isinstance(row, dict):
+        return None
+    currency, factor = row.get("Währung"), row.get("Faktor")
+    if (type(currency) is not str or currency not in CURRENCIES or type(factor) is not str
+            or factor not in FACTORS or row.get("Status") != "Gesperrt"
+            or "Wert" not in row or row["Wert"] is not None):
+        return None
+    label = "BIP" if factor == "GDP" else factor
+    note = _overview_gap(row)
+    if not note:
+        return f"{label} · Erneute Prüfung der Originalquelle erforderlich"
+    reason = row.get("Grund")
+    if (currency != "AUD" and factor in ("Inflation", "Arbeitsmarkt", "GDP")
+            and reason == "Aktualität seit über einer Stunde unbestätigt"):
+        if (currency, factor) == ("CHF", "Inflation"):
+            return "Inflation · Schweizer HVPI erneut beim Bundesamt für Statistik prüfen"
+        return f"{label} · Stündliche Prüfung bei der Originalquelle wiederholen"
+    if currency == "USD" and factor in ("Arbeitsmarkt", "Inflation") and reason != US_CPI_MISSING:
+        if reason in ("BLS-Termin/Beleg unbekannt", "Amtlicher BLS-Veröffentlichungstermin für die aktuelle Ausgabe unbekannt"):
+            return f"{label} · BLS-Bericht prüfen. Für den Ersatzabruf müssen Plantermin und Folgetermin belegt sein"
+        if reason == "BLS-API-Fallback erst 24 Stunden nach geplantem Termin zulässig":
+            return f"{label} · BLS-Bericht prüfen. Für den Ersatzabruf die 24-Stunden-Frist abwarten"
+        if reason == "BLS-API-Tageslimit für diesen Faktor erreicht":
+            return f"{label} · BLS-Bericht und Tageslimit für erneuten Ersatzabruf prüfen"
+        if reason in ("BLS-PDF-Versuchsmarke ungültig", "BLS-API-Versuchszähler ungültig"):
+            return f"{label} · Protokoll der BLS-Abrufversuche vor dem nächsten Versuch prüfen"
+        if reason == "BLS- und FRED-Rohwert für denselben Monat nicht bestätigt":
+            return f"{label} · Übereinstimmung der BLS- und FRED-Werte für denselben Monat bestätigen"
+        if factor == "Inflation":
+            return "Inflation · Aktuellen US-Berichtsmonat, BLS-Folgetermin und Vorjahresbasis der CPI-Jahresrate bestätigen"
+        return "Arbeitsmarkt · US-Arbeitslosenquote und Berichtsmonat mit der aktuellen BLS-Ausgabe abgleichen"
+    if factor == "PMI":
+        return "PMI · Nutzungsrechte und zwei geprüfte Branchenwerte für denselben Monat"
+    if factor == "Geldpolitik":
+        if row.get("Grund") in ("Aktuelle Leitzinsprüfung fehlt",
+                                "Aktuelle Leitzinsprüfung fehlt · Leitzinsprüfung fehlgeschlagen"):
+            return "Geldpolitik · Leitzins erneut amtlich bestätigen und gemeinsam mit der Rendite prüfen"
+        requirements = {
+            "USD": "Gültige Treasury-Antwort mit der nominalen Zweijahresrendite",
+            "GBP": "Referenzanleihe und Wechsel zum nächsten Titel eindeutig zuordnen",
+            "CHF": "Originalreihe der zweijährigen Schlussrendite belegen",
+            "CAD": "Weiterverwendung und Abgleich der Benchmarkreihe klären",
+            "AUD": "Täglich veröffentlichte Zweijahresrendite mit eindeutiger Anleihezuordnung belegen",
+            "NZD": "Automatischen Zugriff und genaue Zweijahresreihe bestätigen",
+        }
+        if currency in requirements:
+            return "Geldpolitik · " + requirements[currency]
+    if row.get("Letzter Abruf") == "Fehlgeschlagen · Vorwert gesperrt":
+        return f"{label} · Abgelaufenen Wert durch eine aktuelle Quellenprüfung bestätigen"
+    return f"{label} · Daten und Veröffentlichungsstand der amtlichen Ausgabe abgleichen"
+
+
+def factor_gap_labels(rows, currency, details):
+    """Explain only absent live scores, using the same assessment as the status table."""
+    if (type(currency) is not str or currency not in CURRENCIES
+            or not isinstance(details, dict) or "_live_checked" not in details):
+        return {}
+    rows = rows if isinstance(rows, (list, tuple)) else ()
+    reasons = details.get("_blocking_reasons")
+    reasons = reasons if isinstance(reasons, dict) else {}
+    labels = {}
+    for factor in FACTORS:
+        if number(details.get(factor)) is not None:
+            continue
+        if details.get("_live_checked") is not True:
+            labels[factor] = "Kein bestätigter Datenlauf"
+            continue
+        labels[factor] = "Aktueller Nachweis fehlt"
+        matches = [row for row in rows if isinstance(row, dict)
+                   and row.get("Währung") == currency and row.get("Faktor") == factor]
+        reason = reasons.get(factor)
+        if len(matches) != 1 or type(reason) is not str or reason != matches[0].get("Grund"):
+            continue
+        # The table accepts only known reason/attempt combinations. Do not echo raw text.
+        note = _overview_gap(matches[0])
+        if note:
+            label = "BIP" if factor == "GDP" else factor
+            labels[factor] = note.removeprefix(label + " · ")
+    return labels
+
+
+def _pair_coverage_note(rows, base, quote):
+    """Describe the intersection of eligible factors in the same rendered snapshot."""
+    if base not in CURRENCIES or quote not in CURRENCIES or base == quote:
+        return None
+    statuses = {}
+    for row in rows:
+        code, factor = row.get("Währung"), row.get("Faktor")
+        if code not in (base, quote) or factor not in FACTORS:
+            continue
+        key = code, factor
+        if key in statuses:
+            return None
+        statuses[key] = row.get("Status") == "Verfügbar"
+    gaps = []
+    weight = 0
+    for factor, points in FACTORS.items():
+        missing = [code for code in (base, quote) if not statuses.get((code, factor))]
+        if missing:
+            label = "BIP" if factor == "GDP" else factor
+            gaps.append(f"{label} ({'beide' if len(missing) == 2 else missing[0]})")
+        else:
+            weight += points
+    count = len(FACTORS) - len(gaps)
+    note = (f"{base}/{quote} · {count} von {len(FACTORS)} Faktoren auf beiden Seiten verfügbar "
+            f"({weight} % des CORE-Gewichts).")
+    if gaps:
+        note += " Es fehlen " + ", ".join(gaps) + "." if len(gaps) > 1 else f" Es fehlt {gaps[0]}."
+    return note + " Berichtszeiträume können abweichen. Die Paarfreigabe wird separat geprüft."
+
+
+def _expiry_notice(data, rows, now, base, quote):
+    """Project the displayed factors through one poll interval, without I/O."""
+    from shared_snapshot import POLL_SECONDS
+    instant = _check_instant(now)
+    completed = _strict_stamp(data.get("completed_at"))
+    if instant is None or completed is None or completed > instant:
+        return None
+    try:
+        horizon = instant + timedelta(seconds=POLL_SECONDS)
+    except OverflowError:
+        return None
+    active = {(r["Währung"], r["Faktor"]) for r in rows if r.get("Status") == "Verfügbar"
+              and r.get("Währung") in CURRENCIES and r.get("Faktor") in FACTORS}
+    ending = {}
+    for currency in CURRENCIES:
+        for factor in FACTORS:
+            if (currency, factor) not in active:
+                continue
+            record = data["currencies"][currency][factor]
+            if not eligible(record, horizon, factor, currency, batch=data)[0]:
+                ending.setdefault(currency, []).append("BIP" if factor == "GDP" else factor)
+    if not ending:
+        return None
+    remaining = len(active) - sum(map(len, ending.values()))
+    note = (f"Ohne Aktualisierung sinkt die Abdeckung in den nächsten {POLL_SECONDS // 60} Minuten "
+            f"von {len(active)}/40 auf {remaining}/40.")
+    pair = [code + " · " + ", ".join(factors) for code, factors in ending.items()
+            if code in (base, quote)]
+    if pair:
+        note += " Betroffen im gewählten Paar · " + " und ".join(pair) + "."
+    return note
+
+
+def _swiss_recovery_notice(data):
+    """Distinguish a recovery receipt from a successful central source refresh."""
+    try:
+        row = data["currencies"]["CHF"]["Inflation"]
+        if row.get("validation") != "UNVERIFIED" or not any(field in row for field in (
+                "pending_hicp_asset", "excluded_hicp_asset", "unresolved_hicp")):
+            return False
+        from shared_snapshot import _decode, MAX_BYTES
+        path = selected_live_directory() / "data_collection_status.json"
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as stream:
+            status = _decode(stream.read(MAX_BYTES + 1))
+        core = status["components"]["live_core"]
+        return (status.get("last_run_error") == "COLLECTION_FAILED"
+                and status.get("last_run_timestamp") == data["last_attempt_at"]
+                and all(core[field] == data[field] for field in ("completed_at", "eligible_factors", "status")))
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RecursionError, OverflowError):
+        return False
+
+
 def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=False, official_policy=None):
+    from fx_csv_transfer import bind_core, receipt
+    generation = receipt()
     data = load()
-    checked = timestamp(data.get("completed_at"))
-    now = now_utc()
+    if _RENDER_DIRECTORY.get() is not None and os.environ.get("FX_COLLECTOR") != "1":
+        _RENDER_INPUT.set(data)
+    checked = _strict_stamp(data.get("completed_at"))
+    now = _check_instant(now_utc())
+    if now is None:
+        # Invalidate any previous handoff before stopping the Streamlit render.
+        _RENDER_INPUT.set({})
+        bind_core({}, [], None, None)
+        st.error("Ungültige Prüfzeit. Live-Ansicht und CORE-Exporte sind gesperrt.")
+        st.stop()
+        return [] if return_rows else None
     completed = checked is not None and checked <= now
     st.caption("LIVE-ANALYSE · G8 · Fundamentaler Horizont: 1–2 Wochen")
     if not completed:
         st.error("Noch kein geprüfter Live-Datensatz vorhanden. Paar-Signale sind gesperrt.")
+    elif _swiss_recovery_notice(data):
+        st.warning("Wiederherstellung nach abgebrochenem Abruf am " + checked.strftime("%d.%m.%Y um %H:%M UTC")
+                   + ". Der Schweizer HVPI bleibt gesperrt. Alle anderen Werte behalten ihre bisherigen Prüfzeiten und Fristen.")
     elif now - checked >= timedelta(hours=1):
         age_minutes = int((now - checked).total_seconds() // 60)
         st.warning("Letzter abgeschlossener Datenabruf: " + checked.strftime("%d.%m.%Y %H:%M UTC")
@@ -2310,6 +2915,8 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
             record = data.get("currencies", {}).get(currency, {}).get(factor, {})
             record = record if isinstance(record, dict) else {}
             valid, reason = eligible(record, now, factor=factor, currency=currency, batch=data)
+            if completed and not valid:
+                reason = _macro_gap(data, currency, factor, now) or reason
             if not completed and valid:
                 valid, reason = False, "Kein abgeschlossener Live-Datensatz"
             if factor == "Geldpolitik" and record.get("last_error") == "POLICY_RECHECK_FAILED":
@@ -2339,15 +2946,30 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                 observation = _yield_for_display(currency, observation, valid)
                 # In-memory inputs may not have passed the snapshot reader.
                 # Never echo an unparseable diagnostic as a timestamp.
-                if not valid:
-                    record = {k: v for k, v in record.items()
-                              if k not in ("checked_at", "published_at") or timestamp(v) is not None}
+                published = _strict_stamp(record.get("published_at"))
+                if not completed or published is None or published > checked:
+                    record = {**record, "published_at": None}
+                # A verified policy check can predate the current yield check.
+                proof = _strict_stamp(observation.get("policy_verified_at"))
+                if not completed or proof is None or proof > checked:
+                    observation = {**observation, "policy_verified_at": None}
+            # A rejected check must not reappear as a successful timestamp or deadline.
+            confirmed = completed and _confirmed_check(record, now, data, currency, factor) is not None
+            if not confirmed:
+                record = {**record, "checked_at": None}
             bls_embargo = (observation.get("bls_embargo_ends_at") or record.get("published_at")
                            if currency == "USD" and factor in ("Inflation", "Arbeitsmarkt")
                            and observation.get("bls_release_url") else None)
             bls_api_first = (observation.get("bls_first_observed_at")
                              if observation.get("bls_proof_source") == "BLS_API_V1" else None)
             source_due = _source_due(record, observation)
+            if (currency, factor) == ("AUD", "Inflation") and source_due:
+                from official_inflation import abs_cpi_cutoff
+                bound = abs_cpi_cutoff(observation.get("reference_period"))
+                if (source_due <= now or _strict_stamp(record.get("next_due_at")) != source_due
+                        or _strict_stamp(observation.get("next_due_at")) != source_due
+                        or (bound is not None and source_due != bound)):
+                    source_due = None
             next_source_date = source_due.isoformat() if source_due else "Unbekannt"
             day_start_labels = {"date_only_start_of_NZ_day": "Neuseeland", "date_only_start_of_JP_day": "Japan",
                                 "date_only_start_of_AU_day": "Australien", "date_only_start_of_CA_Eastern_day": "Kanada (Eastern Time)",
@@ -2362,7 +2984,13 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                          "Status": "Verfügbar" if valid else "Gesperrt", "Grund": reason,
                          "Aktualität": current_freshness(record, now, factor) if valid else "UNAVAILABLE",
                          "Letzter Abruf": ("Abruf gesperrt" if rights_hold else
+                                          "Keine geprüfte 2J-Reihe" if factor == "Geldpolitik"
+                                          and currency in _YIELD_GAPS and not record.get("last_error")
+                                          and not valid and completed and not confirmed else
+                                          "Keine bestätigte Prüfung" if not record.get("last_error")
+                                          and not confirmed else
                                           "Siehe Prüfzeit" if not record.get("last_error") else
+                                          "Fehlgeschlagen · Vorwert gesperrt" if not valid and number(record.get("score")) is not None else
                                           "Fehlgeschlagen; letzter geprüfter Wert" if number(record.get("score")) is not None
                                           else "Fehlgeschlagen; kein geprüfter Wert"),
                          "Wert": None if not valid or rights_hold else observation.get("yield_2y") if factor == "Geldpolitik" else observation.get("value"),
@@ -2387,7 +3015,10 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                 # rate. Never lift the rate from the blocked CORE observation.
                 row = rows[-1]
                 if valid:
-                    row["Leitzinsstatus"] = "Im Geldpolitik-Faktor bestätigt."
+                    row["Leitzinsstatus"] = (
+                        "Leitzinsprüfung fehlgeschlagen. Letzte Bestätigung noch gültig."
+                        if record.get("last_error") == "POLICY_RECHECK_FAILED"
+                        else "Im Geldpolitik-Faktor bestätigt.")
                 elif completed:
                     policy = official_policy(currency, reason)
                     verified = timestamp(policy.get("verified_at"))
@@ -2404,6 +3035,16 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
     available = sum(row["Status"] == "Verfügbar" for row in rows)
     retained = sum(row["Status"] == "Verfügbar" and row["Letzter Abruf"] == "Fehlgeschlagen; letzter geprüfter Wert" for row in rows)
     st.caption(f"Aktuell zulässig: {available}/40 CORE-Faktoren · davon {retained} nach fehlgeschlagenem Abruf aus dem geprüften Zwischenspeicher · {40 - available} gesperrt.")
+    if completed:
+        coverage = _pair_coverage_note(rows, base, quote)
+        if coverage:
+            st.caption(coverage)
+        expiry = _expiry_notice(data, rows, now, base, quote)
+        if expiry:
+            st.warning(expiry)
+        notice = _abs_run_notice(data, generation)
+        if notice:
+            st.caption(notice)
     if any(row.get("observation", {}).get("bls_proof_source") == "BLS_API_V1"
            for row in data.get("currencies", {}).get("USD", {}).values() if isinstance(row, dict)):
         st.caption("BLS API v1: Quelle U.S. Bureau of Labor Statistics; Abrufdatum steht beim Einzelwert. "
@@ -2433,16 +3074,22 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
             item[label] = f"{value:.{precision}f} · {row['Referenzperiode']}" if row["Status"] == "Verfügbar" and value is not None else "—"
             if item[label] != "—" and row["Veröffentlichungsstatus"] == "Amtlich vorläufig":
                 item[label] += " (vorläufig)"
+            if item[label] != "—" and factor == "Geldpolitik" and row.get("Aktualität") == "AGING":
+                item[label] += " · Älterer Stand"
             if item[label] != "—" and factor == "Inflation" and currency in ("EUR", "CHF"):
                 item[label] += " · HICP · EA21 fix" if currency == "EUR" else " · HICP"
         overview.append(item)
     from dashboard_ui import render_overview, render_table, render_csv
+    bind_core(data, rows, now, generation)
     render_overview(st, overview, rows, base, quote)
     with st.expander("Fundamentaldaten · CSV-Export", expanded=False):
         export = {item["Währung"]: item.copy() for item in overview}
         for row in rows:
             if row["Status"] == "Verfügbar" and row["Letzter Abruf"] == "Fehlgeschlagen; letzter geprüfter Wert":
                 export[row["Währung"]][labels[row["Faktor"]]] += " · " + _display_value(row)[1]
+        for code, item in export.items():
+            item["Sperrhinweise (bei Auswertung)"] = " · ".join(
+                note for row in rows if row["Währung"] == code and (note := _overview_gap(row)))
         render_csv(st, list(export.values()), key="fx_overview_export")
     st.caption("Wert · Referenzperiode. Einzelne geprüfte Daten bleiben unabhängig von der Paar-Freigabe sichtbar. — bedeutet fehlend, ungeprüft oder aktuell nicht freigegeben. Arbeitsmarkt-Messzeiträume und Quellen stehen unten; die britische Quote misst drei Monate, CHF und NZD ein Quartal. Keine Handelssignale aus dieser Tabelle ableiten.")
     st.caption("This product uses the FRED® API but is not endorsed or certified by the Federal Reserve Bank of St. Louis.")
@@ -2452,6 +3099,18 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
     with st.expander("Datenstatus und Quellen · alle 40 CORE-Faktoren", expanded=False):
         weights = "/".join(str(weight) for weight in FACTORS.values())
         st.caption(f"Die Gesamtzahl zählt geprüfte Faktoren; die CORE-Abdeckung je Währung summiert deren Modellgewichte ({weights}). Beides ist keine Trefferwahrscheinlichkeit. Kontext und historische Detailansichten können unvollständig sein; der Live-Datenstatus unten ist maßgeblich.")
+
+        # On rolling deployments the old snapshot reader may still be loaded.
+        import shared_snapshot
+        confirm = getattr(shared_snapshot, "confirmed_inflation_months", None)
+        months = confirm(data, now) if completed and callable(confirm) else None
+        if months:
+            st.caption(f"Inflation · Vergleichsbasis für die nächste Ausgabe · "
+                       f"Australien {months[0]} · Schweiz {months[1]}. "
+                       "Die beiden Indizes haben unterschiedliche Bezugszeiträume."
+                       if months[0] != months[1] else
+                       f"Inflation · Vergleichsbasis für die nächste Ausgabe · "
+                       f"Australien und Schweiz {months[0]}.")
 
         revision = checkout_revision()
         source_match = revision["tracked_sources_match"]
@@ -2494,14 +3153,19 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
         blocked = []
         for currency in CURRENCIES:
             reasons = []
+            requirements = []
             for row in rows:
                 if row["Währung"] != currency or row["Status"] != "Gesperrt":
                     continue
                 prefix = f"{row['Faktor']}:"
                 reason = str(row["Grund"]).strip()
                 reasons.append(reason if reason.startswith(prefix) else f"{prefix} {reason}")
+                if completed and (requirement := _gap_requirement(row)):
+                    requirements.append(requirement)
             if reasons:
-                blocked.append({"Währung": currency, "Sperrgründe": "; ".join(reasons)})
+                blocked.append({"Währung": currency, "Sperrgründe": "\n".join(reasons),
+                                "Was zur Freigabe fehlt": "\n".join(requirements) if completed
+                                else "Ein abgeschlossener und geprüfter Datenlauf"})
         if blocked:
             render_table(st, blocked, hide_index=True, use_container_width=True, title='Sperrgründe je Währung', key="fx_table_currency_blocks")
         else:
@@ -2636,6 +3300,29 @@ def _display_value(row):
     return value, status
 
 
+def _bond_rate(code, value):
+    return (type(value) in (float, int) and (0 if code == "USD" else -5) <= value <= 30
+            and value == round(value, 3 if code == "JPY" else 2))
+
+
+def _archive_rate(code, target, prior, checked):
+    """Validate an exact-day point against the quote clock, never the later policy check."""
+    from pair_comparison import release_day
+    from official_yields import possible_yield_day
+    if (not possible_yield_day(code, target) or not isinstance(prior, tuple) or len(prior) != 2
+            or not _bond_rate(code, prior[0]) or type(prior[1]) is not datetime):
+        return None
+    try:
+        if prior[1].utcoffset() is None:
+            return None
+        receipt = prior[1].astimezone(timezone.utc)
+        if (receipt <= checked and 0 <= (receipt.date() - target).days < 15
+                and target <= release_day(code, receipt)):
+            return prior[0]
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
 def _bond_changes(row, value, points):
     """Exact calendar comparisons in basis points. Never substitute a nearby trading day."""
     from datetime import date
@@ -2643,12 +3330,16 @@ def _bond_changes(row, value, points):
 
     code = row["Währung"]
     missing = ("N/A", "N/A", "—", "—")
-    checked = timestamp(row.get("Erfolgreich geprüft"))
-    if value is None or checked is None or not points or code not in ("USD", "EUR", "JPY"):
+    checked = _strict_stamp(row.get("Erfolgreich geprüft"))
+    if (checked is None or not isinstance(points, dict) or code not in ("USD", "EUR", "JPY")
+            or not _bond_rate(code, value) or publication_hold(code, "Geldpolitik")):
         return missing
     try:
         day = date.fromisoformat(row["Referenzperiode"])
-        if day > checked.date() or day.weekday() >= 5:
+        from pair_comparison import release_day
+        from official_yields import possible_yield_day
+        if (row["Referenzperiode"] != day.isoformat() or not possible_yield_day(code, day)
+                or not 0 <= (checked.date() - day).days < 15 or day > release_day(code, checked)):
             return missing
         month_end = day.replace(day=1) - timedelta(days=1)
         month = month_end.replace(day=min(day.day, month_end.day))
@@ -2657,16 +3348,20 @@ def _bond_changes(row, value, points):
         return missing
 
     def change(target):
-        prior = points.get((code, target))
-        if prior is None or prior[1] > checked:
+        prior = _archive_rate(code, target, points.get((code, target)), checked)
+        if prior is None:
             return "N/A", "—"
-        delta = (Decimal(str(value)) - Decimal(str(prior[0]))) * 100
+        delta = (Decimal(str(value)) - Decimal(str(prior))) * 100
         label = "0" if not delta else format(delta.normalize(), "+f").replace(".", ",")
         return label + " BP", target.isoformat()
 
     weekly, week_date = change(week)
     monthly, month_date = change(month)
     return weekly, monthly, week_date, month_date
+
+
+def _tenor_status(row):
+    return "Geprüft · Älterer Stand" if row.get("Aktualität") == "AGING" else "Geprüft"
 
 
 def bond_table(rows, points=None):
@@ -2685,13 +3380,15 @@ def bond_table(rows, points=None):
                     and type(rate) in (float, int) and (0 if row["Währung"] == "USD" else -5) <= rate <= 30):
                 return rate
         five, ten = tenor(5), tenor(10)
+        if value is not None and row.get("Aktualität") == "AGING":
+            status += " · Älterer Stand"
         slope = "N/A"
         if ten is not None:
             bp = (Decimal(str(ten)) - Decimal(str(value))) * 100
             slope = (format(bp.normalize(), "+f").replace(".", ",") if bp else "0") + " BP"
         issuer = {"USD": "US Treasury", "JPY": "Japan MOF"}.get(row["Währung"])
         result.append({
-            "Währung": row["Währung"], "Status (2Y)": status, "Status (5Y)": "Geprüft" if five is not None else "Nicht verfügbar",
+            "Währung": row["Währung"], "Status (2Y)": status, "Status (5Y)": _tenor_status(row) if five is not None else "Nicht verfügbar",
             "2Y Rendite": f"{value:.{precision}f} %".replace(".", ",") if value is not None else "N/A",
             "5Y Rendite": f"{five:.{precision}f} %".replace(".", ",") if five is not None else "N/A",
             "10Y Rendite": f"{ten:.{precision}f} %".replace(".", ",") if ten is not None else "N/A",

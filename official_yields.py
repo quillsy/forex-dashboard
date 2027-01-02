@@ -6,7 +6,7 @@ A missing or invalid optional field is omitted independently.
 """
 
 import csv
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 import io
 import math
 import re
@@ -20,6 +20,48 @@ JAPAN_MOF_CURRENT_URL = (
 )
 
 _CURVE_TENORS = (5, 10)
+_ENGLISH_MONTHS = ("January February March April May June July August September "
+                   "October November December").split()
+
+
+def possible_yield_day(currency, day):
+    """Exclude weekends and fixed New Year closures, not a full calendar."""
+    # US nominal CMT (H.15). Only January 1 itself, no inferred substitute
+    # holidays or early closes. https://www.federalreserve.gov/aboutthefed/k8.htm
+    if currency == "USD" and (day.month, day.day) == (1, 1):
+        return False
+    # Bank of Japan: https://www.boj.or.jp/en/about/outline/holi.htm
+    return day.weekday() < 5 and not (
+        currency == "JPY" and (day.month, day.day) in {(12, 31), (1, 1), (1, 2), (1, 3)}
+    )
+
+
+def timed_rate_request(client, url, *, clock=None, **kwargs):
+    """Sample both sides of a policy or bond transfer, including timed-out calls."""
+    from live_data import _check_instant, now_utc
+    from provider_transport import CollectorTransport
+    read = now_utc if clock is None else clock
+
+    def sample():
+        try:
+            stamp = _check_instant(read())
+        except (OSError, OverflowError, TypeError, ValueError):
+            stamp = None
+        if stamp is None:
+            raise ValueError("RATE_CLOCK_UNCONFIRMED")
+        if isinstance(client, CollectorTransport):
+            client.record_rate_time(stamp)
+        return stamp
+
+    start = sample()
+    if isinstance(client, CollectorTransport):
+        kwargs["rate_check"] = True
+    try:
+        return client.get(url, **kwargs)
+    finally:
+        if sample() < start:
+            # Do not let a transport fallback hide a failed clock check.
+            raise ValueError("RATE_CLOCK_UNCONFIRMED") from None
 
 
 def validate_yield_response(response, endpoint, params=None):
@@ -32,12 +74,35 @@ def validate_yield_response(response, endpoint, params=None):
         raise ValueError("YIELD_RESPONSE_UNCONFIRMED")
 
 
-def _date(value):
-    if isinstance(value, datetime):
-        return value.date()
-    if isinstance(value, date):
+_CURRENT = object()
+
+
+def _market_date(value, code):
+    """Allow an explicit calendar day or a qualified instant, never a prefix."""
+    from live_data import _check_instant, _strict_stamp
+    from pair_comparison import release_day
+    if type(value) is date:
         return value
-    return date.fromisoformat(str(value)[:10])
+    if type(value) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise ValueError("YIELD_DATE_INVALID") from None
+    instant = _strict_stamp(value) if type(value) is str else _check_instant(value)
+    if instant is None:
+        raise ValueError("YIELD_DATE_INVALID")
+    try:
+        return release_day(code, instant)
+    except OverflowError:
+        raise ValueError("YIELD_DATE_INVALID") from None
+
+
+def _bounds(target, now, code):
+    # A fallback or a second month must use the same upper bound as the
+    # first request, even when the response arrives after local midnight.
+    check = datetime.now(timezone.utc) if now is _CURRENT else now
+    today = _market_date(check, code)
+    return today, min(today, _market_date(target, code))
 
 
 def _mof_value(raw):
@@ -69,7 +134,7 @@ def _mof_curve(header, rows):
     return fields
 
 
-def parse_japan_mof_2y(csv_text, target_date, now=None):
+def parse_japan_mof_2y(csv_text, target_date, now=_CURRENT):
     """Return latest eligible MOF 2Y coupon CMT observation, or None.
 
     MOF publishes the previous business day's closing yields at 09:30 JST.
@@ -77,7 +142,13 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
     does not infer a successful release time from a scheduled release time.
     Invalid schemas and conflicting duplicate observations fail closed.
     """
-    target = min(_date(target_date), _date(now or datetime.now(timezone.utc)))
+    return _japan_mof_coverage(csv_text, target_date, now)[0]
+
+
+def _japan_mof_coverage(csv_text, target_date, now):
+    """Return the unchanged quote and whether 2Y covers the greatest date in this file."""
+    _, target = _bounds(target_date, now, "JPY")
+    beyond_target = False
     try:
         rows = list(csv.reader(io.StringIO(csv_text.lstrip("\ufeff")), strict=True))
     except csv.Error as error:
@@ -85,8 +156,12 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
     if len(rows) < 2 or not rows[0]:
         raise ValueError("MOF_SCHEMA_INVALID")
     metadata = [cell.strip() for cell in rows[0]]
-    if not metadata[0].startswith("Interest Rate (") or "(Unit : %)" not in metadata:
+    if [cell for cell in metadata[1:] if cell] != ["(Unit : %)"]:
         raise ValueError("MOF_UNIT_INVALID")
+    title = re.fullmatch(r"Interest Rate \(([A-Za-z]+) ([0-9]{4})\)", metadata[0])
+    if not title or title[1] not in _ENGLISH_MONTHS or title[2] == "0000":
+        raise ValueError("MOF_MONTH_INVALID")
+    file_month = int(title[2]), _ENGLISH_MONTHS.index(title[1]) + 1
     header = [cell.strip() for cell in rows[1]]
     if header.count("Date") != 1 or header.count("2Y") != 1 or header[0] != "Date":
         raise ValueError("MOF_SERIES_INVALID")
@@ -103,14 +178,19 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
                 raise ValueError("MOF_OBSERVATION_INVALID")
             continue
         year, month, day = map(int, row[0].strip().split("/"))
+        # Bind the whole file to its caption, not the request month. The
+        # previous month can still be current after a weekend or New Year.
+        if (year, month) != file_month:
+            raise ValueError("MOF_MONTH_INVALID")
         observed = date(year, month, day)
         if observed > target:
+            beyond_target = True
             continue
         # Missing separators can move a neighbouring tenor into the 2Y field.
         if len(row) != len(header):
             raise ValueError("MOF_OBSERVATION_INVALID")
         value = _mof_value(row[index])
-        if value is not None and observed.weekday() >= 5:
+        if value is not None and not possible_yield_day("JPY", observed):
             raise ValueError("MOF_NONTRADING_DAY")
         if observed in observations and observations[observed] != value:
             raise ValueError("MOF_CONFLICTING_OBSERVATION")
@@ -118,9 +198,9 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         curve_rows.setdefault(observed, []).append(row)
     eligible = {day: value for day, value in observations.items() if value is not None}
     if not eligible:
-        return None
+        return None, None
     observed = max(eligible)
-    return {
+    quote = {
         "value": eligible[observed],
         "observation_date": observed.isoformat(),
         "source": "Japan MOF 2Y constant maturity",
@@ -129,68 +209,37 @@ def parse_japan_mof_2y(csv_text, target_date, now=None):
         "source_url": JAPAN_MOF_CURRENT_URL,
         **_mof_curve(header, curve_rows[observed]),
     }
+    # Later rows were not validated if the requested cutoff excluded them.
+    return quote, None if beyond_target else observed == max(observations)
 
 
-def fetch_japan_mof_2y(target_date, client=None, now=None, timeout=15):
+def fetch_japan_mof_2y(target_date, client=None, now=_CURRENT, timeout=15):
     """Fetch current-month data with an injectable requests-compatible client.
 
     No history endpoint is queried implicitly. Older target dates can therefore
     return None. Transport errors never expose response bodies or request URLs.
     """
+    from provider_transport import CollectorTransport
     try:
-        response = (client or requests).get(JAPAN_MOF_CURRENT_URL, timeout=timeout, allow_redirects=False)
+        today, target = _bounds(target_date, now, "JPY")
+        response = timed_rate_request(client or requests, JAPAN_MOF_CURRENT_URL, timeout=timeout, allow_redirects=False)
         validate_yield_response(response, JAPAN_MOF_CURRENT_URL)
-        return parse_japan_mof_2y(response.text, target_date, now=now)
+        quote, complete = _japan_mof_coverage(response.text, target, today)
     except (requests.RequestException, ValueError, TypeError, AttributeError):
         return None
+    if (complete is not None and isinstance(client, CollectorTransport)
+            and getattr(client, "durable", False) is True):
+        # File shape only, never a market-day, publication or freshness claim.
+        try:
+            print("Japan MOF CSV LATEST_DATE_HAS_2Y" if complete else "Japan MOF CSV LATER_DATE_NO_2Y")
+        except (OSError, ValueError):
+            pass
+    return quote
 
 
 TREASURY_XML_URL = 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml'
 TREASURY_TEXTVIEW_URL = 'https://home.treasury.gov/resource-center/data-chart-center/interest-rates/TextView'
 TREASURY_SOURCE = 'US Treasury nominal 2Y constant maturity'
-
-
-def _treasury_day(value):
-    """Keep explicit calendar dates. Resolve qualified instants in New York."""
-    from zoneinfo import ZoneInfo
-
-    try:
-        if type(value) is date:
-            return value
-        if isinstance(value, str):
-            if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-                return date.fromisoformat(value)
-            if value.endswith("-00:00") or not re.fullmatch(
-                    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:[.][0-9]{1,6})?)?"
-                    r"(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value):
-                raise ValueError
-            # Python 3.10 accepts three or six fractional digits.
-            value = re.sub(r"[.]([0-9]+)", lambda match: "." + match[1].ljust(6, "0"), value)
-            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if not isinstance(value, datetime) or value.tzinfo is None:
-            raise ValueError
-        offset = value.utcoffset()
-        if offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1):
-            raise ValueError
-        utc = value.astimezone(timezone.utc)
-        if utc.astimezone(value.tzinfo).replace(tzinfo=None) != value.replace(tzinfo=None):
-            raise ValueError
-        return utc.astimezone(ZoneInfo("America/New_York")).date()
-    except (KeyError, OverflowError, TypeError, ValueError):
-        raise ValueError("TREASURY_DATE_INVALID") from None
-
-
-def _treasury_bounds(target_date, now):
-    # Pin a single cut-off across XML, TextView and a possible second month.
-    today = _treasury_day(datetime.now(timezone.utc) if now is None else now)
-    return today, min(today, _treasury_day(target_date))
-
-
-def _possible_treasury_day(day):
-    # H.15 holidays, https://www.federalreserve.gov/aboutthefed/k8.htm
-    # Exclude only the fixed New Year's closure and weekends. Do not infer
-    # substitute holidays, an intraday publication or a successful close.
-    return day.weekday() < 5 and (day.month, day.day) != (1, 1)
 
 
 def _treasury_value(text):
@@ -205,13 +254,11 @@ def _treasury_value(text):
 
 def _treasury_sortable_header(table, requested_month):
     """Check the monthly caption, visible labels and sort keys together."""
-    months = ('January February March April May June July August September '
-              'October November December').split()
     month = int(requested_month[4:])
     captions = table.find_all('caption', recursive=False)
     if not 1 <= month <= 12 or len(captions) != 1:
         raise ValueError('TREASURY_MONTH_INVALID')
-    expected = f'Daily Treasury Par Yield Curve Rates - {months[month-1]} {requested_month[:4]}'
+    expected = f'Daily Treasury Par Yield Curve Rates - {_ENGLISH_MONTHS[month-1]} {requested_month[:4]}'
     if captions[0].get_text(' ', strip=True) != expected:
         raise ValueError('TREASURY_NOMINAL_TABLE_REQUIRED')
     heads = table.select('thead > tr')
@@ -292,14 +339,14 @@ def _textview_rows(rows, header_at, index):
     return body, simple
 
 
-def parse_treasury_textview_2y(html_text, target_date, month, now=None):
+def parse_treasury_textview_2y(html_text, target_date, month, now=_CURRENT):
     """Anchor on the official nominal par-CMT table's exact 2 Yr column.
 
     This is a second representation of Treasury's daily yield-curve data, not a
     different bond, maturity, or estimator. HTML structure/identity drift fails
     closed. The page's update date is not an observation publication timestamp.
     """
-    today, target = _treasury_bounds(target_date, now)
+    today, target = _bounds(target_date, now, "USD")
     requested_month = str(month)
     if not re.fullmatch(r'\d{6}', requested_month):
         raise ValueError('TREASURY_MONTH_INVALID')
@@ -339,7 +386,7 @@ def parse_treasury_textview_2y(html_text, target_date, month, now=None):
         observed = datetime.strptime(raw_date, '%m/%d/%Y').date()
         if observed > today or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
-        if not _possible_treasury_day(observed):
+        if not possible_yield_day("USD", observed):
             raise ValueError('TREASURY_NONTRADING_DAY')
         if observed.strftime('%Y%m') != requested_month:
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
@@ -369,7 +416,7 @@ def _treasury_transport_failure(exc):
 
 def _fetch_treasury_textview_2y(target, month, client, now, timeout):
     params = {'type': 'daily_treasury_yield_curve', 'field_tdr_date_value_month': month.strftime('%Y%m')}
-    response = client.get(TREASURY_TEXTVIEW_URL, params=params, timeout=timeout, allow_redirects=False)
+    response = timed_rate_request(client, TREASURY_TEXTVIEW_URL, params=params, timeout=timeout, allow_redirects=False)
     validate_yield_response(response, TREASURY_TEXTVIEW_URL, params)
     return parse_treasury_textview_2y(response.text, target, month.strftime('%Y%m'), now=now)
 
@@ -391,7 +438,7 @@ def _xml_curve(properties, ns):
     return fields
 
 
-def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
+def parse_treasury_2y(xml_text, target_date, now=_CURRENT, *, requested_month=None):
     """Direct nominal Treasury CMT, the underlying definition of FRED DGS2.
 
     FRED DGS2 links H.15 note 9 and Treasury methodology; H.15 note 9 identifies
@@ -400,6 +447,7 @@ def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
     https://www.federalreserve.gov/releases/h15/ (nominal CMT footnote 9).
     Feed updated is NOT an observation publication time and is never used as one.
     """
+    today, target = _bounds(target_date, now, "USD")
     import xml.etree.ElementTree as ET
     if '<!DOCTYPE' in xml_text.upper() or '<!ENTITY' in xml_text.upper():
         raise ValueError('TREASURY_UNSAFE_XML')
@@ -410,7 +458,6 @@ def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
         raise ValueError('TREASURY_NOMINAL_FEED_REQUIRED')
     if root.findall('a:link[@rel="next"]', ns):
         raise ValueError('TREASURY_INCOMPLETE_PAGINATED_FEED')
-    today, target = _treasury_bounds(target_date, now)
     observations = {}
     curve_rows = {}
     for entry in root.findall('a:entry', ns):
@@ -435,7 +482,7 @@ def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
         observed = date.fromisoformat(stamp.text[:10])
         if observed > today or observed in observations:
             raise ValueError('TREASURY_FUTURE_OR_DUPLICATE_DATE')
-        if not _possible_treasury_day(observed):
+        if not possible_yield_day("USD", observed):
             raise ValueError('TREASURY_NONTRADING_DAY')
         if requested_month is not None and observed.strftime('%Y%m') != requested_month:
             raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
@@ -454,18 +501,19 @@ def parse_treasury_2y(xml_text, target_date, now=None, *, requested_month=None):
             'published_at': None, **_xml_curve(curve_rows[observed], ns)}
 
 
-def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):
+def fetch_treasury_2y(target_date, client=None, now=_CURRENT, timeout=20):
     """Use Treasury XML; try its official TextView only on transport failure.
 
     At month boundaries weekends/holidays may precede the first observation.
     Invalid or null XML observations raise, never trigger HTML or older-month
     fallback. A TextView schema/value conflict also raises and fails closed.
     """
-    today, target = _treasury_bounds(target_date, now)
-    # Before the first possible trading day, the new file may not exist.
-    # Choose the period up front. A 404 is still terminal for either period.
+    from datetime import timedelta
+    today, target = _bounds(target_date, now, "USD")
+    # Before the first possible close, a new monthly file may not exist yet.
+    # Select the month before making any request. A 404 is still terminal.
     latest = target
-    while not _possible_treasury_day(latest):
+    while not possible_yield_day("USD", latest):
         if latest == date.min:
             return None
         latest -= timedelta(days=1)
@@ -475,7 +523,7 @@ def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):
     for attempt in range(2):
         try:
             params = {'data': 'daily_treasury_yield_curve', 'field_tdr_date_value_month': month.strftime('%Y%m')}
-            response = transport.get(TREASURY_XML_URL, params=params, timeout=timeout, allow_redirects=False)
+            response = timed_rate_request(transport, TREASURY_XML_URL, params=params, timeout=timeout, allow_redirects=False)
             validate_yield_response(response, TREASURY_XML_URL, params)
         except requests.RequestException as exc:
             if not _treasury_transport_failure(exc):
@@ -487,12 +535,13 @@ def fetch_treasury_2y(target_date, client=None, now=None, timeout=20):
         if result is not None:
             if result['observation_date'][:7] != month.strftime('%Y-%m'):
                 raise ValueError('TREASURY_WRONG_REQUESTED_MONTH')
+            # A partial previous month cannot establish the latest close.
             if before_first_session and result['observation_date'] != latest.isoformat():
                 return None
             return result
         if before_first_session or attempt or target.day > 5 or month == date.min:
             # Only a validated empty current month in the first five days
-            # permits a second period. Never step back two months.
+            # permits a second month. Never step back two months.
             return None
         month = (month - timedelta(days=1)).replace(day=1)
     return None

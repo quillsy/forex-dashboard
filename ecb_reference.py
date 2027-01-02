@@ -26,6 +26,19 @@ _FIXED = {'FREQ': 'D', 'CURRENCY_DENOM': 'EUR', 'EXR_TYPE': 'SP00', 'EXR_SUFFIX'
 _REQUIRED = set(_FIXED) | {'KEY', 'CURRENCY', 'TIME_PERIOD', 'OBS_VALUE', 'UNIT', 'DECIMALS'}
 
 
+def _reference_instant(value):
+    """Use one unambiguous UTC timeline for cutoffs and elapsed times."""
+    from research_clock import instant
+    utc = instant(value)
+    if utc.year < 2002:
+        raise ValueError('Invalid ECB reference time')
+    try:
+        utc.astimezone(ZoneInfo('Europe/Berlin'))
+    except OverflowError:
+        raise ValueError('Invalid ECB reference time') from None
+    return utc
+
+
 def _reference_day(instant):
     """16:00 Frankfurt time is a conservative display cutoff, not proof of release."""
     local = instant.astimezone(ZoneInfo('Europe/Berlin'))
@@ -47,12 +60,10 @@ def parse_reference_csv(content: bytes, *, retrieved_at: datetime, now: datetime
     """
     if not isinstance(content, bytes) or len(content) > 65_536 or b'\x00' in content:
         raise ValueError('Invalid ECB reference payload')
-    if any(not isinstance(ts, datetime) or ts.utcoffset() is None or ts.year < 2002
-           for ts in (retrieved_at, now)):
-        raise ValueError('Invalid ECB reference time')
-    retrieved = retrieved_at.astimezone(timezone.utc)
+    retrieved = _reference_instant(retrieved_at)
+    now = _reference_instant(now)
     period = _reference_day(now)
-    if retrieved > now.astimezone(timezone.utc) or _reference_day(retrieved) != period:
+    if retrieved > now or _reference_day(retrieved) != period:
         raise ValueError('ECB retrieval outside current reference window')
 
     rates = {}

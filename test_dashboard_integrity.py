@@ -300,7 +300,7 @@ class OfficialDenialTests(unittest.TestCase):
         import live_data as live
         self.row = live.build_record("Arbeitsmarkt", 0.0, dict(value=4.0, date="2026-09-30",
             source="BFS (Swiss Labour Force Survey, ILO)", series_id="BFS:ts-x-03.03.01.03b:P:SA:Q",
-            frequency="quarterly"), "FRESH", "2026-12-12T00:01:00+00:00")
+            frequency="quarterly", checked_at="2026-12-12T00:01:00Z"), "FRESH", "2026-12-12T00:01:00+00:00")
         self.row.update(last_attempt_at=self.attempt, last_error="SOURCE_UNAVAILABLE")
         self.batch["currencies"]["CHF"] = {"Arbeitsmarkt":self.row}
         self.status["providers"]["opendata.swiss"] = dict(requests_this_run=1, status="NETWORK_ERROR",
@@ -719,6 +719,49 @@ class GermanCurveTests(unittest.TestCase):
                 "category,ZRWR,\nunit,PROZENT,\nunit multiplier,One,\nlast update,2026-12-16 13:15:00,\n"
                 "2026-12-16,-0.01,\n").encode()
 
+    def isolated_reservation(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        case = TemporaryDirectory()
+        self.addCleanup(case.cleanup)
+        folder = Path(case.name)
+        with patch.object(self.c, "DATA", folder):
+            self.c.save(folder / self.c.FILE, self.old)
+            self.c.save(folder / self.c.ATTEMPT, {"date": self.old["date"], "started_at": self.old["retrieved_at"]})
+            with patch.object(self.c, "_eligible_day", return_value=self.day):
+                self.assertTrue(self.c.reserve(self.now))
+        return patch.object(self.c, "DATA", folder)
+
+    def test_copied_curve_reservation_cannot_start_a_request(self):
+        from pathlib import Path
+        from shutil import copyfile
+        from tempfile import TemporaryDirectory
+        c = self.c
+        with patch.object(c, "_eligible_day", return_value=self.day), TemporaryDirectory() as d:
+            self.assertTrue(c.reserve(self.now))
+            for name in (c.ATTEMPT, c.FILE):
+                copyfile(c.DATA / name, Path(d) / name)
+            with patch.object(c, "DATA", Path(d)):
+                self.assertFalse(c.reserve(self.now))
+                fetch = Mock()
+                with self.assertRaises(ValueError):
+                    c.refresh(self.now, fetch, clock=lambda: self.now)
+                fetch.assert_not_called()
+
+    def test_attempt_cannot_restart_after_interrupted_second_leg(self):
+        c = self.c
+        with patch.object(c, "_eligible_day", return_value=self.day):
+            self.assertTrue(c.reserve(self.now))
+            fetch = Mock(side_effect=[self.sample(5), TimeoutError()])
+            with self.assertRaises(TimeoutError):
+                c.refresh(self.now, fetch, clock=lambda: self.now)
+            self.assertEqual(fetch.call_count, 2)
+            retry = Mock()
+            with self.assertRaises(ValueError):
+                c.refresh(self.now, retry, clock=lambda: self.now)
+            retry.assert_not_called()
+            self.assertEqual(c.read(c.DATA / c.FILE), self.old)
+
     def test_calendar_and_verified_anchor(self):
         from datetime import timedelta
         from unittest.mock import patch
@@ -768,7 +811,7 @@ class GermanCurveTests(unittest.TestCase):
         finish = self.now + timedelta(seconds=40)
         with patch.object(c, "_eligible_day", return_value=self.day):
             self.assertTrue(c.reserve(self.now))
-            clock = Mock(side_effect=[self.now + timedelta(seconds=20), finish])
+            clock = Mock(side_effect=[self.now, self.now + timedelta(seconds=20), finish, finish])
             c.refresh(self.now, fetch, clock=clock)
             self.assertFalse(c.rates_for(self.day, finish - timedelta(microseconds=1)))
             self.assertEqual(c.rates_for(self.day, finish), {5: -0.01, 10: -0.01})
@@ -780,13 +823,13 @@ class GermanCurveTests(unittest.TestCase):
         c = self.c
         with patch.object(c, "_eligible_day", return_value=self.day):
             self.assertTrue(c.reserve(self.now))
-            for elapsed in ((900,), (-1,), (2, 1), (3, 900)):
-                with self.subTest(elapsed=elapsed):
+            for elapsed in ((900,), (-1,), (0, 900), (0, -1), (0, 2, 1), (0, 3, 900), (0, 2, 2, 1), (0, 3, 3, 900)):
+                with self.subTest(elapsed=elapsed), self.isolated_reservation():
                     fetch = Mock(side_effect=[self.sample(5), self.sample(10)])
                     clock = Mock(side_effect=[self.now + timedelta(seconds=x) for x in elapsed])
                     with self.assertRaises(ValueError):
                         c.refresh(self.now, fetch, clock=clock)
-                    self.assertEqual(fetch.call_count, len(elapsed))
+                    self.assertEqual(fetch.call_count, len(elapsed) // 2)
                     self.assertEqual(c.read(c.DATA / c.FILE), self.old)
                     self.assertFalse(c.reserve(self.now))
 
@@ -794,7 +837,7 @@ class GermanCurveTests(unittest.TestCase):
         c = self.c
         with patch.object(c, "_eligible_day", return_value=self.day):
             self.assertTrue(c.reserve(self.now))
-        with patch.object(c, "_eligible_day", side_effect=[self.day, None]):
+        with self.isolated_reservation(), patch.object(c, "_eligible_day", side_effect=[self.day, self.day, None]):
             fetch = Mock(return_value=self.sample(5))
             with self.assertRaises(ValueError):
                 c.refresh(self.now, fetch, clock=lambda: self.now)

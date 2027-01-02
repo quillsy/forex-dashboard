@@ -38,11 +38,15 @@ GDP_2026_Q3_END = "2026-09-30"
 CPI_URL = "https://www.ons.gov.uk/economy/inflationandpriceindices/timeseries/d7g7/mm23/data"
 
 
+_SYSTEM_CLOCK = object()
+
+
 def _now(now):
-    now = now or datetime.now(timezone.utc)
-    if now.tzinfo is None:
+    from live_data import _check_instant
+    checked = _check_instant(datetime.now(timezone.utc) if now is _SYSTEM_CLOCK else now)
+    if checked is None:
         raise ValueError("UTC_CHECK_TIME_REQUIRED")
-    return now.astimezone(timezone.utc)
+    return checked
 
 
 def _ons_day(value, error):
@@ -82,7 +86,7 @@ def _ons_future_vintage(reference, vintage, now, *, factor, dataset=None):
             raise ValueError("ONS_FUTURE_RELEASE")
 
 
-def ons_live_release_metadata(factor, observation, *, now=None, checked_at=None):
+def ons_live_release_metadata(factor, observation, *, now=_SYSTEM_CLOCK, checked_at=None):
     """Qualify a live ONS observation against known release-family deadlines.
 
     A scheduled release may remove eligibility; it cannot manufacture a new
@@ -172,7 +176,7 @@ def ons_live_release_metadata(factor, observation, *, now=None, checked_at=None)
             "needs_hourly_check": True}
 
 
-def parse_ons_gdp(payload, dataset, *, now=None):
+def parse_ons_gdp(payload, dataset, *, now=_SYSTEM_CLOCK):
     """Return latest IHYR observation or None; invalid metadata raises ValueError."""
     checked = _now(now)
     if dataset not in ("PN2", "QNA") or not isinstance(payload, dict):
@@ -235,7 +239,7 @@ def parse_ons_gdp(payload, dataset, *, now=None):
     return result
 
 
-def fetch_ons_gdp(*, now=None, session=None):
+def fetch_ons_gdp(*, now=_SYSTEM_CLOCK, session=None):
     """Check both ONS publication families; fail closed if either check fails.
 
     A stale family cannot prove latest availability while the other is down.
@@ -309,12 +313,22 @@ LABOUR_URL = "https://www.ons.gov.uk/employmentandlabourmarket/peoplenotinwork/u
 # The official iCalendar gives 06:00 UTC, matching 07:00 Europe/London.
 LABOUR_2026_OCTOBER_DUE = datetime(2026, 10, 20, 6, tzinfo=timezone.utc)
 LABOUR_2026_OCTOBER_DATE = "2026-10-20"
+# ONS Labour market statistics time series, MGSX/LMS. Confirmed 07:00
+# London releases and their rolling periods. April is already on BST.
+# Keep the schedule finite. A release slot never proves receipt of a value.
+_LMS_RELEASES = (
+    (LABOUR_2026_DECEMBER_DUE, "2026-08-01/2026-10-31"),
+    (datetime(2027, 1, 19, 7, tzinfo=timezone.utc), "2026-09-01/2026-11-30"),
+    (datetime(2027, 2, 16, 7, tzinfo=timezone.utc), "2026-10-01/2026-12-31"),
+    (datetime(2027, 3, 16, 7, tzinfo=timezone.utc), "2026-11-01/2027-01-31"),
+    (datetime(2027, 4, 20, 6, tzinfo=timezone.utc), "2026-12-01/2027-02-28"),
+)
 MONTHS = {name: pos for pos, name in enumerate(('JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'), 1)}
 
 CPI_TITLE = 'CPI ANNUAL RATE 00: ALL ITEMS 2015=100'
 
 
-def validate_ons_cpi(payload, *, now=None):
+def validate_ons_cpi(payload, *, now=_SYSTEM_CLOCK):
     """Validate D7G7/MM23 annual headline CPI before the existing PIT loader.
 
     The title names the index base, but D7G7 itself is a 12-month percentage
@@ -390,19 +404,44 @@ def validate_ons_cpi(payload, *, now=None):
     return rows
 
 
-def ons_labour_december_due(vintage_day, checked, now):
-    """LMS can revise the same rolling period. Check vintage and retrieval separately."""
-    if now >= LABOUR_2026_DECEMBER_DUE:
-        if not vintage_day or vintage_day < LABOUR_2026_DECEMBER_DUE.date() or checked < LABOUR_2026_DECEMBER_DUE:
-            raise ValueError("ONS_RELEASE_DUE")
-    elif vintage_day and vintage_day >= LABOUR_2026_DECEMBER_DUE.date():
+def ons_labour_december_due(vintage_day, checked, now, observation=None):
+    """Validate the LMS issue and return the next confirmed slot from December onward."""
+    if vintage_day and vintage_day > checked.astimezone(ZoneInfo("Europe/London")).date():
         raise ValueError("ONS_FUTURE_RELEASE")
-    elif vintage_day and vintage_day.isoformat() >= "2026-11-17":
-        return LABOUR_2026_DECEMBER_DUE
-    return None
+    if now < LABOUR_2026_DECEMBER_DUE and (not vintage_day or vintage_day.isoformat() < "2026-11-17"):
+        return None
+    active = due = None
+    for scheduled, window in _LMS_RELEASES:
+        if now < scheduled:
+            if vintage_day and vintage_day >= scheduled.date():
+                raise ValueError("ONS_FUTURE_RELEASE")
+            due = scheduled
+            break
+        if not vintage_day or vintage_day < scheduled.date() or checked < scheduled:
+            raise ValueError("ONS_RELEASE_DUE")
+        active = window
+    if observation is not None and active is not None:
+        start, end = active.split("/")
+        if due is None and vintage_day > _LMS_RELEASES[-1][0].date():
+            # A later, actually observed LMS issue may advance the window.
+            # Retain the last confirmed minimum and leave its successor open.
+            day = _ons_day(observation.get("date"), "ONS_ROLLING_PERIOD_MISMATCH")
+            if (day > vintage_day or day.isoformat() < end
+                    or day.day != calendar.monthrange(day.year, day.month)[1]):
+                raise ValueError("ONS_ROLLING_PERIOD_MISMATCH")
+            year, month = divmod(day.year * 12 + day.month - 3, 12)
+            start, end = datetime(year, month + 1, 1).date().isoformat(), day.isoformat()
+        if (observation.get("reference_period") != f"{start}/{end}" or observation.get("date") != end
+                or observation.get("reference_start") not in (None, start)
+                or observation.get("reference_end") not in (None, end)
+                or observation.get("frequency") != "rolling_three_month_monthly_release"
+                or observation.get("seasonal_adjustment") != "SA"
+                or observation.get("unit") != "percent labour force age 16+"):
+            raise ValueError("ONS_ROLLING_PERIOD_MISMATCH")
+    return due
 
 
-def parse_ons_labour(payload, *, now=None):
+def parse_ons_labour(payload, *, now=_SYSTEM_CLOCK):
     """MGSX rolling three-month unemployment, labelled by actual period ends."""
     checked = _now(now)
     meta = payload.get('description', {})
@@ -467,13 +506,13 @@ def parse_ons_labour(payload, *, now=None):
         if checked >= LABOUR_2026_OCTOBER_DUE:
             result['_validation'] = 'UNVERIFIED'
             result['_reason'] = 'ONS-Arbeitsmarkt-Veröffentlichung fällig; aktueller LMS-Stand nicht bestätigt'
-    due = ons_labour_december_due(release_day, checked, checked)
+    due = ons_labour_december_due(release_day, checked, checked, result)
     if due:
         result.update(next_due_at=due.isoformat(), next_due_precision='official_scheduled_time')
     return result
 
 
-def fetch_ons_labour(*, now=None, session=None):
+def fetch_ons_labour(*, now=_SYSTEM_CLOCK, session=None):
     checked = _now(now)
     response = (session or requests).get(LABOUR_URL, timeout=20)
     response.raise_for_status()

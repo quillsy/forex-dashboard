@@ -1,5 +1,5 @@
 """Read-only views of archived public CORE scores and actual forward observations."""
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from live_data import CURRENCIES, FACTORS, MODEL
@@ -22,11 +22,56 @@ def _date(day):
     return date.fromisoformat(day).strftime("%d.%m.%Y")
 
 
+def archived_inflation_time(record):
+    """Format only the separate check added by the verified archive projection."""
+    if not isinstance(record, dict) or record.get("currency") not in ("GBP", "CAD"):
+        return None
+    from live_data import _strict_stamp
+    stamp = _strict_stamp(record.get("archived_inflation_check"))
+    if stamp is None:
+        return None
+    for field in ("missing_factors", "hourly_without_timestamp"):
+        if not isinstance(record.get(field), list) or "Inflation" in record[field]:
+            return None
+    completed = _strict_stamp(record.get("collector_completed_at"))
+    checked = _strict_stamp(record.get("eligibility_checked_at"))
+    if (completed and checked and stamp <= completed <= checked
+            and checked - stamp < timedelta(hours=1)):
+        return stamp
+    return None
+
+
 def _points(value):
     if value is None:
         return "N/A"
     text = f"{value:+.2g}" if 0 < abs(value) < 0.005 else f"{value:+.2f}"
     return text.replace(".", ",")
+
+
+def pair_history_gap(currencies):
+    """Explain a missing pair history from the validated currency projection only."""
+    if not currencies:
+        return "Für den Paarvergleich fehlen geprüfte Währungsstände im Archiv."
+    by_batch = {}
+    common = set(FACTORS)
+    for _, record in currencies:
+        missing = record["missing_factors"]
+        common.intersection_update(missing)
+        if record["data_quality"] == 100 and not missing and record["core_score"] is not None:
+            batch = (record["date"], record["collector_completed_at"])
+            by_batch.setdefault(batch, set()).add(record["currency"])
+    if any(len(codes) >= 2 for codes in by_batch.values()):
+        return ("Es gibt vollständig belegte Währungen aus demselben Lauf. Für ein auswertbares Paar "
+                "müssen auch die gewählte Kombination, der Einstiegskurs und der gespeicherte "
+                "Signalstand zusammenpassen.")
+    note = ("In den geprüften Archivdaten erreichten nie zwei Währungen im selben Lauf "
+            "die erforderlichen 100 % CORE-Abdeckung.")
+    if common:
+        labels = ", ".join("BIP" if name == "GDP" else name for name in FACTORS if name in common)
+        verb = "fehlte" if len(common) == 1 else "fehlten"
+        coverage = f"in allen {len(currencies)} Währungsständen" if len(currencies) != 1 else "im einzigen Währungsstand"
+        note += f" {labels} {verb} {coverage}."
+    return note
 
 
 def _comparison(current, previous):
@@ -77,17 +122,21 @@ def render_history_comparison(ui, base, quote):
         prior = records.get(prior_day)
         change, reason = _comparison(current, prior)
         delta = None if change is None else f"{_points(change)} Punkte"
-        col.metric(f"{code} · CORE", _points(current["core_score"]), delta=delta, delta_color="off")
+        col.metric(f"{code} · Archiv am {_date(day)}", _points(current["core_score"]),
+                   delta=delta, delta_color="off")
         missing = ", ".join(current["missing_factors"]) or "keine"
         col.caption(f"Abdeckung {current['data_quality']:g} % · Fehlend {missing}")
+        if current["core_score"] is None and current["data_quality"] < 50:
+            col.caption("Am gewählten Stichtag lag die Abdeckung unter 50 %. "
+                        "Spätere Bestätigungen ändern den damaligen Stand nicht.")
         for dated in (current, prior):
             if dated and dated.get("provisional_factors"):
                 col.caption(f"{_date(dated['date'])} · Amtlich vorläufig · "
                             + ", ".join(dated["provisional_factors"]))
-            if dated and dated.get("archived_inflation_check"):
-                stamp = dated["archived_inflation_check"]
+            stamp = archived_inflation_time(dated)
+            if stamp is not None:
                 col.caption(f"{_date(dated['date'])} · Inflationsprüfung aus dem Sammellauf "
-                            f"vom {_date(stamp[:10])} um {stamp[11:19]} UTC.")
+                            f"vom {stamp:%d.%m.%Y} um {stamp.time().isoformat()} UTC.")
             if dated and dated["hourly_without_timestamp"]:
                 col.caption(f"{_date(dated['date'])} · Einzelne Prüfzeit fehlt für "
                             + ", ".join(dated["hourly_without_timestamp"]) + ".")

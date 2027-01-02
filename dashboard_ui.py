@@ -1,5 +1,7 @@
 """Presentation for the existing verified collector data. No data acquisition."""
 from html import escape
+from math import isfinite
+from numbers import Real
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
@@ -9,6 +11,51 @@ CURRENCY_NAMES = {
     'CAD': 'Kanadischer Dollar', 'AUD': 'Australischer Dollar',
     'NZD': 'Neuseeland-Dollar',
 }
+
+
+def format_policy_rate(rate):
+    """Keep conventional hundredths and preserve any smaller published step."""
+    if isinstance(rate, bool) or not isinstance(rate, Real):
+        return "N/A"
+    try:
+        value = float(rate)
+    except (OverflowError, ValueError, TypeError):
+        return "N/A"
+    if not isfinite(value):
+        return "N/A"
+    if value == 0:
+        return "0.00%"
+    text = f"{value:.2f}"
+    return (text if float(text) == value else str(value)) + "%"
+
+
+def policy_indicator(view, definition, combined_rate, combined_score):
+    """Keep the central bank's effective date independent of the bond observation."""
+    from datetime import date
+    rate = view.get("rate")
+    shown = format_policy_rate(rate)
+    day = view.get("rate_effective_date")
+    if shown != "N/A":
+        try:
+            if date.fromisoformat(day).isoformat() != day:
+                raise ValueError
+        except (ValueError, TypeError):
+            shown = "N/A"
+    result = {
+        "Wert": shown,
+        "Quelle": definition["central_bank"],
+        "Bezugsdatum": f"Gültig ab {day}" if shown != "N/A" else "—",
+        "Modell-Score": "Kein Einzel-Score",
+        "Status": view["live_status"],
+    }
+    if shown == "N/A":
+        if rate is not None:
+            result["Status"] = "Gültigkeitsdatum des Leitzinses nicht bestätigt."
+    elif (format_policy_rate(combined_rate) != shown or combined_score in (None, "N/A", "—")):
+        result["Status"] += " Geldpolitik noch gesperrt."
+    else:
+        result["Modell-Score"] = f"{combined_score} (mit 2J-Rendite)"
+    return result
 
 
 def plain_text(value):
@@ -144,7 +191,33 @@ def table_csv(data):
     return frame.to_csv(index=False, header=headers).encode('utf-8-sig')
 
 
-def render_csv(ui, data, *, key, defer_download=False):
+def render_csv(ui, data, *, key, defer_download=False, cot_rows=None, ppi_view=None, policy_currency=None):
+    from fx_csv_transfer import CORE_TABLES, core_guard, render
+    from ppi_export import TABLES as PPI_TABLES, View as PriceView
+    if key in PPI_TABLES:
+        if not isinstance(ppi_view, PriceView) or not ppi_view.matches(key, data):
+            ui.warning("PPI-Export nicht bestätigt. Bitte Ansicht aktualisieren.")
+        elif not render(ui, key, ppi_view.build, ppi_view.guard):
+            ui.warning("Für den PPI-Export ist eine geschützte Sitzung erforderlich.")
+        return
+    from cot_export import TABLES, prepare
+    if key in TABLES:
+        try:
+            build, guard = prepare(data, cot_rows, defer_download)
+        except (ValueError, TypeError, KeyError, OverflowError, AttributeError):
+            ui.warning("COT-Export nicht bestätigt. Bitte Ansicht aktualisieren.")
+            return
+        if not render(ui, key, build, guard):
+            ui.warning("Für den COT-Export ist eine geschützte Sitzung erforderlich.")
+        return
+    if key in ('fx_table_policy', 'fx_table_source_details', 'fx_table_raw_core'):
+        import fx_csv_transfer
+        if not hasattr(fx_csv_transfer, "bind_policy") or not render(
+                ui, key, lambda: table_csv(data), core_guard(key, policy_currency=policy_currency)):
+            ui.warning("Für den Leitzinsexport ist eine geschützte Sitzung erforderlich.")
+        return
+    if key in CORE_TABLES and render(ui, key, lambda: table_csv(data), core_guard(key)):
+        return
     payload = (lambda: table_csv(data)) if defer_download else table_csv(data)
     ui.download_button('Alle Daten als CSV', data=payload, file_name=key + '.csv',
                        mime='text/csv', key=key + '_csv', on_click='ignore')
@@ -156,6 +229,16 @@ def _record_markup(shown, columns, displayed, aliases, title):
     def field(index, value, tag):
         return ('<' + tag + ' data-field="' + escape(str(columns[index]), quote=True) + '">'
                 + _table_cell(value, columns[index]) + '</' + tag + '>')
+    # Optional attributes have no meaning for many of the 40 factor rows.
+    # Keep every original field in the row detail and CSV, including real zeroes.
+    def show_fact(index, row):
+        if title == 'Renditen & Laufzeiten':
+            return _table_text(row[index]) not in ('N/A', '—')
+        if title == 'Datenstatus und Quellen' and columns[index] in (
+                '5Y (%)', '10Y (%)', 'Leitzins (%)', 'Leitzins erfolgreich geprüft', 'Leitzinsstatus',
+                'Amtlicher Veröffentlichungsbeleg', 'Prüfbasis', 'Datensatz', 'Quellenlink'):
+            return _table_text(row[index]) not in ('N/A', '—')
+        return True
     for row in shown.itertuples(index=False, name=None):
         heading = field(displayed[0], row[displayed[0]], 'h4') if displayed else ''
         primary = ''
@@ -165,7 +248,7 @@ def _record_markup(shown, columns, displayed, aliases, title):
                        + '</span>' + field(index, row[index], 'strong') + '</div>')
         facts = ''.join('<div><dt>' + escape(aliases.get(str(columns[index]), str(columns[index]))) + '</dt>'
                         + field(index, row[index], 'dd') + '</div>' for index in displayed[2:]
-                        if title != 'Renditen & Laufzeiten' or str(row[index]) not in ('N/A', '—'))
+                        if show_fact(index, row))
         records.append('<article class="fx-record"><header>' + heading + primary + '</header>'
                        + ('<dl class="fx-record-facts">' + facts + '</dl>' if facts else '') + '</article>')
     return ('<section class="fx-record-list" aria-label="' + escape(title, quote=True) + '">'
@@ -176,6 +259,13 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
     """Responsive read-only records, with complete original details and exports."""
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
+    from cot_export import TABLES, View
+    from ppi_export import TABLES as PPI_TABLES, View as PriceView
+    if key in TABLES:
+        rows = options.get("cot_rows")
+        if not isinstance(rows, View) or not rows.visible(defer_download):
+            ui.warning("COT-Sitzung geändert. Bitte Ansicht aktualisieren.")
+            return
     if layout != "records":
         raise ValueError("Invalid presentation layout")
     columns = list(frame.columns)
@@ -196,7 +286,23 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
                              format_func=lambda i: 'Originale Reihenfolge' if i == -1 else aliases.get(str(columns[i]), str(columns[i])) + f' · Spalte {i + 1}',
                              key=key + '_sort')
         descending = ui.checkbox('Absteigend · ' + title, value=False, key=key + '_descending')
-        render_csv(ui, data, key=key, defer_download=defer_download)
+        if key in TABLES:
+            render_csv(ui, frame, key=key, defer_download=defer_download, cot_rows=rows)
+            if not rows.visible(defer_download):
+                ui.warning("COT-Sitzung geändert. Bitte Ansicht aktualisieren.")
+                return
+        elif key in PPI_TABLES or "ppi_view" in options:
+            prices = options.get("ppi_view")
+            if not isinstance(prices, PriceView) or not prices.matches(key, frame) or not prices.visible():
+                ui.warning("PPI-Ausgabe nicht bestätigt. Bitte Ansicht aktualisieren.")
+                return
+            render_csv(ui, frame, key=key, ppi_view=prices)
+            if not prices.visible() or not prices.matches(key, frame):
+                ui.warning(prices.notice)
+                return
+        else:
+            render_csv(ui, data, key=key, defer_download=defer_download,
+                       policy_currency=options.get("policy_currency"))
     query = query if isinstance(query, str) else ''
     order = order if type(order) is int else -1
     view = table_view(frame, query, order, descending is True)
@@ -274,6 +380,138 @@ def render_header(ui, base="USD", quote="EUR"):
                 '</div></div>', unsafe_allow_html=True)
 
 
+def signed_score(value, digits=1, missing="—"):
+    """Keep normal precision unless it would turn an observed change into zero."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return missing
+    try:
+        if not isfinite(value):
+            return missing
+    except (OverflowError, ValueError, TypeError):
+        return missing
+    if value == 0:
+        value = 0.0
+    text = f"{value:+.{digits}f}"
+    if value != 0 and float(text) == 0:
+        from decimal import Decimal
+        # Plain decimal notation keeps the existing CSV and numeric sort rules.
+        return format(Decimal(f"{value:.2g}"), "+f")
+    return text
+
+
+def strength_ranks(rows):
+    """Only compare like factor sets. Keep individual partial scores visible."""
+    ready = [c for c, row in rows.items() if signed_score(row["score"], missing=None) is not None]
+    if len({frozenset(rows[c]["factors"]) for c in ready}) > 1:
+        ready = [c for c in ready if rows[c]["weight"] == 100]
+    if len(ready) < 2:
+        return {}
+    visible = {c: float(signed_score(rows[c]["score"])) for c in ready}
+    ready.sort(key=visible.get, reverse=True)
+    return {c: 1 + sum(visible[k] > visible[c] for k in ready) for c in ready}
+
+
+def strength_table(rows, ranks, at):
+    """Allowlisted display fields shared by the cards and the protected CSV."""
+    from live_data import FACTORS
+    result = []
+    label = signed_score
+    for code in [*ranks, *(c for c in rows if c not in ranks)]:
+        row = rows[code]
+        score, factors = row["score"], row["factors"]
+        missing = ["BIP" if f == "GDP" else f for f in FACTORS if f not in factors]
+        state = ("Unter 50 % Abdeckung" if score is None else
+                 "Vollständig" if not missing else "Teilwert")
+        if "Geldpolitik" in factors:
+            if row.get("policy_retry_failed") is True:
+                state += " · Leitzinsprüfung fehlgeschlagen, Vorwert noch gültig"
+            elif row.get("yield_retry_failed") is True:
+                state += " · Renditeabruf fehlgeschlagen, Vorwert noch gültig"
+        trend = ("—" if score is None else "Stark positiv" if score >= 50 else
+                 "Positiv" if score >= 20 else "Neutral" if score > -20 else
+                 "Negativ" if score > -50 else "Stark negativ")
+        result.append({
+            "Rang": f"#{ranks[code]}" if code in ranks else "—",
+            "Währung": code, "CORE Score": label(score), "CORE-Abdeckung": f'{row["weight"]}%',
+            "Score (nur CORE)": label(score), "Signal / Tendenz": trend,
+            **{f"{f} ({weight}%)": label(factors.get(f)) for f, weight in FACTORS.items()},
+            "Korrektur": "—", "Regime": "Context nicht geprüft", "Datenqualität": state,
+            "Fehlende Faktoren": ", ".join(missing) or "Keine",
+            "2J-Beobachtungstag": row["yield_day"] or "—", "Auswertung (UTC)": at.isoformat(),
+        })
+    return result
+
+
+def render_strength(ui, render_market):
+    from live_data import strength_snapshot
+    import plotly.graph_objects as go
+    import pandas as pd
+    at, rows = strength_snapshot()
+    if not rows:
+        ui.warning("Ungültige Prüfzeit. Die Währungsübersicht und ihr Export sind gesperrt.")
+        return
+    ranks = strength_ranks(rows)
+    full = sum(r["weight"] == 100 for r in rows.values())
+    ready = sum(r["score"] is not None for r in rows.values())
+    ui.caption(f'Gemeinsame Prüfung um {at:%H:%M:%S} UTC am {at:%d.%m.%Y}. '
+               'Ein Einzelwert benötigt mindestens 50 % des CORE-Gewichts. '
+               'Bei unterschiedlichen Faktoren erhalten nur vollständige Werte einen Rang. '
+               'Für Paarsignale müssen beide Währungen vollständig geprüft sein.')
+    retained = [code for code, row in rows.items() if "Geldpolitik" in row["factors"]
+                and (row.get("policy_retry_failed") is True or row.get("yield_retry_failed") is True)]
+    if retained:
+        ui.warning("Erneute Prüfung fehlgeschlagen. Die Einzelwertung verwendet noch gültige "
+                   "Vorwerte für die Geldpolitik von " + ", ".join(retained) + ".")
+    first, second, phase, baseline = ui.columns(4)
+    if ranks:
+        def extreme(largest):
+            position = (min if largest else max)(ranks.values())
+            codes = [c for c in ranks if ranks[c] == position]
+            return f"{codes[0]} ({signed_score(rows[codes[0]]['score'])})" if len(codes) == 1 else "Gleichstand"
+        suffix = "CORE" if full else "Teilwert"
+        first.metric(f"Höchster {suffix}", extreme(True))
+        second.metric(f"Niedrigster {suffix}", extreme(False))
+    else:
+        first.metric("Mit Einzelwert", f"{ready} / {len(rows)}")
+        second.metric("Vollständig geprüft", f"{full} / {len(rows)}")
+    with phase:
+        render_market()
+    baseline.metric("CORE-Gewichte", "35 / 20 / 20 / 20 / 5")
+    if ranks:
+        days = {c: rows[c]["yield_day"] for c in ranks if "Geldpolitik" in rows[c]["factors"]}
+        if len(set(days.values())) > 1:
+            ui.warning("Die Zweijahresrenditen stammen von verschiedenen Tagen. "
+                       + " · ".join(f"{c} {day or 'unbekannt'}" for c, day in days.items()))
+        keys = list(reversed(ranks))
+        values = [rows[c]["score"] for c in keys]
+        title = "CORE-Rangfolge" if full else "Teilwerte mit gleichen Faktoren"
+        texts = [signed_score(v) for v in values]
+        colors = ["#397863" if v >= 20 else "#ab4f4a" if v <= -20 else "#8b6a2f" for v in values]
+        ui.caption("Gleiche Anzeigewerte teilen sich einen Rang. Abdeckung · " + " · ".join(f'{c} {rows[c]["weight"]} %' for c in ranks))
+    else:
+        ui.caption("Die verfügbaren Einzelwerte reichen für eine gemeinsame Rangfolge nicht aus. "
+                   "Die Balken zeigen das geprüfte Gewicht der verfügbaren Faktoren.")
+        keys = list(reversed(rows))
+        values = [rows[c]["weight"] for c in keys]
+        title = "CORE-Abdeckung"
+        texts = [f"{v} %" for v in values]
+        colors = ["#527897"] * len(keys)
+    chart = go.Figure(go.Bar(x=values, y=keys, orientation="h", marker=dict(color=colors),
+                             text=texts, textposition="outside", hovertemplate="%{y} · %{text}<extra></extra>"))
+    chart.update_layout(title=title, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                        yaxis=dict(tickangle=0), xaxis=dict(range=[-110, 110] if ranks else [0, 100]),
+                        height=340, margin=dict(l=46, r=56, t=48, b=35))
+    render_chart(ui, chart, use_container_width=True)
+    ui.subheader("Kennzahlen im Vergleich")
+    ui.caption("Ein Strich kennzeichnet einen fehlenden oder gesperrten Wert. "
+               "Ein fehlender Rang bedeutet, dass die Vergleichsbasis fehlt. "
+               "Beim PMI bleiben die Originalreihen bis zur Freigabe gesperrt. "
+               "Der 2J-Beobachtungstag kann je nach Markt abweichen.")
+    frame = pd.DataFrame(strength_table(rows, ranks, at))
+    render_table(ui, frame, title="Währungsrangliste", key="fx_table_ranking",
+                 layout="records", display_columns=(1, 2, 0, 3, 13, 14, 5, 6, 15, 7, 8, 9, 10))
+
+
 def render_overview(ui, overview, rows, base, quote):
     """Format the caller's already-qualified rows, retaining missing values."""
     available = sum(row['Status'] == 'Verfügbar' for row in rows)
@@ -291,12 +529,15 @@ def render_overview(ui, overview, rows, base, quote):
         for factor, label in columns:
             value = item[label]
             row = next(r for r in rows if r['Währung'] == currency and r['Faktor'] == factor)
-            if value == '—':
-                content = '<span class="fx-unavailable">—</span><small>Gesperrt</small>'
+            if value == '—' or row.get('Status') != 'Verfügbar':
+                from live_data import _overview_gap
+                note = _overview_gap(row) or 'Gesperrt'
+                content = '<span class="fx-unavailable">—</span><small>' + escape(note) + '</small>'
             else:
                 number, _, period = value.partition(' · ')
                 provisional = row['Veröffentlichungsstatus'] == 'Amtlich vorläufig'
-                state = 'fx-provisional' if provisional else 'fx-verified'
+                aging = factor == "Geldpolitik" and row.get("Aktualität") == "AGING"
+                state = 'fx-provisional' if provisional or aging else 'fx-verified'
                 status = 'Amtlich vorläufig' if provisional else 'Geprüft'
                 marker = '<span class="fx-provisional"> vorl.</span>' if provisional else ''
                 if row.get('Letzter Abruf') == 'Fehlgeschlagen; letzter geprüfter Wert':

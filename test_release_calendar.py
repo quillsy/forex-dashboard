@@ -25,6 +25,8 @@ def add(core, code, factor, day, due, link, **metadata):
     source, series, precision, _ = calendar.SERIES[code, factor]
     fields = dict(source=source, series_id=series, date=day, value=0, source_url=link,
                   next_due_at=due, next_due_precision=precision[0])
+    if factor == "GDP" or (factor == "Arbeitsmarkt" and code != "USD") or (factor == "Inflation" and code in ("EUR", "JPY", "AUD", "CHF")):
+        fields["checked_at"] = core["completed_at"]
     fields.update(metadata)
     record = live.build_record(factor, 0, fields, "FRESH", core["completed_at"])
     core["currencies"][code][factor] = record
@@ -46,6 +48,35 @@ def events(core, now=NOW):
 
 
 class CalendarTests(unittest.TestCase):
+    def test_ons_rolling_window_recovers_the_verified_january_deadline_only(self):
+        from official_ons import LABOUR_URL
+        due = datetime(2027, 1, 19, 7, tzinfo=timezone.utc)
+        before = due - timedelta(microseconds=1)
+        data = batch(before)
+        record = add(data, "GBP", "Arbeitsmarkt", "2026-10-31", None, LABOUR_URL,
+                     release_date_known="2026-12-15", next_due_precision=None,
+                     reference_period="2026-08-01/2026-10-31",
+                     frequency="rolling_three_month_monthly_release", seasonal_adjustment="SA",
+                     unit="percent labour force age 16+", needs_hourly_check=True)
+        original = copy.deepcopy(data)
+        self.assertEqual(live._source_due(record, record["observation"]), due)
+        for change in ({"next_due_precision": "unknown"}, {"checked_at": None},
+                       {"next_due_at": "bad"}, {"release_date_known": "2026-12-30T00:00:00Z"}):
+            self.assertIsNone(live._source_due(record, dict(record["observation"], **change)))
+        self.assertIsNone(live._source_due(dict(record, last_error="interrupted"), record["observation"]))
+        self.assertEqual([(e.date, e.clock) for e in events(data, before)], [("2027-01-19", "08:00")])
+        self.assertEqual(data, original)
+        self.assertEqual(events(data, due), [])
+        self.assertFalse(live.eligible(record, due, "Arbeitsmarkt", "GBP")[0])
+        for field, value in (("date", "2026-09-30"), ("reference_period", "2026-07-01/2026-10-31"),
+                             ("reference_period", None), ("source_url", "https://example.invalid/"),
+                             ("checked_at", ""), ("next_due_at", "2027-01-20T07:00:00Z")):
+            changed = copy.deepcopy(data)
+            row = changed["currencies"]["GBP"]["Arbeitsmarkt"]
+            row["observation"][field] = value
+            with self.subTest(field=field):
+                self.assertEqual(events(changed, before), [])
+
     def test_eurostat_days_separate_from_verified_batch(self):
         agenda = calendar.eurostat_agenda
         self.assertEqual([x[0] for x in agenda(NOW)], ["2026-12-17","2027-01-06","2027-01-07"])
