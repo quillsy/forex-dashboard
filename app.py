@@ -6002,6 +6002,9 @@ if not getattr(st, "_mock_mode", False):
             })
         if hasattr(policy_csv, "bind_policy"):
             policy_csv.bind_policy(policy_views, live_data.now_utc(), policy_generation)
+        # The sidebar already has guarded downloads before the 30 s timer below.
+        if hasattr(policy_csv, "start_live_view"):
+            policy_csv.start_live_view()
         render_table(st, pd.DataFrame(table_rows), hide_index=True, title='Verifizierte Leitzinsen', key="fx_table_policy", defer_download=operator_is_authorized(), display_columns=(0, 3, 11))
 
         if st.button('Gemeinsamen Datensatz neu anzeigen'):

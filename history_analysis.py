@@ -11,8 +11,11 @@ def _read(ui, base, quote):
         ui.info("Bitte zwei unterschiedliche Währungen für den Vergleich auswählen.")
         return None
     try:
-        # Same file and revision-aware public projection as the history tab.
-        return load_public_history(Path(__file__).with_name("live_signals.json"))
+        # Older workers can still have the previous reader in memory.
+        import signal_history
+        options = ({"pair": (base, quote)}
+                   if getattr(signal_history, "SUPPORTS_PAIR_HISTORY", False) else {})
+        return load_public_history(Path(__file__).with_name("live_signals.json"), **options)
     except (OSError, ValueError, RecursionError):
         ui.warning("Die Historie konnte nicht sicher gelesen werden. Die Auswertung bleibt gesperrt.")
         return None

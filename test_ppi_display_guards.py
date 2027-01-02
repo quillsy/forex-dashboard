@@ -73,6 +73,46 @@ class PpiDisplayGuards(TestCase):
                     self.assertEqual(ui.markdown.called, change == "current")
                     self.assertEqual(ui.warning.called, change != "current")
 
+    def test_receipt_must_survive_formatting_and_detail_selection(self):
+        for key, currency in TABLES.items():
+            for step in ("list", "detail"):
+                for event in ("expire", "rollback", "replace", "current"):
+                    with self.subTest(key=key, step=step, event=event):
+                        _, now, path = self.prepare(currency)
+                        view = View(currency, path, now)
+                        ui = MagicMock()
+                        ui.text_input.return_value = ""
+                        original = dashboard_ui._record_markup
+
+                        def change():
+                            if event == "replace":
+                                updated = path.with_suffix(".updated")
+                                updated.write_bytes(path.read_bytes())
+                                updated.replace(path)
+                            elif event == "expire":
+                                clock.return_value = view.due
+                            elif event == "rollback":
+                                clock.return_value = now - timedelta(microseconds=1)
+
+                        def markup(*args):
+                            text = original(*args)
+                            if step == "list":
+                                change()
+                            return text
+
+                        def select(label, options, **kwargs):
+                            if step == "detail" and "_details_" in kwargs["key"]:
+                                change()
+                            return options[0]
+
+                        ui.selectbox.side_effect = select
+                        with patch("live_data.now_utc", return_value=now) as clock, \
+                                patch.object(dashboard_ui, "render_csv"), \
+                                patch.object(dashboard_ui, "_record_markup", markup):
+                            dashboard_ui.render_table(ui, view.rows, key=key, ppi_view=view)
+                        self.assertEqual(ui.markdown.call_count, 2 if event == "current" else int(step == "detail"))
+                        self.assertEqual(ui.warning.called, event != "current")
+
     def test_unbound_or_mismatched_table_cannot_offer_prices(self):
         for key, currency in TABLES.items():
             _, now, path = self.prepare(currency)

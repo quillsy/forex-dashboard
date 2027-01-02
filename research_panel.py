@@ -135,6 +135,9 @@ def load_research_artifact(artifact_path, *, now=SYSTEM_CLOCK):
         raise ContextGap('Missing BIS observation', 'Für den NZD-Leitzins fehlt der gespeicherte BIS-Datenstand.')
     result = validate_research_artifact(data, now=checked)
     check_display_receipt(artifact_path, 'bis_nz_policy', data, checked)
+    if now is SYSTEM_CLOCK:
+        finished = finished_read(checked, datetime.now(timezone.utc))
+        result = validate_research_artifact(data, now=finished)
     return result
 
 

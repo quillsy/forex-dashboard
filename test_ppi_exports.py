@@ -156,3 +156,66 @@ class PriceDownloads(TestCase):
             render.assert_called_once()
             self.assertEqual(render.call_args.args[1], key)
             self.path.unlink()
+
+    def with_receipt(self, key):
+        from ppi_export import ATTEMPTS
+        legacy = self.issue(key)
+        self.assertIsNone(legacy.received)
+        self.assertIn("nicht belegt", legacy.timing_note())
+        currency = TABLES[key]
+        start = legacy.interval[1].astimezone(timezone.utc) + timedelta(minutes=15)
+        stamps = [(start + timedelta(seconds=i)).isoformat() for i in range(1, 4 if currency == "CHF" else 3)]
+        self.now = start + timedelta(seconds=12)
+        proof = dict(currency=currency, period=self.snapshot["period"], reserved_at=start.isoformat(),
+                     responses_at=stamps, checked_at=self.now.isoformat())
+        self.snapshot.update(retrieved_at=proof["checked_at"], receipt=proof)
+        self.path.write_text(json.dumps(self.snapshot))
+        ledger = self.data / ATTEMPTS
+        ledger.write_text(json.dumps({currency: dict(period=proof["period"], started_at=proof["reserved_at"])}))
+        return View(currency, self.path, self.now), proof, ledger
+
+    def test_receipt_export_and_window_are_bound_to_this_issue(self):
+        for key in TABLES:
+            view, proof, ledger = self.with_receipt(key)
+            self.assertTrue(view.visible())
+            self.assertIn("Frühester Abruf", view.schedule_text())
+            self.assertIn("15 Minuten", view.schedule_text())
+            self.assertNotIn("nicht belegt", view.timing_note())
+            self.tx = Transfer(view.build, lambda: self.now, view.guard, key=key)
+            self.offer()
+            result = self.tx.handoff(self.tx.request(self.ack))
+            rows = list(csv.DictReader(io.StringIO(base64.b64decode(result["blob"]).decode("utf-8-sig"))))
+            self.assertEqual(len(rows), 2)
+            for row in rows:
+                self.assertEqual(datetime.fromisoformat(row["Erster Empfang (UTC)"]),
+                                 datetime.fromisoformat(proof["responses_at"][-1]))
+                self.assertEqual(datetime.fromisoformat(row["Prüfzeit im Datensatz (UTC)"]), self.now)
+            self.offer()
+            wrong = json.loads(ledger.read_text())
+            wrong[view.currency]["started_at"] = proof["responses_at"][0]
+            ledger.write_text(json.dumps(wrong))
+            self.assertFalse(view.visible())
+            self.assertEqual(self.tx.request(self.ack), {"phase": "blocked"})
+            self.assertFalse(View(view.currency, self.path, self.now).rows)
+            ledger.unlink()
+            self.assertFalse(View(view.currency, self.path, self.now).rows)
+
+    def test_receipt_time_order_completeness_and_deadline(self):
+        for key in TABLES:
+            view, proof, _ = self.with_receipt(key)
+            replies = proof["responses_at"]
+            reserved = datetime.fromisoformat(proof["reserved_at"])
+            expired = (reserved + timedelta(minutes=15)).isoformat()
+            for fields in ({"currency": "other"}, {"period": "1999-01"}, {"extra": True},
+                           {"reserved_at": (reserved - timedelta(microseconds=1)).isoformat()},
+                           {"checked_at": replies[-1]}, {"responses_at": replies[1:]},
+                           {"responses_at": replies + [replies[-1]]}, {"responses_at": replies[::-1]},
+                           {"responses_at": replies[:-1] + [None]}, {"responses_at": replies[:-1] + [expired]},
+                           {"responses_at": [""] + replies[1:]}):
+                with self.subTest(currency=view.currency, field=next(iter(fields))):
+                    item = dict(self.snapshot, receipt=dict(proof, **fields))
+                    self.assertFalse(national.rows_for(view.currency, item, self.now))
+                    self.path.write_text(json.dumps(item))
+                    self.assertFalse(View(view.currency, self.path, self.now).rows)
+            stale = dict(self.snapshot, retrieved_at=expired, receipt=dict(proof, checked_at=expired))
+            self.assertFalse(national.rows_for(view.currency, stale, datetime.fromisoformat(expired)))

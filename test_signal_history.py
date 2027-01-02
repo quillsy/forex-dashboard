@@ -304,6 +304,33 @@ class PublicHistoryTests(unittest.TestCase):
             self.assertEqual(excluded["pair"], 0)
             self.assertEqual(reader.call_count, 1)
 
+    def test_pair_view_filters_after_validation_and_keeps_global_exclusions(self):
+        source = {CURR: currency(), PAIR: pair(), PRIVATE: {}}
+        with patch("signal_history.publication_hold", return_value=None), memory_archive(source) as (path, reader):
+            full = load_public_history(path)
+            self.assertTrue(full[0] and full[1])
+            self.assertEqual(full, load_public_history(path, pair=("EUR", "USD")))
+            reverse = load_public_history(path, pair=("USD", "EUR"))
+            self.assertEqual(reverse, (full[0], [], full[2]))
+            self.assertEqual(load_public_history(path, pair=("GBP", "JPY")), ([], [], full[2]))
+            reverse[0][0][1]["missing_factors"].clear()
+            reverse[2]["pair"] = 999
+            self.assertEqual(load_public_history(path), full)
+            self.assertEqual(reader.call_count, 1)
+
+    def test_pair_view_does_not_read_an_invalid_selection_or_reuse_newly_held_results(self):
+        with memory_archive({PAIR: pair()}) as (path, reader):
+            for codes in ("EUR/USD", ("EUR",), ("USD", "USD"), ("EUR", []),
+                          ("XXX", "USD"), ("EUR", "USD", "JPY")):
+                with self.assertRaises(ValueError):
+                    load_public_history(path, pair=codes)
+            reader.assert_not_called()
+            with patch("signal_history.publication_hold", return_value=None):
+                self.assertTrue(load_public_history(path, pair=("EUR", "USD"))[1])
+            with patch("signal_history.publication_hold", return_value="Blocked"):
+                self.assertEqual(load_public_history(path, pair=("EUR", "USD"))[1], [])
+            self.assertEqual(reader.call_count, 2)
+
     def test_corruption_and_replacement_never_reuse_cached_rows(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

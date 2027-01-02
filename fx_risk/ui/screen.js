@@ -9,13 +9,16 @@ if(Object.keys(D.corr).join(",")!==periods.join(","))throw Error("Korrelationsfe
 const mixWindows=[20,60,120,252];
 const labels=["Ruhig","Im Mittelfeld","Erhöht"];
 const cache=new Map();
+// Small changes and amounts remain distinguishable from a measured zero.
+const tiny=new Intl.NumberFormat("de-DE",{maximumSignificantDigits:2});
 function f(x,n=2){
   if(!Number.isFinite(x))throw Error("Zahl fehlt");
   if(!cache.has(n))cache.set(n,new Intl.NumberFormat("de-DE",{minimumFractionDigits:n,maximumFractionDigits:n}));
-  return cache.get(n).format(Math.abs(x)<.499999*Math.pow(10,-n)?0:x).replace("-","−");
+  if(n>0 && x!==0 && Math.abs(x)<.5*Math.pow(10,-n))return tiny.format(x).replace("-","−");
+  return cache.get(n).format(x===0?0:x).replace("-","−");
 }
 const pct=(x,n=2)=>f(x,n)+" %";
-const sign=(x,n=2)=>(x>=.5*Math.pow(10,-n)?"+":"")+f(x,n);
+const sign=(x,n=2)=>(x>0 && (n>0 || x>=.5)?"+":"")+f(x,n);
 const delta=(x,n=2)=>sign(x,n)+" %";
 const label=t=>t.length===3?t+" vs. Korb":t.slice(0,3)+"/"+t.slice(3);
 const short=d=>d.slice(8,10)+"."+d.slice(5,7)+".";
@@ -128,7 +131,7 @@ function lineChart(obj,mc=false){
   const dp=step<1||Math.abs(step-Math.round(step))>.01?1:0;
   for(let i=0;i<12&&lo+step*i<hi+.0000001;i++){
     const v=lo+i*step, y=Y(v);
-    ticks+=`<line x1="${x0}" x2="${x1}" y1="${y}" y2="${y}" class="${Math.abs(v)<.00001?"zero":"grid"}"/><text x="${x0-7}" y="${y+4}" text-anchor="end">${f(v,dp)}%</text>`;
+    ticks+=`<line x1="${x0}" x2="${x1}" y1="${y}" y2="${y}" class="${Math.abs(v)<.00001?"zero":"grid"}"/><text x="${x0-7}" y="${y+4}" text-anchor="end">${f(Math.abs(v)<.00001?0:v,dp)}%</text>`;
   }
   let xticks=mc?(s.steps===5?[0,1,2,3,4,5]:[0,.25,.5,.75,1].map(k=>Math.round(last*k))):
     (compact?[0,.333,.667,1]:[0,.2,.4,.6,.8,1]).map(k=>Math.round(last*k));

@@ -261,6 +261,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
     from cot_export import TABLES, View
     from ppi_export import TABLES as PPI_TABLES, View as PriceView
+    prices = None
     if key in TABLES:
         rows = options.get("cot_rows")
         if not isinstance(rows, View) or not rows.visible(defer_download):
@@ -315,7 +316,17 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
             page = 0
     start = page * page_size
     shown = view.iloc[start:start + page_size]
-    ui.markdown(_record_markup(shown, columns, displayed, aliases, title), unsafe_allow_html=True)
+
+    def publish(markup):
+        # Filtering, formatting or selecting a row can outlive the export check.
+        if prices is not None and (not prices.matches(key, frame) or not prices.visible()):
+            ui.warning(prices.notice)
+            return False
+        ui.markdown(markup, unsafe_allow_html=True)
+        return True
+
+    if not publish(_record_markup(shown, columns, displayed, aliases, title)):
+        return
     if len(view) > page_size or query.strip():
         ui.caption(f'Zeilen {start + 1 if len(view) else 0}–{min(start + page_size, len(view))} von {len(view)} · {len(frame)} insgesamt. CSV enthält alle Daten.')
     if display_columns is not None:
@@ -333,7 +344,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
             details = ''.join('<dt>' + escape(aliases.get(str(column), str(column))) + '</dt><dd>'
                               + escape(_table_text(value)).replace('\n', '<br>') + '</dd>'
                               for column, value in zip(columns, shown.iloc[selected]))
-            ui.markdown('<dl class="fx-row-details">' + details + '</dl>', unsafe_allow_html=True)
+            publish('<dl class="fx-row-details">' + details + '</dl>')
 
 
 def render_chart(ui, figure, **options):

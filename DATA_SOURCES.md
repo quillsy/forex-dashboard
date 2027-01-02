@@ -349,8 +349,23 @@ attempt fails or is interrupted, investigate the reserved period before
 considering another attempt. The previous snapshot remains untouched and
 expires on schedule. No provider response bodies enter the repository.
 The access dates are recorded in each snapshot and displayed in Berlin time.
+For new issues, the collector records when it received the last required
+response in full and when it finished checking the issue. Both times must
+fall within the same 15-minute reservation and before the next release.
+The reader compares the issue, order of responses and reservation with
+the collection record before display and export. Earlier issues lack this
+evidence. Their first receipt remains blank even if a check time is available.
 
 ### Yield curves
+
+The Japanese curve shows the observation date separately from its check
+time. Its timing note uses the [Ministry of Finance schedule](https://www.mof.go.jp/faq/jgbs/04hf.htm)
+and the [Bank of Japan closures](https://www.boj.or.jp/en/about/outline/holi.htm)
+for 2026 and 2027. The usual 09:30 Tokyo update is approximate. It cannot
+confirm a publication, advance the observation date or extend eligibility.
+The routine collector can report whether the latest validated date in
+the current file has a two-year quote. An unvalidated later date suppresses
+that diagnostic. No additional requests are made for this comparison.
 
 USD and JPY use three points from the same US Treasury or Japanese Ministry
 of Finance observation. EUR represents German Federal securities only.
@@ -403,3 +418,40 @@ was used only to check the archive. The latest weekly report, its timestamps
 and its checksum remain unchanged. The rolling limit of 156 observations
 per contract still applies. These restored comparisons became available
 here on 2 January and must not be used as if observed earlier.
+
+### Expiry and missing observations
+
+The Swiss labour series is the quarterly, seasonally adjusted ILO rate
+published by the Swiss Federal Statistical Office. The collector uses the
+[official catalogue](https://opendata.swiss/) to identify the release and
+checks the series, reporting period and value in the official data file.
+One catalogue request has a 20-second connect timeout and a 30-second
+read timeout. Each individual read can wait that long. The data file keeps
+its 20-second timeout. A catalogue failure never resets the most recent
+successful check or the one-hour freshness limit. The dashboard identifies
+a catalogue timeout only when the collection record agrees with the
+corresponding status report.
+
+A central bank rate can be available even when a two-year bond yield
+is missing. In the source table, raw indicators and policy table, CSV
+delivery checks the original deadlines of the displayed rates as well
+as the identity of the snapshot. An earlier source deadline takes
+precedence over the hourly check. A transfer that crosses the deadline
+is blocked. Refreshing the view shows which rates remain available.
+There is no on-demand provider request during a download.
+
+The historical comparison and forward-status views select the two
+requested currencies after validating the archive. They keep the requested
+direction for pair outcomes and retain the archive-wide exclusion counts.
+An archived shortfall remains attached to its original observation date.
+Current readings cannot fill gaps in historical scores.
+
+### Downloads during a refresh
+
+A live CSV request belongs to one control in one rendering of the page.
+A repeated redraw of that same control cannot start a second download or
+extend the time available. A new rendering invalidates the pending request.
+The live view reserves the last 1.5 seconds of its 30-second recheck window
+for the refresh. A new request inside that margin needs a fresh click after
+the view updates. Existing checks on source deadlines, contents and the
+browser clock still apply. The collector schedule is unchanged.

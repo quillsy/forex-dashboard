@@ -170,11 +170,13 @@ def display_rows(snapshot, now):
     """Only show a bounded snapshot for the current scheduled month."""
     from research_clock import stamp as read_stamp
     from zoneinfo import ZoneInfo
+    from ppi_export import receipt_time
     window = release_window(now)
     if not window or not isinstance(snapshot, dict) or snapshot.get("source") != BLS_API:
         return []
     try:
         checked = read_stamp(snapshot["retrieved_at"])
+        receipt_time("USD", snapshot, window)
         if snapshot.get("period") != window[0] or not window[1] <= checked <= now:
             return []
         rows = []
@@ -201,7 +203,6 @@ def render_us_ppi(ui, now):
     """Read-only research panel. No browser or server-side provider query."""
     from ppi_export import View
     from pathlib import Path
-    from zoneinfo import ZoneInfo
     from dashboard_ui import render_table
     with ui.expander("USA · Headline PPI und Core PPI", expanded=False):
         ui.caption("Erzeugerpreise für die Endnachfrage. Core PPI schließt Lebensmittel und Energie aus. "
@@ -212,13 +213,10 @@ def render_us_ppi(ui, now):
             ui.warning(view.notice)
             return
         if view.interval:
-            deadline = view.due.astimezone(ZoneInfo("Europe/Berlin"))
-            ui.caption(f"Nächste geplante Veröffentlichung am {deadline:%d.%m.%Y um %H:%M} Uhr (Berlin). "
-                       "[BLS-Termine](https://www.bls.gov/schedule/news_release/ppi.htm)")
+            ui.caption(view.schedule_text() + " [BLS-Termine](https://www.bls.gov/schedule/news_release/ppi.htm)")
         if view.rows:
             render_table(ui, view.rows, title="US-Erzeugerpreise", key="fx_table_us_ppi", ppi_view=view)
-            ui.caption("Die gespeicherte Prüfzeit kann den Beginn der Abfrage bezeichnen. "
-                       "Der erste Empfang ist nicht belegt.")
+            ui.caption(view.timing_note())
             ui.caption("Eigene Berechnung aus veröffentlichten Indexständen der U.S. Bureau of Labor Statistics. "
                        "Rundungsabweichungen sind möglich. BLS.gov cannot vouch for the data or analyses derived "
                        "from these data after the data have been retrieved from BLS.gov.")

@@ -392,9 +392,26 @@ def _public_archive(path):
     return _load(path, _revision(path), _publication_holds())
 
 
-def load_public_history(path):
+SUPPORTS_PAIR_HISTORY = True
+
+
+def load_public_history(path, *, pair=None):
+    """Revalidate the archive and copy only the public rows needed by this view.
+
+    The exclusion counts describe the entire archive, even for a single pair.
+    Reversing the quote direction must never substitute a different outcome.
+    """
+    if pair is not None:
+        _check(type(pair) is tuple and len(pair) == 2 and
+               all(type(code) is str and code in CURRENCIES for code in pair)
+               and pair[0] != pair[1])
+    currencies, pairs, excluded = _public_archive(path)[0]
+    if pair is not None:
+        currencies = [(key, row) for key, row in currencies if row["currency"] in pair]
+        selected = "/".join(pair)
+        pairs = [row for row in pairs if row["FX-Paar"] == selected]
     # Protect nested score and status structures shared by repeated renders.
-    return deepcopy(_public_archive(path)[0])
+    return deepcopy((currencies, pairs, excluded))
 
 
 def load_yield_points(path):

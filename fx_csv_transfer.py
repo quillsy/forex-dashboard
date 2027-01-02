@@ -19,6 +19,13 @@ _CHECK_BY_TABLE = {
 
 _WINDOW = ContextVar('fx_csv_deadlines', default=None)
 _MAX_SECONDS = 30
+_LIVE_END = ContextVar('fx_csv_live_end', default=None)
+_START_MARGIN = 1.5
+
+
+def start_live_view():
+    """Conservative bound for this render. Never defer the independent refresh."""
+    _LIVE_END.set(time.monotonic() + 30)
 
 
 def _instant(value):
@@ -81,7 +88,10 @@ def _identity(blob, key):
 class Transfer:
     """One per widget per render. An ack consumes its pending offer even on failure."""
 
-    def __init__(self, build, clock, guard=None, *, key=None):
+    def __init__(self, build, clock, guard=None, *, key=None, live_end=None):
+        from uuid import uuid4
+        self.live_end = live_end
+        self.view = uuid4().hex if live_end is not None else None
         self.key = key
         self.build, self.clock, self.guard = build, clock, guard
         self.pending = None
@@ -105,6 +115,12 @@ class Transfer:
         self.delivery = None
         pending, self.pending = self.pending, None
         try:
+            if self.view is not None:
+                # A queued widget event may arrive at a new render of the same key.
+                if not isinstance(event, dict) or event.get('view') != self.view:
+                    raise ValueError
+                event = event.copy()
+                del event['view']
             if not isinstance(event, dict) or set(event) != {'id', 'phase'}:
                 raise ValueError
             ident, phase = event['id'], event['phase']
@@ -112,7 +128,12 @@ class Transfer:
                 raise ValueError
             start = _instant(self.clock())
             if phase == 'begin':
-                end, stop = start + timedelta(seconds=_MAX_SECONDS), time.monotonic() + _MAX_SECONDS
+                tick = time.monotonic()
+                end, stop = start + timedelta(seconds=_MAX_SECONDS), tick + _MAX_SECONDS
+                if self.live_end is not None:
+                    if tick >= self.live_end - _START_MARGIN:
+                        return {'phase': 'blocked', 'refreshing': True}
+                    stop = min(stop, self.live_end)
             elif phase == 'ack' and not awaiting_handoff and pending and ident == pending[0]:
                 _, lower, end, stop, original = pending
                 if not lower <= start < end or time.monotonic() >= stop:
@@ -193,34 +214,64 @@ export default function(component) {
     return Number.isSafeInteger(ms) && ms>0 && ms<=30000 &&
       delta.every(v=>Number.isFinite(v) && v>=0 && v+2<ms);
   };
-  function reset(ok=false) {
+  function reset(ok=false, refreshed=false) {
     clearTimeout(button.fx?.timer);
     button.fx?.events.abort();
     button.fx = null;
     button.disabled = false;
-    note.textContent = ok ? 'Datei freigegeben.' : 'Frist oder Datenstand unklar. Ansicht aktualisieren und erneut versuchen.';
+    note.textContent = ok ? 'Datei freigegeben.' : refreshed
+      ? 'Ansicht wurde aktualisiert. Der Download wurde abgebrochen. Bitte die Daten prüfen und die Datei erneut anfordern.'
+      : 'Frist oder Datenstand unklar. Ansicht aktualisieren und erneut versuchen.';
+  }
+  function waitForView() {
+    button.disabled = true;
+    note.textContent = 'Die Ansicht wird neu geprüft. Danach können Sie die CSV erneut anfordern.';
+  }
+  function send(offer,phase) {
+    const request = {id:offer.id,phase};
+    if (offer.view) request.view = offer.view;
+    setTriggerValue('request',request);
+  }
+  if (data?.phase==='idle' && data.view && button.gate?.view!==data.view) {
+    button.gate = {view:data.view,at:stamp(),ms:data.startMs};
+    if (!button.fx && button.disabled) {
+      button.disabled = false;
+      note.textContent = 'Ansicht aktualisiert. Bitte die CSV erneut anfordern.';
+    }
   }
   button.onclick = () => {
     if (button.disabled || document.hidden) return;
+    if (button.gate && !fresh(button.gate.at,button.gate.ms)) { waitForView(); return; }
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), x=>x.toString(16).padStart(2,'0')).join('');
     button.disabled = true;
     note.textContent = 'Datei wird geprüft …';
     const events = new AbortController();
-    button.fx = { id, start:stamp(), events, timer:setTimeout(()=>reset(),30000) };
+    button.fx = { id, view:button.gate?.view, start:stamp(), events, timer:setTimeout(()=>reset(),30000) };
     const stop = () => reset();
     document.addEventListener('visibilitychange',stop,{signal:events.signal});
     window.addEventListener('pagehide',stop,{signal:events.signal});
-    setTriggerValue('request',{ id, phase:'begin' });
+    send(button.fx,'begin');
   };
   const offer = button.fx;
   if (!offer) return;
-  if (!data || data.phase==='idle') { reset(); return; }
-  if (data.id!==offer.id || document.hidden) { reset(); return; }
+  // Streamlit may repaint the same data while a trigger is in flight.
+  // Never renew the timer, resend an ack, or accept an idle from another view.
+  if (data?.phase==='idle' && offer.view && data.view===offer.view &&
+      button.isConnected && !document.hidden && fresh(offer.start,offer.end ?? 30000)) return;
+  if (!data || data.phase==='idle') { reset(false, data?.phase==='idle'); return; }
+  if (data.view!==offer.view || document.hidden) { reset(); return; }
+  if (data.phase==='blocked' && data.refreshing) { reset(); waitForView(); return; }
+  if (data.id!==offer.id || !button.isConnected) { reset(); return; }
   try {
-    if (data.phase==='begin' && !offer.ack && !('blob' in data) && fresh(offer.start,data.ms)) {
+    if (data.phase==='begin' && !('blob' in data) && fresh(offer.start,data.ms)) {
+      if (offer.ack) {
+        offer.end = Math.min(offer.end,data.ms);
+        if (!offer.view || !fresh(offer.start,offer.end)) reset();
+        return;
+      }
       offer.end = data.ms;
       offer.ack = stamp();
-      setTriggerValue('request',{id:offer.id,phase:'ack'});
+      send(offer,'ack');
       return;
     }
     const valid = () => button.fx===offer && button.isConnected && !document.hidden &&
@@ -252,7 +303,7 @@ def render(ui, key, build, guard=None):
         st.warning('CSV benötigt eine aktuelle Streamlit-Version.')
         return True
     widget = 'fx_guard_' + key
-    transfer = Transfer(build, now_utc, guard, key=key)
+    transfer = Transfer(build, now_utc, guard, key=key, live_end=_LIVE_END.get())
     replies = []
 
     def dispatch():
@@ -264,6 +315,11 @@ def render(ui, key, build, guard=None):
         response = replies.pop() if replies else {'phase': 'idle'}
         component = st.components.v2.component('fx_csv_transfer', js=_JS)
         response = transfer.handoff(response)
+        if transfer.view is not None:
+            response['view'] = transfer.view
+            if response['phase'] == 'idle':
+                left = transfer.live_end - _START_MARGIN - time.monotonic()
+                response['startMs'] = max(0, int(1000 * left))
         response['file'] = key + '.csv'
         component(key=widget, data=response, on_request_change=dispatch)
     control()

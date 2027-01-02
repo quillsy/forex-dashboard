@@ -74,7 +74,9 @@ def rows_for(currency, snapshot, now):
     license_text = ("Open use – Must provide the source. " + OPEN_BY if swiss else
                     "Contains public sector information licensed under the Open Government Licence v3.0. " + OGL)
     try:
+        from ppi_export import receipt_time
         stamp = read_stamp(snapshot["retrieved_at"])
+        receipt_time(currency, snapshot, schedule)
         if snapshot["period"] != period or not start <= stamp <= now:
             return []
         if swiss:
@@ -124,16 +126,14 @@ def render_national_ppi(ui, now):
                 ui.warning(view.notice)
                 continue
             if view.interval:
-                deadline = view.due.astimezone(ZoneInfo("Europe/Berlin"))
-                ui.caption(f"Nächste geplante Veröffentlichung am {deadline:%d.%m.%Y um %H:%M} Uhr (Berlin).")
+                ui.caption(view.schedule_text())
             rows = view.rows
             if not rows:
                 ui.caption(view.notice)
                 continue
             render_table(ui, rows, title=country + " · Erzeugerpreise", key="fx_table_ppi_" + currency.lower(),
                          display_columns=range(7), ppi_view=view)
-            ui.caption("Die gespeicherte Prüfzeit kann den Beginn der Abfrage bezeichnen. "
-                       "Der erste Empfang ist nicht belegt.")
+            ui.caption(view.timing_note())
             first = rows[0]
             label, link = ("OPEN-BY", OPEN_BY) if currency == "CHF" else ("Open Government Licence v3.0", OGL)
             ui.markdown(f"[{first['Quelle']}]({first['Publikation']}) · [{label}]({link})")

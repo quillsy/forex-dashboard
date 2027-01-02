@@ -54,7 +54,13 @@ class Response:
 class Session:
     def __init__(self, responses): self.responses, self.calls = list(responses), []
     def get(self, url, **kwargs):
-        self.calls.append((url, kwargs)); return self.responses.pop(0)
+        import requests
+        self.calls.append((url, kwargs))
+        response = self.responses.pop(0)
+        response.url = requests.Request('GET', url, params=kwargs.get('params')).prepare().url
+        response.history = []
+        response.headers = {}
+        return response
 
 
 class NZDCanonicalQuarterTests(unittest.TestCase):
@@ -198,10 +204,28 @@ class QuarterlyLabourTests(unittest.TestCase):
         other = original[:]; other[7] = '5.2'
         with self.assertRaises(ValueError): parse_ch_labour(ch_csv([original, other]), published_at=ISSUED, source_url=URL, now=NOW)
 
+    def test_ch_rejects_misdirected_or_partial_catalogue_and_file(self):
+        class Changed(Session):
+            def get(self, url, **kwargs):
+                response = super().get(url, **kwargs)
+                if len(self.calls) == step:
+                    response.__dict__.update(change)
+                return response
+        for step in (1, 2):
+            for change in (dict(status_code=206), dict(status_code=302), dict(url=URL + '?extra'),
+                           dict(history=[Response()]), dict(headers={'Content-Range': 'bytes 0-5/99'})):
+                session = Changed([Response(payload=catalog()), Response(content=ch_csv())])
+                with self.subTest(step=step, change=change), self.assertRaisesRegex(ValueError, 'CH_LABOUR_RESPONSE_INVALID'):
+                    fetch_ch_labour(now=NOW, session=session)
+                self.assertEqual(len(session.calls), step)
+                self.assertTrue(all(call[1]['allow_redirects'] is False for call in session.calls))
+
     def test_ch_fetch_dynamic_url_and_conflicting_releases(self):
         session = Session([Response(payload=catalog()), Response(content=ch_csv())])
         self.assertEqual(fetch_ch_labour(now=NOW, session=session)['source_url'], 'https://opendata.swiss/dataset/ilo-quarterly-labour')
         self.assertEqual(session.calls[1][0], URL)
+        self.assertEqual([options['timeout'] for _, options in session.calls], [(20, 30), 20])
+        self.assertTrue(all(options['allow_redirects'] is False for _, options in session.calls))
         d = catalog(); d['result']['results'][0]['resources'].append(dict(d['result']['results'][0]['resources'][0], url=URL.replace('123456', '777777')))
         session = Session([Response(payload=d), Response(content=ch_csv()), Response(content=ch_csv().replace(b'5.11906217648145', b'8.8'))])
         with self.assertRaises(ValueError): fetch_ch_labour(now=NOW, session=session)

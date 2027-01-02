@@ -541,6 +541,8 @@ def _explain_bea_denial(data, directory):
 
 
 _CH_TIMEOUT = "Zeitüberschreitung beim Abruf des BFS-Katalogs auf opendata.swiss"
+_HOURLY_EXPIRED = "Aktualität seit über einer Stunde unbestätigt"
+_CH_TIMEOUT_EXPIRED = _HOURLY_EXPIRED + " · " + _CH_TIMEOUT
 
 
 def _ch_labour_timeout(data, directory):
@@ -2690,8 +2692,11 @@ def _overview_gap(row):
                 and reason == "Aktualität seit über einer Stunde unbestätigt"
                 and str(row.get("Aktualitätsprüfung fällig", "")).startswith("Fällig seit ")):
             return label + " · Prüffrist abgelaufen, Abruf fehlgeschlagen"
+    swiss_timeout = (code == "CHF" and factor == "Arbeitsmarkt"
+                     and attempt == "Fehlgeschlagen · Vorwert gesperrt"
+                     and reason == _CH_TIMEOUT_EXPIRED)
     if (factor in ("Inflation", "Arbeitsmarkt", "GDP")
-            and reason == "Aktualität seit über einer Stunde unbestätigt"
+            and (reason == _HOURLY_EXPIRED or swiss_timeout)
             and attempt in ("Siehe Prüfzeit", "Fehlgeschlagen · Vorwert gesperrt")
             and row.get("Aktualität") == "UNAVAILABLE"):
         # A missed recheck alone proves neither an outage nor a new release.
@@ -2706,6 +2711,8 @@ def _overview_gap(row):
             return None
         if row.get("Aktualitätsprüfung fällig") != f"Fällig seit {due} (stündliche Prüfung)":
             return None
+        if swiss_timeout:
+            return "Arbeitsmarkt · Zeitüberschreitung beim BFS-Katalog, Prüffrist abgelaufen"
         label = "BIP" if factor == "GDP" else factor
         if (code, factor) == ("CHF", "Inflation"):
             label = "Schweizer HVPI"
@@ -2728,6 +2735,8 @@ def _gap_requirement(row):
     if not note:
         return f"{label} · Erneute Prüfung der Originalquelle erforderlich"
     reason = row.get("Grund")
+    if (currency, factor) == ("CHF", "Arbeitsmarkt") and reason == _CH_TIMEOUT_EXPIRED:
+        return "Arbeitsmarkt · BFS-Katalog und amtliche Quartalsdatei erneut prüfen"
     if (currency != "AUD" and factor in ("Inflation", "Arbeitsmarkt", "GDP")
             and reason == "Aktualität seit über einer Stunde unbestätigt"):
         if (currency, factor) == ("CHF", "Inflation"):
@@ -2787,7 +2796,13 @@ def factor_gap_labels(rows, currency, details):
         matches = [row for row in rows if isinstance(row, dict)
                    and row.get("Währung") == currency and row.get("Faktor") == factor]
         reason = reasons.get(factor)
-        if len(matches) != 1 or type(reason) is not str or reason != matches[0].get("Grund"):
+        if len(matches) != 1 or type(reason) is not str:
+            continue
+        row_reason = matches[0].get("Grund")
+        # The status view can add one independently confirmed transport failure.
+        if reason != row_reason and not (
+                (currency, factor) == ("CHF", "Arbeitsmarkt")
+                and reason == _HOURLY_EXPIRED and row_reason == _CH_TIMEOUT_EXPIRED):
             continue
         # The table accepts only known reason/attempt combinations. Do not echo raw text.
         note = _overview_gap(matches[0])

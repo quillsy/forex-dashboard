@@ -2,6 +2,7 @@
 import ast
 import os
 import shutil
+import sys
 import tempfile
 from pathlib import Path
 import unittest
@@ -130,6 +131,8 @@ class DashboardIntegrity(unittest.TestCase):
 
     def test_pair_controls_stay_aligned_in_both_directions(self):
         previous = Path.cwd()
+        previous_modules = dict(sys.modules)
+        previous_path = sys.path[:]
         with tempfile.TemporaryDirectory() as folder, \
                 patch("requests.sessions.Session.request", side_effect=requests.ConnectionError()), \
                 patch("urllib.request.urlopen", side_effect=OSError()), \
@@ -173,6 +176,16 @@ class DashboardIntegrity(unittest.TestCase):
                 self.assertTrue(any("Ungültiges Währungspaar" in m.value for m in app.error))
             finally:
                 os.chdir(previous)
+                sys.path[:] = previous_path
+                # AppTest imports sibling modules next to its temporary app. Never
+                # leave their file paths or data caches attached to the next test.
+                for name, module in list(sys.modules.items()):
+                    origin = getattr(module, "__file__", None)
+                    if isinstance(origin, str) and Path(origin).is_relative_to(folder):
+                        if name in previous_modules:
+                            sys.modules[name] = previous_modules[name]
+                        else:
+                            sys.modules.pop(name, None)
 
 
 class RunLogTests(unittest.TestCase):
@@ -327,6 +340,22 @@ class OfficialDenialTests(unittest.TestCase):
                 self.assertEqual("02:01:00" in text, valid)
             self.assertEqual(row["Wert"] is not None,valid)
             self.assertEqual(card["Arbeitslosenquote"] != "—",valid)
+            details = live.details("CHF", now=now, data=self.batch)
+            labels = live.factor_gap_labels(rows, "CHF", details)
+            if valid:
+                self.assertNotIn("Arbeitsmarkt", labels)
+                self.assertIsNone(live._overview_gap(row))
+            else:
+                self.assertIn("BFS-Katalog", labels["Arbeitsmarkt"])
+                self.assertIn("Prüffrist abgelaufen", live._overview_gap(row))
+                self.assertIn("Quartalsdatei", live._gap_requirement(row))
+                for change in ({"Faktor": "GDP"}, {"Währung": "EUR"}, {"Quelle": "other"},
+                               {"Grund": row["Grund"] + " extra"}, {"Wert": 0.},
+                               {"Letzter Abruf": "Siehe Prüfzeit"}, {"Erfolgreich geprüft": None},
+                               {"Aktualitätsprüfung fällig": "Fällig seit gestern"}):
+                    self.assertIsNone(live._overview_gap({**row, **change}))
+                    blocked = live.factor_gap_labels([{**row, **change}], "CHF", details)
+                    self.assertNotIn("BFS-Katalog", str(blocked))
         self.assertEqual(prior,self.batch)
 
     def test_swiss_timeout_requires_a_single_failure_from_the_matching_run(self):

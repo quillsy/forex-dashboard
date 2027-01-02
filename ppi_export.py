@@ -1,11 +1,43 @@
 """Bind each producer-price table and its file to one scheduled release."""
 import json
 import math
-from datetime import timezone
+from datetime import timedelta, timezone
 
 from research_clock import instant, stamp
 
 TABLES = {"fx_table_us_ppi": "USD", "fx_table_ppi_gbp": "GBP", "fx_table_ppi_chf": "CHF"}
+
+ATTEMPTS = "ppi_attempts.json"
+RELEASE_WAIT = timedelta(minutes=15)
+ATTEMPT_LIMIT = timedelta(minutes=15)
+REPLIES = {"USD": 2, "GBP": 2, "CHF": 3}
+
+
+def receipt_time(currency, snapshot, interval, path=None):
+    """First complete local receipt, never inferred from legacy check times."""
+    if "receipt" not in snapshot:
+        return None
+    proof = snapshot["receipt"]
+    if (not isinstance(proof, dict)
+            or set(proof) != {"currency", "period", "reserved_at", "responses_at", "checked_at"}
+            or proof["currency"] != currency or proof["period"] != interval[0]
+            or proof["period"] != snapshot["period"] or proof["checked_at"] != snapshot["retrieved_at"]
+            or not isinstance(proof["responses_at"], list)
+            or len(proof["responses_at"]) != REPLIES[currency]):
+        raise ValueError("PPI_RECEIPT_INVALID")
+    reserved = stamp(proof["reserved_at"])
+    checked = stamp(proof["checked_at"])
+    replies = [stamp(value) for value in proof["responses_at"]]
+    if (not instant(interval[1]) + RELEASE_WAIT <= reserved <= replies[0] <= replies[-1] <= checked
+            or replies != sorted(replies) or checked >= min(reserved + ATTEMPT_LIMIT, instant(interval[2]))):
+        raise ValueError("PPI_RECEIPT_INVALID")
+    if path is not None:
+        ledger, _ = _issue(path.with_name(ATTEMPTS))
+        attempt = ledger.get(currency) if isinstance(ledger, dict) else None
+        if (not isinstance(attempt, dict) or set(attempt) != {"period", "started_at"}
+                or attempt["period"] != proof["period"] or stamp(attempt["started_at"]) != reserved):
+            raise ValueError("PPI_RECEIPT_UNCONFIRMED")
+    return replies[-1]
 
 
 def parse_ppi_json(raw):
@@ -96,12 +128,39 @@ class View:
         except ValueError:
             self.notice = f"Die Prüfzeit der PPI-Ausgabe für {period} ist nicht bestätigt."
             return
+        try:
+            self.received = receipt_time(currency, snapshot, self.interval, path)
+        except (ValueError, KeyError, TypeError, OverflowError):
+            self.notice = f"Der Empfang der PPI-Ausgabe für {period} passt nicht zur monatlichen Reservierung."
+            return
         self.rows = rows_for(currency, snapshot, self.start)
         if not self.rows:
             self.notice = f"Gesamt- und Kernrate für {period} sind nicht gemeinsam bestätigt."
             return
         self._original = [row.copy() for row in self.rows]
         self.notice = "PPI-Stand oder Prüfzeit hat sich geändert. Bitte Ansicht aktualisieren."
+
+    def schedule_text(self):
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo("Europe/Berlin")
+        period, start, _ = self.interval
+        planned = self.due if self.rows else instant(start)
+        date = planned.astimezone(zone)
+        earliest = (planned + RELEASE_WAIT).astimezone(zone)
+        label = "Nächste geplante Veröffentlichung" if self.rows else f"Geplante Veröffentlichung für {period}"
+        return (f"{label} am {date:%d.%m.%Y um %H:%M} Uhr (Berlin). "
+                f"Frühester Abruf am {earliest:%d.%m.%Y um %H:%M} Uhr (Berlin), 15 Minuten nach dem Termin. "
+                "Der Sammler kann später starten. Ab der einmaligen Reservierung bleiben 15 Minuten "
+                "für Abruf und Prüfung beider Reihen.")
+
+    def timing_note(self):
+        if self.received is None:
+            return ("Die gespeicherte Prüfzeit kann den Beginn der Abfrage bezeichnen. "
+                    "Der erste Empfang ist nicht belegt.")
+        from zoneinfo import ZoneInfo
+        local = self.received.astimezone(ZoneInfo("Europe/Berlin"))
+        return (f"Alle benötigten Antworten lagen dem Sammler erstmals am {local:%d.%m.%Y um %H:%M:%S} Uhr "
+                "(Berlin) vor. Die Prüfzeit bezeichnet den Abschluss der Datenprüfung.")
 
     def _check(self, now):
         from ppi_international import rows_for, window
@@ -110,6 +169,8 @@ class View:
             raise ValueError
         snapshot, version = _issue(self.path)
         if (version is None or version != self.generation or window(self.currency, now) != self.interval
+                or stamp(snapshot["retrieved_at"]) != self.retrieved
+                or receipt_time(self.currency, snapshot, self.interval, self.path) != self.received
                 or rows_for(self.currency, snapshot, now) != self._original):
             raise ValueError
 
@@ -134,7 +195,8 @@ class View:
         now = instant(now_utc())
         self.guard(now)
         fields = {"Prüfzeit im Datensatz (UTC)": _utc(self.retrieved),
-                  "Erster Empfang (UTC)": "", "Auswertung (UTC)": _utc(self.start),
+                  "Erster Empfang (UTC)": _utc(self.received) if self.received is not None else "",
+                  "Auswertung (UTC)": _utc(self.start),
                   "Stand geprüft (UTC)": _utc(now), "Gesperrt ab (UTC)": _utc(self.due)}
         if self.currency == "USD":
             fields.update({"Quelle": "U.S. Bureau of Labor Statistics · Eigene Berechnung aus Indexständen",

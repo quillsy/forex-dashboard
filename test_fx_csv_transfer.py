@@ -258,6 +258,94 @@ class FragmentDelivery(TestCase):
                 self.assertEqual(calls[-1]['data'], {'phase': 'blocked', 'file': 'demo.csv'})
 
 
+class LiveRefresh(TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 31, 16, tzinfo=timezone.utc)
+        timer = patch("fx_csv_transfer.time.monotonic", return_value=100)
+        self.clock = timer.start()
+        self.addCleanup(timer.stop)
+        self.allowed = True
+        self.builds = 0
+
+    def guard(self, _at):
+        if not self.allowed:
+            raise ValueError
+
+    def build(self):
+        self.builds += 1
+        return b'code,rows\nmock,2\n'
+
+    def new(self):
+        return Transfer(self.build, lambda: self.now, self.guard, live_end=130)
+
+    def test_brief_start_pause_does_not_build_or_retry(self):
+        for tick in (128.499, 128.5, 129.999, 130, 131):
+            with self.subTest(tick=tick):
+                tx = self.new()
+                self.clock.return_value = tick
+                before = self.builds
+                offer = tx.handoff(tx.request(dict(id='b'*32, phase='begin', view=tx.view)))
+                self.assertEqual(self.builds - before, int(tick < 128.5))
+                self.assertNotIn('blob', offer)
+                if tick >= 128.5:
+                    self.assertEqual(offer, {'phase': 'blocked', 'refreshing': True})
+                    self.assertIsNone(tx.pending)
+                else:
+                    self.assertEqual(offer['phase'], 'begin')
+                    self.assertLessEqual(offer['ms'], 1501)
+
+    def test_deadline_is_enforced_at_ack_and_handoff(self):
+        for tick, delivered, allowed in ((129.9, 129.999, True), (130, 130, False),
+                                         (129.9, 130, False), (130.1, 130.11, False)):
+            with self.subTest(tick=tick, delivered=delivered):
+                tx = self.new()
+                begin = dict(id='b'*32, phase='begin', view=tx.view)
+                self.clock.return_value = 128
+                self.assertEqual(tx.handoff(tx.request(begin))['ms'], 2000)
+                self.clock.return_value = tick
+                reply = tx.request(dict(begin, phase='ack'))
+                self.clock.return_value = delivered
+                self.assertEqual('blob' in tx.handoff(reply), allowed)
+                self.assertNotIn('blob', tx.handoff(reply))
+
+    def test_queued_events_do_not_cross_render_or_session(self):
+        old = self.new()
+        original = dict(id='c'*32, phase='begin', view=old.view)
+        self.assertEqual(old.handoff(old.request(original))['phase'], 'begin')
+        new = self.new()
+        self.assertNotEqual(old.view, new.view)
+        for event in (original, dict(original, phase='ack'), dict(id='c'*32, phase='begin')):
+            self.assertEqual(new.request(event), {'phase': 'blocked'})
+        self.assertEqual(self.builds, 1)
+        self.assertEqual(new.handoff(new.request(dict(original, view=new.view)))['phase'], 'begin')
+        self.assertEqual(new.request(dict(original, phase='ack')), {'phase': 'blocked'})
+        self.assertIsNone(new.pending)
+        self.allowed = False
+        self.assertEqual(old.request(dict(original, phase='ack')), {'phase': 'blocked'})
+
+    def test_fragment_captures_its_own_bound_on_a_full_render(self):
+        from types import SimpleNamespace
+        import fx_csv_transfer as tx
+        token = tx._LIVE_END.set(None)
+        self.addCleanup(tx._LIVE_END.reset, token)
+        calls = []
+        st = SimpleNamespace(session_state={}, fragment=lambda fn: fn,
+                             components=SimpleNamespace(v2=SimpleNamespace(
+                                 component=lambda *a, **kw: lambda **args: calls.append(args))))
+        with patch.dict('sys.modules', streamlit=st), patch('live_data.now_utc', return_value=self.now):
+            tx.start_live_view()
+            self.clock.return_value = 101
+            tx.render(st, 'demo', self.build, self.guard)
+            self.assertEqual(calls[-1]['data']['startMs'], 27500)
+            self.clock.return_value = 130
+            tx.start_live_view()
+            tx.render(st, 'demo', self.build, self.guard)
+            self.assertEqual(calls[-1]['data']['startMs'], 28500)
+            self.assertNotEqual(calls[0]['data']['view'], calls[1]['data']['view'])
+            self.assertFalse(st.session_state)
+            self.assertEqual(self.builds, 0)
+
+
 class CheckTime(TestCase):
     """The check is renewed by the producer separately for each delivery phase."""
 

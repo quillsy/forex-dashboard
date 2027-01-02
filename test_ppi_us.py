@@ -643,6 +643,52 @@ class NationalPpiTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.c.us_prices(payload,html.replace(k,v),now)
 
+    def test_new_month_records_full_body_before_post_processing(self):
+        from datetime import datetime, timedelta, timezone
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from ppi_export import View
+        from test_ppi_exports import sample
+        c = self.c
+        release = datetime(2027, 1, 20, 7, tzinfo=timezone.utc)
+        reserved = release + timedelta(minutes=47)
+        for currency in c.FILES:
+            with self.subTest(currency=currency), TemporaryDirectory() as area:
+                folder = Path(area)
+                for name in c.FILES.values():
+                    c.save(folder / name, {"period": "2026-11"})
+                c.save(folder / c.ATTEMPTS, dict.fromkeys(c.FILES,
+                       dict(period="2026-11", started_at="2026-12-16T08:15:00+00:00")))
+                self.assertIn(currency, c.reserve(folder, reserved))
+                replies = []
+                clock = [reserved + timedelta(seconds=1)]
+
+                def fetch(*args, **kwargs):
+                    clock[0] += timedelta(seconds=2)
+                    replies.append(clock[0])
+                    return b"{}"
+
+                def parse(*args):
+                    clock[0] += timedelta(seconds=18)
+                    sample_data, _ = sample(currency)
+                    if currency == "CHF":
+                        sample_data["package"] = c.CH_PACKAGES["2027-01-19"]
+                    return dict(sample_data, period="2026-12")
+
+                with patch.object(c, "us_prices", parse), patch.object(c, "uk_prices", parse), \
+                        patch.object(c, "swiss_prices", parse), patch.object(c, "uk_asset", return_value="book"), \
+                        patch.object(c, "swiss_assets", return_value=("book", "note")):
+                    c.refresh(folder, currency, clock[0], fetch, clock=lambda: clock[0])
+                self.assertEqual(len(replies), 3 if currency == "CHF" else 2)
+                path = folder / c.FILES[currency]
+                self.assertFalse(View(currency, path, replies[-1]).rows)
+                view = View(currency, path, clock[0])
+                self.assertEqual(len(view.rows), 2)
+                self.assertEqual(view.received, replies[-1])
+                self.assertEqual(view.retrieved - view.received, timedelta(seconds=18))
+                self.assertNotIn(currency, c.reserve(folder, clock[0]))
+
 
 if __name__ == "__main__":
     unittest.main()

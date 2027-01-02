@@ -103,6 +103,21 @@ class ProviderRetryTests(unittest.TestCase):
                 self.assertEqual(transport.usage["opendata.swiss"]["outcomes_this_run"], {"TIMEOUT": 1})
                 self.assertNotIn("private", self.path.read_text())
 
+    def test_swiss_labour_catalogue_read_timeout_is_charged_once_without_retry(self):
+        from official_quarterly_labour import CH_CATALOG, fetch_ch_labour
+        self.client.get.side_effect = requests.exceptions.ReadTimeout("private-detail")
+        transport = self.transport(durable=True)
+        with patch("builtins.print") as output, self.assertRaisesRegex(
+                requests.exceptions.Timeout, "^PROVIDER_REQUEST_FAILED$"):
+            fetch_ch_labour(session=transport)
+        self.client.get.assert_called_once()
+        self.assertEqual(self.client.get.call_args.args[0], CH_CATALOG)
+        self.assertEqual(self.client.get.call_args.kwargs["timeout"], (20, 30))
+        self.assertIs(self.client.get.call_args.kwargs["allow_redirects"], False)
+        output.assert_called_once_with("Provider timeout", "CH_CATALOG", "READ")
+        self.assertEqual(transport.usage["opendata.swiss"]["outcomes_this_run"], {"TIMEOUT": 1})
+        self.assertNotIn("private-detail", self.path.read_text())
+
     def test_timeout_labels_distinguish_official_sources_without_request_content(self):
         cases = [
             ("get", "data-api.ecb.europa.eu", "/service/data/FM/B.U2.EUR.4F.KR.DFR.LEV", {}, "ECB_DEPOSIT_RATE"),
@@ -137,6 +152,26 @@ class ProviderRetryTests(unittest.TestCase):
                     self.assertEqual(transport.usage[host]["outcomes_this_run"], {"TIMEOUT": 1})
                     self.assertNotIn("private", self.path.read_text())
                     client.assert_called_once()
+
+    def test_swiss_shared_host_never_sends_or_records_the_operation(self):
+        from provider_transport import swiss_asset_get
+        base = 'https://dam-api.bfs.admin.ch/hub/api/dam/assets/123'
+        for op, suffix, label in [('hicp', '', 'CH_HICP_METADATA'), ('hicp', '/master', 'CH_HICP_FILE'),
+                                  ('labour', '/master', 'CH_LABOUR_FILE'), ('labour', '', 'CH_FILE'),
+                                  ('private-detail', '/master', 'CH_FILE'), ('hicp', '/other', 'CH_FILE')]:
+            with self.subTest(label=label), patch("builtins.print") as log:
+                self.client.get.reset_mock()
+                self.client.get.side_effect = requests.exceptions.ReadTimeout('private-detail')
+                transport = self.transport(durable=True)
+                url = base + suffix
+                with self.assertRaises(requests.Timeout):
+                    swiss_asset_get(transport, url, operation=op, timeout=20)
+                with self.assertRaises(requests.RequestException):
+                    transport.get(url, timeout=20, allow_redirects=False)
+                log.assert_called_once_with('Provider timeout', label, 'READ')
+                self.client.get.assert_called_once_with(url, timeout=20, allow_redirects=False)
+                self.assertNotIn('private-detail', self.path.read_text())
+                self.assertNotIn(label, self.path.read_text())
 
     def test_wrapped_body_timeout_is_labelled_only_by_exception_type(self):
         from urllib3.exceptions import ReadTimeoutError

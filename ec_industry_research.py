@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 import requests
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 ENDPOINT = 'https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/ei_bsin_m_r2'
 PARAMS = dict(freq='M', indic='BS-ICI', s_adj='SA', unit='BAL', geo='EA21', lastTimePeriod=13, lang='EN')
@@ -220,7 +220,6 @@ def _render_status(st, path):
                 or status.get('mode') != 'research_only' or status.get('core_eligible') is not False
                 or status.get('status') not in ('success', 'failed', 'attempt_started')):
             raise ValueError('Invalid status')
-        from datetime import timedelta
         attempt = status_attempt(status, datetime.now(timezone.utc), timedelta(hours=1))
     except FileNotFoundError:
         st.caption('EA21-Research: kein Collector-Laufnachweis vorhanden.')
@@ -240,18 +239,29 @@ def render_ec_industry(st, path):
     st.caption('Umfragesaldo der Europäischen Kommission, kein PMI. Keine CORE-Abdeckung, kein Score, kein Handelssignal und keine belegte Signalverbesserung.')
     _render_status(st, path)
     try:
+        from research_panel import finished_read
         from research_vintages import check_display_receipt
         checked = instant(datetime.now(timezone.utc))
         artifact = json.loads(Path(path).read_text(encoding='utf-8'), object_pairs_hook=_unique_object)
         data = validate_artifact(artifact)
         check_display_receipt(path, 'ec_industry', artifact, checked)
+        finished = finished_read(checked, datetime.now(timezone.utc))
+        # A UTC day change or the hourly deadline can change the displayed state.
+        retrieved = _timestamp(data['retrieved_at'])
+        if (finished.date() != checked.date()
+                or checked - retrieved <= timedelta(hours=1) < finished - retrieved):
+            data = validate_artifact(artifact, now=finished)
     except (OSError, ValueError, TypeError, KeyError, OverflowError):
         st.warning('Keine gültigen EA21-Research-Daten verfügbar; kein Zahlenwert angezeigt.')
         return
     if data['value'] is None:
         st.warning('EA21-Research: keine verfügbare Beobachtung; fehlende Werte werden nicht ersetzt.')
         return
-    st.metric('Industrievertrauen · Saldopunkte (historische Beobachtung)', f"{data['value']:.1f}")
+    value = 0 if data['value'] == 0 else data['value']
+    shown = f'{value:.1f}'
+    if value and float(shown) == 0:
+        shown = str(value)
+    st.metric('Industrievertrauen · Saldopunkte (historische Beobachtung)', shown)
     st.write(f"Referenzmonat: {data['reference_period']} · {data['reference_period_age_days']} Tage seit Monatsende")
     st.write(f"Saisonbereinigt, nicht kalenderbereinigt · Gebiet: EA21 · Abgerufen: {data['retrieved_at']}")
     st.write(f"Datenbank aktualisiert: {data['dataset_updated_at'] or 'unbekannt'} · Erstveröffentlichungszeit dieser Beobachtung: unbekannt")

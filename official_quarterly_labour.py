@@ -24,11 +24,15 @@ CH_RIGHTS = 'https://opendata.swiss/terms-of-use#terms_by'
 MONTHS = {name: i for i, name in enumerate(calendar.month_name) if name}
 
 
+_SYSTEM_CLOCK = object()
+
+
 def _now(now):
-    value = now or datetime.now(timezone.utc)
-    if value.tzinfo is None:
+    from live_data import _check_instant
+    checked = _check_instant(datetime.now(timezone.utc) if now is _SYSTEM_CLOCK else now)
+    if checked is None:
         raise ValueError('LABOUR_CHECK_TIME_REQUIRES_TIMEZONE')
-    return value.astimezone(timezone.utc)
+    return checked
 
 
 def _end(year, quarter):
@@ -78,7 +82,7 @@ def _text(value):
     return ''
 
 
-def parse_nz_labour(page, *, year, quarter, now=None, source_url=None):
+def parse_nz_labour(page, *, year, quarter, now=_SYSTEM_CLOCK, source_url=None):
     """Parse exact release graph, keeping the total SA survey separate from sexes."""
     checked = _now(now)
     if quarter not in (1, 2, 3, 4):
@@ -159,7 +163,7 @@ def parse_nz_labour(page, *, year, quarter, now=None, source_url=None):
             'reuse_terms': 'https://creativecommons.org/licenses/by/4.0/'}
 
 
-def fetch_nz_labour(*, now=None, session=None):
+def fetch_nz_labour(*, now=_SYSTEM_CLOCK, session=None):
     """Probe last completed quarter first; only genuine 404 permits older release."""
     checked = _now(now)
     local = checked.astimezone(ZoneInfo('Pacific/Auckland'))
@@ -177,7 +181,7 @@ def fetch_nz_labour(*, now=None, session=None):
     return None
 
 
-def select_ch_labour_resources(payload, *, now=None):
+def select_ch_labour_resources(payload, *, now=_SYSTEM_CLOCK):
     """Discover newest published official CSV, not a fixed release asset number."""
     checked = _now(now)
     if not isinstance(payload, dict):
@@ -213,7 +217,7 @@ def select_ch_labour_resources(payload, *, now=None):
             for issued, url, dataset_url in sorted(set(candidates)) if issued == latest]
 
 
-def parse_ch_labour(content, *, published_at, source_url, now=None):
+def parse_ch_labour(content, *, published_at, source_url, now=_SYSTEM_CLOCK):
     checked = _now(now)
     published = _timestamp(published_at)
     if published > checked:
@@ -266,17 +270,29 @@ def parse_ch_labour(content, *, published_at, source_url, now=None):
             'next_due_precision': precision, 'needs_hourly_check': True, 'reuse_terms': CH_RIGHTS}
 
 
-def fetch_ch_labour(*, now=None, session=None):
+def _check_ch_response(response, expected):
+    response.raise_for_status()
+    if (type(response.status_code) is not int or response.status_code != 200
+            or response.url != expected or response.history
+            or any(name.lower() == 'content-range' for name in response.headers)):
+        raise ValueError('CH_LABOUR_RESPONSE_INVALID')
+
+
+def fetch_ch_labour(*, now=_SYSTEM_CLOCK, session=None):
+    from provider_transport import swiss_asset_get
     checked = _now(now)
     transport = session or requests
-    response = transport.get(CH_CATALOG, params={
-        'q': '"Erwerbslosenquote gemäss ILO nach Geschlecht, Nationalität und Altersgruppen"', 'rows': 100}, timeout=20)
-    response.raise_for_status()
+    params = {'q': '"Erwerbslosenquote gemäss ILO nach Geschlecht, Nationalität und Altersgruppen"', 'rows': 100}
+    expected = requests.Request('GET', CH_CATALOG, params=params).prepare().url
+    # Give a slow catalogue response more time within this single request.
+    # The asset timeout and the one-hour freshness limit are independent.
+    response = transport.get(CH_CATALOG, params=params, timeout=(20, 30), allow_redirects=False)
+    _check_ch_response(response, expected)
     resources = select_ch_labour_resources(response.json(), now=checked)
     observations = []
     for resource in resources:
-        response = transport.get(resource['url'], timeout=20)
-        response.raise_for_status()
+        response = swiss_asset_get(transport, resource['url'], timeout=20, operation='labour')
+        _check_ch_response(response, resource['url'])
         observations.append(parse_ch_labour(response.content, published_at=resource['issued'],
                                             source_url=resource['source_url'], now=checked))
     if not observations:
@@ -286,7 +302,7 @@ def fetch_ch_labour(*, now=None, session=None):
     return observations[0]
 
 
-def fetch_quarterly_labour(currency, *, now=None, session=None):
+def fetch_quarterly_labour(currency, *, now=_SYSTEM_CLOCK, session=None):
     """Common collector entrypoint; no currencies or definitions are substituted."""
     if currency == 'NZD':
         result = fetch_nz_labour(now=now, session=session)
@@ -318,7 +334,7 @@ def _jp_space(value):
     return re.sub(r'\s+', ' ', str(value or '')).strip()
 
 
-def parse_japan_labour_metadata(metadata_html, calendar_html, *, now=None):
+def parse_japan_labour_metadata(metadata_html, calendar_html, *, now=_SYSTEM_CLOCK):
     """Bind the release to the existing e-Stat file, then check its calendar.
 
     The overview no longer states its monthly period or publication date.
@@ -382,7 +398,7 @@ def parse_japan_labour_metadata(metadata_html, calendar_html, *, now=None):
     return result
 
 
-def parse_japan_labour_release(results_html, calendar_html, *, now=None):
+def parse_japan_labour_release(results_html, calendar_html, *, now=_SYSTEM_CLOCK):
     """Validate the published monthly period against the independent release calendar.
 
     Calendar dates are not observed publication times. Conservatively expire at
@@ -409,7 +425,7 @@ def parse_japan_labour_release(results_html, calendar_html, *, now=None):
     return _japan_labour_calendar(period, released, calendar_html, now=checked)
 
 
-def _japan_labour_calendar(period, released, calendar_html, *, now=None):
+def _japan_labour_calendar(period, released, calendar_html, *, now=_SYSTEM_CLOCK):
     """Both release formats must agree with the independent official calendar."""
     from bs4 import BeautifulSoup
     checked = _now(now)
@@ -458,7 +474,7 @@ def _japan_labour_calendar(period, released, calendar_html, *, now=None):
             'next_due_at': datetime.combine(next_day, datetime.min.time(), ZoneInfo('Asia/Tokyo')).astimezone(timezone.utc).isoformat()}
 
 
-def parse_japan_labour(content, release, *, now=None):
+def parse_japan_labour(content, release, *, now=_SYSTEM_CLOCK):
     """Read official historical 1-a-1 SA both-sexes rate; reject incomplete periods."""
     from openpyxl import load_workbook
     checked = _now(now)
@@ -542,7 +558,7 @@ def parse_japan_labour(content, release, *, now=None):
             'publication_basis': release.get('publication_basis')}
 
 
-def fetch_japan_labour(*, now=None, session=None):
+def fetch_japan_labour(*, now=_SYSTEM_CLOCK, session=None):
     checked = _now(now)
     transport = session or requests
     pages = []

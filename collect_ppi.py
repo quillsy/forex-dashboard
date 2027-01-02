@@ -14,7 +14,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 from ppi_international import ONS, OGL, BFS, CH_PACKAGES, DATA, FILES, SERIES, read, rows_for, window
-from ppi_export import parse_ppi_json
+from ppi_export import ATTEMPTS, ATTEMPT_LIMIT, RELEASE_WAIT, REPLIES, parse_ppi_json
 from research_clock import instant, stamp as read_stamp
 from ppi_us import BLS_API, BLS_SERIES_IDS, research_snapshot
 
@@ -24,7 +24,6 @@ CH_EXCLUSION = ("2) Total ohne Rohstoffe sowie rohstoffnahe und schwankungsinten
                 "(insbesondere landwirtschaftliche Produkte, Fleisch, Mineralölprodukte, Metalle, Gas).")
 MONTHS = "Jan. Feb. März April Mai Juni Juli Aug. Sept. Okt. Nov. Dez.".split()
 MONTH_NAMES = "Januar Februar März April Mai Juni Juli August September Oktober November Dezember".split()
-ATTEMPTS = "ppi_attempts.json"
 CONTACT = "https://forex-dashboard-kmqlvrxygvgvsvygpzqed6.streamlit.app/?embed=true&fx_contact=ppi"
 UK_MONTHS = "January February March April May June July August September October November December".split()
 
@@ -353,7 +352,7 @@ def _reserve(folder, now):
         if not schedule:
             continue
         period, start, _ = schedule
-        if attempts[currency]["period"] >= period or now < start + timedelta(minutes=15):
+        if attempts[currency]["period"] >= period or now < start + RELEASE_WAIT:
             continue
         existing = read(folder / FILES[currency])
         issue = _predecessor_issue(existing, attempts[currency]["period"])
@@ -403,8 +402,9 @@ def refresh(folder, currency, now, fetch=request, *, clock=None):
     require(callable(clock))
     attempt = ledger(folder)[currency]
     start = read_stamp(attempt["started_at"])
-    period, _, _ = window(currency, now)
-    require(timedelta(0) <= now - start < timedelta(minutes=15) and period == attempt["period"])
+    period, released, _ = window(currency, now)
+    require(instant(released) + RELEASE_WAIT <= start <= now < start + ATTEMPT_LIMIT
+            and period == attempt["period"])
     path = folder / FILES[currency]
     old = read(path)
     require(_predecessor_issue(old, period) is None and old["period"] < period)
@@ -412,11 +412,13 @@ def refresh(folder, currency, now, fetch=request, *, clock=None):
     # The reservation must still be valid after each transfer and after parsing.
     last = now
 
-    def checked_time():
+    replies = []
+
+    def checked_time(received=None):
         nonlocal last
         require(ledger(folder)[currency] == attempt and read(path) == old)
-        sampled = instant(clock())
-        require(last <= sampled < start + timedelta(minutes=15))
+        sampled = instant(clock()) if received is None else received
+        require(last <= sampled < start + ATTEMPT_LIMIT)
         schedule = window(currency, sampled)
         require(schedule and schedule[0] == period)
         last = sampled
@@ -424,19 +426,25 @@ def refresh(folder, currency, now, fetch=request, *, clock=None):
 
     def guarded_fetch(*args, **kwargs):
         nonlocal claimed
+        require(len(replies) < REPLIES[currency])
         checked_time()
         if not claimed:
             claim_once(folder, currency, period, start)
             claimed = True
             checked_time()
         response = fetch(*args, **kwargs)
-        checked_time()
+        # Sample immediately after the complete body, before further parsing.
+        received = instant(clock())
+        require(type(response) is bytes and response)
+        replies.append(checked_time(received).isoformat())
         return response
 
     updated = collect(currency, now, guarded_fetch)
-    require(claimed)
+    require(claimed and len(replies) == REPLIES[currency])
     completed = checked_time()
     updated["retrieved_at"] = completed.isoformat()
+    updated["receipt"] = dict(currency=currency, period=period, reserved_at=start.isoformat(),
+                              responses_at=replies, checked_at=completed.isoformat())
     require(updated["period"] == period and len(rows_for(currency, updated, completed)) == 2)
     save(path, updated)
 
