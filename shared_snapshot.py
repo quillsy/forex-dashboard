@@ -25,9 +25,11 @@ FILES = ('live_core_data.json', 'data_collection_status.json', '.policy_rates_ca
 MAX_BYTES = 2 * 1024 * 1024
 POLL_SECONDS = 300
 SHA = re.compile(r'[0-9a-f]{40}')
-RECORD = set('factor score validation reason freshness checked_at last_attempt_at published_at next_due_at expires_at observation last_error release_frontier treasury_conflict treasury_comparison'.split())
+RECORD = set('factor score validation reason freshness checked_at last_attempt_at published_at next_due_at expires_at observation last_error release_frontier pending_hicp_asset excluded_hicp_asset unresolved_hicp treasury_conflict treasury_comparison'.split())
 FRONTIER = set('source series_id date latest_date next_due_at next_due_precision'.split())
 FRONTIER_SERIES = {
+    ('AUD', 'Inflation'): ('Australian Bureau of Statistics headline CPI YoY', 'CPI/3.10001.10.50.M'),
+    ('CHF', 'Inflation'): ('BFS', 'BFS:HICP:CH:_T:M:RCH_A'),
     ('AUD', 'Arbeitsmarkt'): ('ABS', 'LF:M13.3.1599.20.AUS.M'),
     ('AUD', 'GDP'): ('ABS', 'ANA_AGG:M1.GPM.20.AUS.Q'),
     ('NZD', 'Arbeitsmarkt'): ('Stats NZ', 'HLFS:unemployment_rate:Total:SA:Q'),
@@ -48,8 +50,16 @@ class Invalid(ValueError):
 
 
 def _time(value):
-    if not isinstance(value, str):
+    # Snapshot clocks are UTC. Reject alternate separators and offsets before
+    # fromisoformat can normalize malformed instants or truncate fractions.
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:[.][0-9]{1,6})?)?"
+            r"(?:Z|[+]00:00)", value):
         raise Invalid()
+    # Only after UTC and precision have been checked. Keep the wire
+    # representation intact for the document and its original receipt.
+    if '.' in value:
+        value = re.sub(r'[.]([0-9]+)', lambda m: '.' + m[1].ljust(6, '0'), value)
     dt = datetime.fromisoformat(value.replace('Z', '+00:00'))
     if dt.tzinfo is None or dt.utcoffset() != timedelta(0):
         raise Invalid()
@@ -151,7 +161,8 @@ def _frontier_day(value, completed):
 
 
 def _validate_frontier(frontier, currency, factor, completed):
-    _keys(frontier, FRONTIER, FRONTIER)
+    fields = FRONTIER | {'published_at'} if (currency, factor) == ('CHF', 'Inflation') else FRONTIER
+    _keys(frontier, fields, fields)
     _scalars(frontier)
     if factor == 'Geldpolitik':
         import live_data
@@ -165,7 +176,18 @@ def _validate_frontier(frontier, currency, factor, completed):
     latest = _frontier_day(frontier['latest_date'], completed)
     if latest < reference or frontier['next_due_precision'] not in FRONTIER_PRECISIONS:
         raise Invalid()
-    if currency == 'EUR' and factor in ('GDP', 'Inflation', 'Arbeitsmarkt'):
+    if (currency, factor) == ('AUD', 'Inflation'):
+        import live_data
+        if frontier != live_data._read_frontier(factor, frontier):
+            raise Invalid()
+        return
+    swiss = (currency, factor) == ('CHF', 'Inflation')
+    if swiss:
+        import live_data
+        published = _time(frontier['published_at'])
+        if reference != latest or published > completed or not live_data._swiss_publication(reference, published):
+            raise Invalid()
+    if swiss or (currency == 'EUR' and factor in ('GDP', 'Inflation', 'Arbeitsmarkt')):
         import calendar
         if (frontier['next_due_at'] is not None or frontier['next_due_precision'] is not None
                 or any((factor == 'GDP' and day.month not in (3, 6, 9, 12))
@@ -204,6 +226,19 @@ def _validate(documents, now):
             if record['validation'] not in {'VALID', 'UNVERIFIED', 'SOURCE_UNAVAILABLE', 'FAILED'}:
                 raise Invalid()
             _scalars(record, {'observation', 'release_frontier', 'treasury_conflict', 'treasury_comparison'})
+            for marker, reason in (('pending_hicp_asset', live_data._SWISS_PENDING),
+                                   ('excluded_hicp_asset', live_data._SWISS_INTERRUPTED),
+                                   ('unresolved_hicp', live_data._SWISS_UNKNOWN)):
+                if marker in record and (
+                        (currency, factor) != ('CHF', 'Inflation')
+                        or (record[marker] is not True if marker == 'unresolved_hicp'
+                            else not live_data._swiss_asset_id(record[marker]))
+                        or live_data._strict_stamp(record.get('last_attempt_at')) is None
+                        or record['validation'] != 'UNVERIFIED' or record['score'] is not None
+                        or record['observation'] != {} or record.get('reason') != reason
+                        or set(record) - {'score', 'validation', 'observation', 'last_attempt_at',
+                                          'reason', marker, 'release_frontier'}):
+                    raise Invalid()
             if 'treasury_comparison' in record and (
                     (currency, factor) != ('USD', 'Geldpolitik')
                     or not live_data._valid_treasury_comparison(record, completed)):
@@ -223,6 +258,13 @@ def _validate(documents, now):
                 _validate_frontier(record['release_frontier'], currency, factor, completed)
             observation = record['observation']
             _keys(observation, live_data.OBS_FIELDS)
+            if ((currency, factor) == ('AUD', 'Inflation') and 'release_frontier' in record
+                    and record['validation'] == 'VALID'):
+                floor = record['release_frontier']
+                if (floor['date'] != observation.get('date')
+                        or any(item.get('next_due_at') not in (None, floor['next_due_at'])
+                               for item in (record, observation))):
+                    raise Invalid()
             if any(isinstance(v, (dict, list)) for v in observation.values()):
                 raise Invalid()
             # Do not admit a bundle containing metadata the collector would
@@ -253,6 +295,12 @@ def _validate(documents, now):
                     _number(observation.get(field))
                 # Check the claim itself. A wrong score or series must not enter
                 # storage even if the incoming coverage count excludes this row.
+                if not live_data._source_check_matches(record, completed, currency, factor):
+                    raise Invalid()
+                if currency == 'AUD' and factor in ('Arbeitsmarkt', 'GDP'):
+                    if (not live_data._abs_window_matches(record, core)
+                            or live_data._macro_validation_error(currency, factor, record, completed)):
+                        raise Invalid()
                 if factor == 'Inflation' and live_data._macro_validation_error(currency, factor, record, completed):
                     raise Invalid()
     for field in live_data.BLS_ATTEMPT_FIELDS:
@@ -399,8 +447,8 @@ def _shared_manifest(root):
     return path, manifest
 
 
-def current_shared_directory(runtime_root):
-    """Return a verified existing generation; remote fields never select a path."""
+def _verified_shared_generation(runtime_root):
+    """Keep the original core and its immutable directory from the same validation."""
     try:
         path, manifest = _shared_manifest(Path(runtime_root))
         docs = {}
@@ -417,9 +465,14 @@ def current_shared_directory(runtime_root):
         completed = _validate(docs, datetime.now(timezone.utc))
         if completed != _time(manifest['completed_at']):
             raise Invalid()
-        return path
+        return path, docs[FILES[0]]
     except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError, AttributeError):
-        return None
+        return None, None
+
+
+def current_shared_directory(runtime_root):
+    """Return a verified existing generation; remote fields never select a path."""
+    return _verified_shared_generation(runtime_root)[0]
 
 
 class Limited(Exception):
@@ -542,6 +595,76 @@ def _throttled(root, attempted):
     return result
 
 
+def _check_abs_transition(old, incoming):
+    """An intervening unobserved refresh is possible only after the old batch."""
+    import live_data
+    for factor in ('Arbeitsmarkt', 'GDP'):
+        row = incoming['currencies']['AUD'][factor]
+        if (row.get('validation') == 'VALID' and row.get('last_error') == 'SOURCE_UNAVAILABLE'
+                and _time(row['checked_at']) <= _time(old['completed_at'])
+                and not live_data._abs_reuse_matches(old['currencies']['AUD'][factor], row)):
+            raise Invalid()
+
+
+def _check_inflation_transition(old, incoming):
+    """Do not lose a known release or reopen an interrupted Swiss file switch."""
+    import live_data
+    for currency in ('AUD', 'CHF'):
+        prior = old['currencies'][currency]['Inflation']
+        row = incoming['currencies'][currency]['Inflation']
+        before, after = prior.get('release_frontier'), row.get('release_frontier')
+        # Older collectors did not emit these two floors. The first upgraded
+        # record must still respect a validated original in the old batch.
+        new_format = after is not None or any(key in row for key in (
+            'pending_hicp_asset', 'excluded_hicp_asset', 'unresolved_hicp'))
+        if before is None and new_format and prior['validation'] == 'VALID':
+            before = live_data._read_frontier('Inflation', prior['observation'])
+        if before is None:
+            continue
+        if after is None or after['date'] < before['date']:
+            raise Invalid()
+        if after['date'] == before['date']:
+            if currency == 'CHF':
+                if _time(after['published_at']) < _time(before['published_at']):
+                    raise Invalid()
+            elif before['next_due_at'] is not None and (
+                    after['next_due_at'] is None or _time(after['next_due_at']) > _time(before['next_due_at'])):
+                raise Invalid()
+
+    _check_swiss_hold(old, incoming)
+
+
+def _check_swiss_hold(old, incoming):
+    """Only the confirmed selection, checked after the hold, can unlock a file."""
+    prior = old['currencies']['CHF']['Inflation']
+    row = incoming['currencies']['CHF']['Inflation']
+    pending = prior.get('pending_hicp_asset')
+    excluded = prior.get('excluded_hicp_asset')
+    if not (pending or excluded or prior.get('unresolved_hicp')):
+        return
+    if row['validation'] != 'VALID':
+        # Continuing a hold cannot establish a newer period or revision.
+        if row.get('release_frontier') != prior.get('release_frontier'):
+            raise Invalid()
+        if prior.get('unresolved_hicp') and row.get('unresolved_hicp'):
+            return
+        if pending and row.get('pending_hicp_asset') == pending:
+            return
+        if excluded and (row.get('excluded_hicp_asset') == excluded
+                         or row.get('pending_hicp_asset') not in (None, excluded)):
+            return
+        raise Invalid()
+    import live_data
+    from official_hicp import BFS_ASSET_BASE
+    url = row['observation']['source_url']
+    if (prior.get('unresolved_hicp') or 'release_frontier' not in row or row.get('last_error')
+            or _time(row['checked_at']) <= _time(old['completed_at'])
+            or (pending and url != BFS_ASSET_BASE + pending + '/master')
+            or (excluded and url == BFS_ASSET_BASE + excluded + '/master')
+            or not live_data.eligible(row, _time(incoming['completed_at']), 'Inflation', 'CHF', batch=incoming)[0]):
+        raise Invalid()
+
+
 def _check_treasury_transition(old, incoming, completed):
     """A newer collector timestamp alone cannot resolve a known disagreement."""
     import live_data
@@ -629,7 +752,10 @@ def refresh_shared_snapshot(now=None, root=None, client=None):
                     previous = (old / FILES[0]).read_bytes()
                     if hashlib.sha256(previous).hexdigest() != prior['hashes'][FILES[0]]:
                         raise Invalid()
-                    _check_treasury_transition(_decode(previous), docs[FILES[0]], completed)
+                    previous_core = _decode(previous)
+                    _check_abs_transition(previous_core, docs[FILES[0]])
+                    _check_inflation_transition(previous_core, docs[FILES[0]])
+                    _check_treasury_transition(previous_core, docs[FILES[0]], completed)
                 target = _generation(root, commit)
                 target.parent.mkdir(exist_ok=True)
                 if target.exists():
@@ -797,7 +923,14 @@ def bundled_snapshot_directory(source, runtime_root):
                 raise Invalid()
             raw[name] = value
         documents = {name: _decode(value) for name, value in raw.items()}
-        _validate(documents, datetime.now(timezone.utc))
+        completed = _validate(documents, datetime.now(timezone.utc))
+        # On a tie the UI can select the bundled copy. It must not bypass
+        # a known hold just because the transport changed.
+        _, previous = _verified_shared_generation(root)
+        if previous is not None and completed >= _time(previous['completed_at']):
+            _check_abs_transition(previous, documents[FILES[0]])
+            _check_inflation_transition(previous, documents[FILES[0]])
+            _check_treasury_transition(previous, documents[FILES[0]], completed)
         hashes = {name: hashlib.sha256(value).hexdigest() for name, value in raw.items()}
         identity = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
         base = root / 'bundled-snapshots'

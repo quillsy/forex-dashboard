@@ -275,6 +275,24 @@ def parse_abs_cpi(payload, now=None):
     return _result(records, now, "Australian Bureau of Statistics headline CPI YoY", "CPI/3.10001.10.50.M")
 
 
+def abs_cpi_cutoff(reference):
+    """Upper bound for reusing an old Australian CPI, never proof of a release.
+
+    Source: ABS_RELEASES_URL. These Sydney clocks were recorded by the
+    collector before each deadline. Retain prior boundaries even after the
+    index rolls forward. Do not extrapolate to unobserved months.
+    """
+    day = {
+        "2026-07": (2026, 9, 30),
+        "2026-08": (2026, 10, 28),
+        "2026-09": (2026, 11, 25),
+        "2026-10": (2027, 1, 6),
+    }.get(reference) if isinstance(reference, str) else None
+    if day is None:
+        return None
+    return datetime(*day, 11, 30, tzinfo=ZoneInfo("Australia/Sydney")).astimezone(timezone.utc)
+
+
 def parse_abs_release_index(html):
     """Read the current monthly CPI period and next UTC deadline from ABS."""
     page = BeautifulSoup(html, "html.parser")

@@ -12,7 +12,7 @@ from pathlib import Path
 from contextvars import ContextVar
 
 import requests as http
-from source_contracts import held_factor_payload, publication_hold
+from source_contracts import held_factor_payload, publication_hold, us_cpi_annual_error
 
 MODEL = "CORE_V2_8_2026_09"
 PATH = Path("live_core_data.json")
@@ -165,6 +165,9 @@ def _load_file(path):
         data = json.loads(Path(path).read_text())
         if not isinstance(data, dict) or data.get("model_version") != MODEL:
             return {}
+        # Operational HICP replacement checkpoints are not completed data.
+        if any(key in data for key in ("hicp_reservation", "hicp_discovery", "hicp_initializing")):
+            raise RuntimeError("NEW_RELEASE_STATE_REQUIRES_UPDATED_COLLECTOR")
         # Local caches bypass shared bundle validation. Strip blocked values
         # and untrusted text without discarding other, independent factors.
         currencies = data.get("currencies", {})
@@ -227,9 +230,106 @@ def load(path=PATH):
     return _load_file(path)
 
 
+def _strict_stamp(value):
+    """Allow explicit ISO instants only. fromisoformat normalizes invalid offsets."""
+    # The project requires an explicit known offset. Reject the unknown
+    # local offset before datetime normalizes it to +00:00.
+    if not isinstance(value, str) or value.endswith("-00:00") or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:[.][0-9]{1,6})?)?"
+            r"(?:Z|[+-](?:(?:0[0-9]|1[0-3]):[0-5][0-9]|14:00))", value):
+        return None
+    if "." in value:
+        value = re.sub(r"[.]([0-9]+)", lambda m: "." + m[1].ljust(6, "0"), value)
+    return timestamp(value)
+
+
+def _source_check_required(currency, factor):
+    """Direct macro parsers stamp each reading. Other feeds use the factor clock."""
+    return currency in CURRENCIES and (
+        factor == "GDP"
+        or (factor == "Arbeitsmarkt" and currency != "USD")
+        or (factor == "Inflation" and currency in ("EUR", "CHF", "JPY", "AUD"))
+    )
+
+
+def _observation_known_by(observation, completed, currency=None, factor=None):
+    """A missing source clock is allowed only for feeds without their own timestamp."""
+    if not isinstance(observation, dict) or completed is None:
+        return False
+    if observation.get("checked_at") is None:
+        return not _source_check_required(currency, factor)
+    stamp = _strict_stamp(observation["checked_at"])
+    return stamp is not None and stamp <= completed
+
+
+def _source_check_matches(record, completed, currency, factor):
+    observation = record.get("observation", {})
+    if not _observation_known_by(observation, completed, currency, factor):
+        return False
+    if not _source_check_required(currency, factor):
+        return True
+    # A cached success may predate this run. Compare with its original
+    # factor check, never the retry time or the time the page was opened.
+    checked = _strict_stamp(record.get("checked_at"))
+    return checked is not None and checked <= _strict_stamp(observation["checked_at"])
+
+
+def _confirmed_check(record, now, batch=None, currency=None, factor=None):
+    instant = _strict_stamp(record.get("checked_at"))
+    if instant is None or instant > now:
+        return None
+    if isinstance(batch, dict) and "completed_at" in batch:
+        end = _strict_stamp(batch["completed_at"])
+        if (end is None or not instant <= end <= now
+                or not _source_check_matches(record, end, currency, factor)):
+            return None
+    return instant
+
+
+def _abs_window_matches(record, batch):
+    """The collector stamps the factor first and the ABS observation during I/O."""
+    observation = record.get("observation")
+    if not isinstance(observation, dict) or not isinstance(batch, dict):
+        return False
+    start = _strict_stamp(batch.get("last_attempt_at"))
+    end = _strict_stamp(batch.get("completed_at"))
+    checked = _strict_stamp(record.get("checked_at"))
+    attempted = _strict_stamp(record.get("last_attempt_at"))
+    received = _strict_stamp(observation.get("checked_at"))
+    if (None in (start, end, checked, attempted, received)
+            or not checked <= received <= end or attempted != start or start > end):
+        return False
+    for field in ("published_at", "next_due_at"):
+        outer, inner = record.get(field), observation.get(field)
+        if outer is None and inner is None:
+            continue
+        if _strict_stamp(outer) is None or _strict_stamp(outer) != _strict_stamp(inner):
+            return False
+    published = _strict_stamp(observation.get("published_at"))
+    if published is not None and published > received:
+        return False
+    if record.get("last_error") == "SOURCE_UNAVAILABLE":
+        return received < start
+    return record.get("last_error") is None and checked == start
+
+
+def _abs_reuse_matches(previous, current):
+    """Only attempt metadata may change when carrying an old check across an outage."""
+    if not isinstance(previous, dict) or previous.get("validation") != "VALID":
+        return False
+    ignored = {"last_error", "last_attempt_at"}
+    return all(current.get(k) == previous.get(k) for k in (set(previous) | set(current)) - ignored)
+
+
 def _macro_validation_error(currency, factor, record, completed):
     """Recheck the original instrument and fixed score at the batch cut-off."""
     from pair_comparison import observation_reading
+    if currency == "CHF" and factor == "Inflation" and not _swiss_hicp_contract(record):
+        return "Schweizer HVPI oder Veröffentlichung nicht bestätigt"
+    if (currency, factor) == ("USD", "Inflation"):
+        error = us_cpi_annual_error(record.get("observation"))
+        if error:
+            return error
     reading = observation_reading(currency, factor, record.get("observation"), completed)
     if reading is None:
         return "Makroreihe, Quelle oder Bezugszeitraum nicht bestätigt"
@@ -257,6 +357,12 @@ def _validated_view(data, directory):
             for factor in ("Inflation", "Arbeitsmarkt", "GDP"):
                 record = records.get(factor)
                 if not isinstance(record, dict) or record.get("validation") != "VALID":
+                    continue
+                if currency == "AUD" and factor in ("GDP", "Arbeitsmarkt") and not _abs_window_matches(record, batch):
+                    record.update(validation="UNVERIFIED", reason="ABS-Prüfzeiten passen nicht zum Datenlauf")
+                    continue
+                if not _source_check_matches(record, completed, currency, factor):
+                    record.update(validation="UNVERIFIED", reason="Prüfzeit der Datenquelle fehlt oder ist ungültig")
                     continue
                 error = _macro_validation_error(currency, factor, record, completed)
                 if error:
@@ -667,14 +773,22 @@ def _bls_budget_marker(data, kind, factor, now):
 
 def _source_due(record, observation):
     """Neither copy of a release deadline may extend the other one."""
-    outer = timestamp(record.get("next_due_at"))
-    inner = timestamp(observation.get("next_due_at"))
+    outer = _strict_stamp(record.get("next_due_at"))
+    inner = _strict_stamp(observation.get("next_due_at"))
     if ((outer is None and record.get("next_due_at") is not None)
             or (inner is None and observation.get("next_due_at") is not None)):
         return None
-    if outer is None:
-        return inner
-    return min(outer, inner) if inner is not None else outer
+    bound = None
+    if record.get("factor") == "Inflation" and observation.get("series_id") == "CPI/3.10001.10.50.M":
+        from official_inflation import abs_cpi_cutoff
+        day = observation.get("date")
+        bound = abs_cpi_cutoff(day[:7]) if isinstance(day, str) else None
+        floor = _read_frontier("Inflation", record.get("release_frontier"))
+        if floor and (floor["source"], floor["series_id"]) == _AUD_CPI[1:] and floor["date"] == day:
+            saved = _strict_stamp(floor["next_due_at"])
+            if saved is not None and (bound is None or saved < bound):
+                bound = saved
+    return min((v for v in (outer, inner, bound) if v is not None), default=None)
 
 
 def eligible(record, now=None, factor=None, currency=None, *, batch=None):
@@ -691,6 +805,12 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     rights_hold = publication_hold(currency, factor if factor is not None else record.get("factor"))
     if rights_hold:
         return False, rights_hold
+    if "unresolved_hicp" in record:
+        return False, _SWISS_UNKNOWN
+    if "excluded_hicp_asset" in record:
+        return False, _SWISS_INTERRUPTED
+    if "pending_hicp_asset" in record:
+        return False, _SWISS_PENDING
     monetary = (factor if factor is not None else record.get("factor")) == "Geldpolitik"
     if monetary and (record.get("validation") != "VALID" or number(record.get("score")) is None):
         reason = record.get("reason")
@@ -760,6 +880,9 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
         if (currency not in (None, "EUR") or
                 not _ea21_monthly_contract(record, identity, strict=record.get("release_frontier") is not None)):
             return False, "Eurostat: Monatsreihe oder Veröffentlichungstermin widersprüchlich"
+    elif identity == _SWISS_HICP:
+        if currency not in (None, "CHF") or not _swiss_hicp_contract(record):
+            return False, "Schweizer HVPI oder Veröffentlichung nicht bestätigt"
     elif identity in _PERIOD_ONLY_FRONTIER_SERIES:
         if not _ea21_gdp_observation(observation):
             return False, "Eurostat-GDP: Originalreihe oder Quartalsdefinition widersprüchlich"
@@ -844,24 +967,31 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
     if reference > now or record.get("freshness") not in ("FRESH", "AGING"):
         return False, "Referenzperiode oder Altersprüfung ungültig"
     if record.get("release_frontier") is not None:
-        frontier = _release_frontier(factor, record["release_frontier"])
+        frontier = _read_frontier(factor, record["release_frontier"])
         if (frontier is None
-                or (currency is not None and _RELEASE_FRONTIER_SERIES.get(
+                or (currency is not None and _READ_FRONTIER_SERIES.get(
                     (factor, frontier["source"], frontier["series_id"])) != currency)
                 or (observation.get("source"), observation.get("series_id"))
                 != (frontier["source"], frontier["series_id"])):
             return False, "Gespeicherter Veröffentlichungstermin oder Reihenbezug ungültig"
         old_reference = datetime.strptime(frontier["date"], "%Y-%m-%d").replace(tzinfo=timezone.utc)
         latest_reference = datetime.strptime(frontier["latest_date"], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        if identity == _AUD_CPI and reference != latest_reference:
+            return False, "Australien · Inflationsmonat und gespeicherter Stand widersprechen sich"
         if reference < latest_reference:
             return False, "Ältere Referenzperiode als bereits geprüft"
         frontier_due = timestamp(frontier["next_due_at"])
         if reference <= old_reference and frontier_due is not None and now >= frontier_due:
+            if identity == _AUD_CPI:
+                return False, _AUD_CPI_DUE
             return False, "Bekannte Folge-Veröffentlichung fällig; neue Referenzperiode nicht bestätigt"
-    if any(record.get(field) is not None and timestamp(record[field]) is None
+    if any(record.get(field) is not None and _strict_stamp(record[field]) is None
            for field in ("published_at", "next_due_at", "checked_at", "expires_at")):
         return False, "Ungültige Zeitangabe"
-    checked = timestamp(record.get("checked_at"))
+    checked = _strict_stamp(record.get("checked_at"))
+    if (identity in (_AUD_CPI, _SWISS_HICP) and "release_frontier" in record
+            and batch is not None and _confirmed_check(record, now, batch, currency, factor) is None):
+        return False, "Erfolgreiche Aktualitätsprüfung fehlt"
     if checked is None or checked > now:
         return False, "Erfolgreiche Aktualitätsprüfung fehlt"
     if factor == "Geldpolitik":
@@ -933,19 +1063,26 @@ def eligible(record, now=None, factor=None, currency=None, *, batch=None):
                 return False, "ONS-Q2-Revision vor dem amtlichen Veröffentlichungstermin"
             if now >= Q2_2026_REVISION_DUE and (not revised or checked < Q2_2026_REVISION_DUE):
                 return False, "ONS-Q2-Revision fällig; aktueller QNA-Stand nicht bestätigt"
-    published = timestamp(record.get("published_at"))
-    source_published = timestamp(observation.get("published_at"))
-    if any(observation.get(field) is not None and timestamp(observation[field]) is None
-           for field in ("published_at", "next_due_at")):
+    published = _strict_stamp(record.get("published_at"))
+    source_published = _strict_stamp(observation.get("published_at"))
+    if any(observation.get(field) is not None and _strict_stamp(observation[field]) is None
+           for field in ("published_at", "next_due_at", "checked_at")):
         return False, "Ungültige Zeitangabe der Quelle"
     if any(stamp is not None and stamp > now for stamp in (published, source_published)):
         return False, "Veröffentlichung liegt in der Zukunft"
+    if currency == "AUD" and factor == "Inflation":
+        from official_inflation import abs_cpi_cutoff
+        limit = abs_cpi_cutoff(reference.strftime("%Y-%m"))
+        if limit is not None and now >= limit:
+            return False, _AUD_CPI_DUE
     due = _source_due(record, observation)
-    expires = timestamp(record.get("expires_at"))
+    expires = _strict_stamp(record.get("expires_at"))
     if expires is None or now >= expires:
         return False, "Altersgrenze überschritten"
     if due is not None:
         if now >= due:
+            if identity == _AUD_CPI:
+                return False, _AUD_CPI_DUE
             return False, "Neue Veröffentlichung oder Prüfung fällig"
     if (record.get("next_due_at") is None
             or requires_hourly_check(factor, observation)) and now - checked >= timedelta(hours=1):
@@ -1152,6 +1289,62 @@ def _ea21_monthly_contract(record, identity, *, strict):
             and obs.get("next_due_precision") in (None, schedule.get("next_due_precision")))
 
 
+_AUD_CPI = ("Inflation", "Australian Bureau of Statistics headline CPI YoY", "CPI/3.10001.10.50.M")
+_AUD_CPI_DUE = "Australien · Nächste Inflationsausgabe noch nicht bestätigt"
+_SWISS_HICP = ("Inflation", "BFS", "BFS:HICP:CH:_T:M:RCH_A")
+
+
+def _swiss_publication(day, stamp):
+    from zoneinfo import ZoneInfo
+    try:
+        return stamp is not None and day < stamp.astimezone(ZoneInfo("Europe/Zurich")).date()
+    except (ValueError, OverflowError):
+        return False
+
+
+_SWISS_UNKNOWN = "Schweizer HVPI · Erstauswahl nach Abbruch ungeklärt"
+_SWISS_INTERRUPTED = "Schweizer HVPI · Dateiwechsel nach Abbruch ungeklärt"
+_SWISS_PENDING = "Schweizer HVPI · neue Datei noch nicht bestätigt"
+
+
+def _swiss_asset_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,17}", value) is not None
+
+
+def _swiss_hicp_contract(record):
+    """Match the original Swiss monthly issue, independently of EA release dates."""
+    from calendar import monthrange
+    from official_hicp import BFS_ASSET_BASE, swiss_hicp_title_matches
+    obs = record.get("observation")
+    if not isinstance(obs, dict):
+        return False
+    try:
+        day = datetime.strptime(obs.get("date"), "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return False
+    published = _strict_stamp(obs.get("published_at"))
+    checked = _strict_stamp(obs.get("checked_at"))
+    url = obs.get("source_url")
+    value = number(obs.get("value"))
+    floor = record.get("release_frontier")
+    return ((obs.get("source"), obs.get("series_id")) == _SWISS_HICP[1:]
+            and day.isoformat() == obs["date"] and day.day == monthrange(day.year, day.month)[1]
+            and obs.get("reference_period") == obs["date"][:7]
+            and (floor is None or (isinstance(floor, dict) and floor.get("latest_date") == obs["date"]))
+            and swiss_hicp_title_matches(obs.get("source_title"))
+            and isinstance(url, str) and re.fullmatch(re.escape(BFS_ASSET_BASE) + r"[1-9][0-9]*/master", url) is not None
+            and obs.get("license") == "OPEN-BY" and obs.get("redistribution_status") == "permitted_with_attribution"
+            and obs.get("frequency") == "monthly" and obs.get("unit") == "annual percent change"
+            and obs.get("seasonal_adjustment") == "NSA" and type(obs.get("is_estimate")) is bool
+            and record.get("next_due_at") is None and obs.get("next_due_at") is None
+            and obs.get("next_due_precision") is None
+            and published is not None and published == _strict_stamp(record.get("published_at"))
+            and checked is not None and published <= checked
+            and _swiss_publication(day, published)
+            and (floor is None or published == _strict_stamp(floor.get("published_at")))
+            and value is not None and -25 <= value <= 25 and _score_matches(record, (value - 2.) * 50.))
+
+
 # Exact period-based surveys; revision-only series deliberately stay separate.
 _RELEASE_FRONTIER_SERIES = {
     **dict.fromkeys(_EA21_MONTHLY, "EUR"),
@@ -1173,6 +1366,7 @@ _PERIOD_ONLY_FRONTIER_SERIES = {
 # These original series require a new check even with a known release date.
 # A missing or false cache flag cannot turn off the source's own rule.
 _HOURLY_SERIES = frozenset({
+    _SWISS_HICP,
     *_PERIOD_ONLY_FRONTIER_SERIES,
     ("Inflation", "Statistics Canada", "v41690973"),
     ("GDP", "Statistics Canada", "v62305752"),
@@ -1240,6 +1434,44 @@ def _release_frontier(factor, candidate):
             "next_due_at": due.isoformat() if due is not None else None,
             "next_due_precision": precision if precision in (
                 "official_scheduled_time", "date_only_start_of_NZ_day", "date_only_start_of_AU_day") else None}
+
+
+# Reader-only support. The collector still uses _release_frontier and
+# _RELEASE_FRONTIER_SERIES, so it cannot emit these new public fields.
+_READ_FRONTIER_SERIES = {**_RELEASE_FRONTIER_SERIES, _AUD_CPI: "AUD", _SWISS_HICP: "CHF"}
+
+
+def _read_frontier(factor, candidate):
+    if not isinstance(candidate, dict):
+        return None
+    identity = (factor, candidate.get("source"), candidate.get("series_id"))
+    if identity not in (_AUD_CPI, _SWISS_HICP):
+        return _release_frontier(factor, candidate)
+    import calendar
+    try:
+        day = datetime.strptime(candidate.get("date"), "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+    if (candidate.get("date") != day.isoformat() or candidate.get("latest_date", day.isoformat()) != day.isoformat()
+            or candidate.get("next_due_precision") is not None):
+        return None
+    floor = dict(source=identity[1], series_id=identity[2], date=day.isoformat(),
+                 latest_date=day.isoformat(), next_due_at=None, next_due_precision=None)
+    if identity == _AUD_CPI:
+        if day.day != 1:
+            return None
+        if candidate.get("next_due_at") is not None:
+            due = _strict_stamp(candidate["next_due_at"])
+            if due is None or due.second or due.microsecond or due.date() <= day:
+                return None
+            floor["next_due_at"] = due.isoformat()
+    else:
+        published = _strict_stamp(candidate.get("published_at"))
+        if (day.day != calendar.monthrange(day.year, day.month)[1] or candidate.get("next_due_at") is not None
+                or not _swiss_publication(day, published)):
+            return None
+        floor["published_at"] = published.isoformat()
+    return floor
 
 
 def _observed_frontier(factor, observation):
@@ -1676,6 +1908,12 @@ def collect(app, path=PATH):
     from official_bls import BlsInvalid, REPORTS, _raw_decimal, fetch_release_state
     from provider_transport import CollectorTransport
     previous = load(path)
+    # This deployment can read the successor format but cannot preserve
+    # its locks while collecting. Stop before any source read or checkpoint.
+    if any({"release_frontier", "pending_hicp_asset", "excluded_hicp_asset", "unresolved_hicp"}
+           .intersection(previous.get("currencies", {}).get(code, {}).get("Inflation", {}))
+           for code in ("AUD", "CHF")):
+        raise RuntimeError("NEW_RELEASE_STATE_REQUIRES_UPDATED_COLLECTOR")
     checked_at = now_utc().isoformat()
     data = {"model_version": MODEL, "last_attempt_at": checked_at, "currencies": {}}
     metadata = {}

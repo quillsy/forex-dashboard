@@ -47,6 +47,13 @@ def policy_fixture(verified):
 
 def frontier(currency='AUD', factor='Arbeitsmarkt'):
     source, series_id = shared.FRONTIER_SERIES[(currency, factor)]
+    if (currency, factor) == ('AUD', 'Inflation'):
+        return {'source': source, 'series_id': series_id, 'date': '2025-11-01',
+                'latest_date': '2025-11-01', 'next_due_at': None, 'next_due_precision': None}
+    if (currency, factor) == ('CHF', 'Inflation'):
+        return {'source': source, 'series_id': series_id, 'date': '2025-11-30',
+                'latest_date': '2025-11-30', 'published_at': '2025-12-03T07:30:00+00:00',
+                'next_due_at': None, 'next_due_precision': None}
     if currency == 'EUR' and factor in ('GDP', 'Inflation', 'Arbeitsmarkt'):
         return {'source': source, 'series_id': series_id, 'date': '2025-12-31',
                 'latest_date': '2025-12-31', 'next_due_at': None, 'next_due_precision': None}
@@ -373,24 +380,66 @@ class SharedSnapshotTests(unittest.TestCase):
         docs = fixture()
         core, status = docs[shared.FILES[0]], docs[shared.FILES[1]]
         at = core['completed_at']
-        row = {'factor': 'Arbeitsmarkt', 'score': 20, 'validation': 'VALID',
+        row = {'factor': 'Arbeitsmarkt', 'score': 100 / 3, 'validation': 'VALID',
                'freshness': 'FRESH', 'checked_at': at, 'last_attempt_at': at,
                'published_at': None, 'next_due_at': None,
                'expires_at': '2026-04-01T00:00:00+00:00',
-               'observation': {'date': '2026-01-01', 'value': 4.0,
+               'observation': {'date': '2025-11-30', 'value': 4.0, 'checked_at': at,
+                               'frequency': 'monthly', 'reference_period': '2025-11',
+                               'seasonal_adjustment': 'SA',
+                               'source_url': 'https://data.api.abs.gov.au/rest/data/LF/M13.3.1599.20.AUS.M',
                                'unit': 'percent of labour force', 'source': 'ABS',
                                'series_id': 'LF:M13.3.1599.20.AUS.M'},
-               'release_frontier': frontier()}
+               'release_frontier': dict(frontier(), date='2025-11-30', latest_date='2025-11-30')}
         core['currencies']['AUD']['Arbeitsmarkt'] = row
         self.assertFalse(live_data.eligible(row, shared._time(at), 'Arbeitsmarkt', 'AUD')[0])
         self.assertEqual(shared._validate(docs, NOW), shared._time(at))
-        row['observation']['date'] = '2026-01-02'
-        row['release_frontier']['latest_date'] = '2026-01-02'
+        row['observation'].update(date='2025-12-31', reference_period='2025-12')
+        row['release_frontier']['latest_date'] = '2025-12-31'
         self.assertTrue(live_data.eligible(row, shared._time(at), 'Arbeitsmarkt', 'AUD')[0])
         core.update(status='PARTIAL', eligible_factors=1)
         status['last_run_status'] = 'PARTIAL'
         status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)
         self.assertEqual(shared._validate(docs, NOW), shared._time(at))
+        for invalid in (None, '', NOW.isoformat(), '2026-01-10T11:59:00'):
+            bad = copy.deepcopy(docs)
+            bad[shared.FILES[0]]['currencies']['AUD']['Arbeitsmarkt']['observation']['checked_at'] = invalid
+            with self.assertRaises(shared.Invalid):
+                shared._validate(bad, NOW)
+
+
+    def test_abs_outage_expiry_is_immutable_in_bundled_and_shared_updates(self):
+        def batch(at, row):
+            docs = fixture(at)
+            core, status = (docs[name] for name in shared.FILES[:2])
+            core['currencies']['AUD']['Arbeitsmarkt'] = row
+            core.update(status='PARTIAL', eligible_factors=1)
+            status['last_run_status'] = 'PARTIAL'
+            status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)
+            # Both versions are valid in isolation. Only the prior receipt can reveal the change.
+            self.assertEqual(shared._validate(docs, at), at)
+            for name, value in docs.items():
+                (checkout / name).write_text(json.dumps(value))
+            return docs
+
+        checkout = self.root / 'checkout'
+        checkout.mkdir()
+        obs = dict(date='2025-12-31', reference_period='2025-12', value=4.0, checked_at=NOW.isoformat(),
+                   frequency='monthly', seasonal_adjustment='SA', unit='percent of labour force',
+                   source='ABS', series_id='LF:M13.3.1599.20.AUS.M',
+                   source_url='https://data.api.abs.gov.au/rest/data/LF/M13.3.1599.20.AUS.M')
+        prior = live_data.build_record('Arbeitsmarkt', 100 / 3, obs, 'FRESH', NOW.isoformat(), currency='AUD')
+        self.assertEqual(self.refresh(Client(batch(NOW, prior)))['outcome'], 'UPDATED')
+        later = NOW + timedelta(minutes=6)
+        carried = dict(prior, last_attempt_at=later.isoformat(), last_error='SOURCE_UNAVAILABLE')
+        unchanged = batch(later, carried)
+        self.assertIsNotNone(shared.bundled_snapshot_directory(checkout, self.root))
+        expiry = shared._time(prior['expires_at'])
+        changed = batch(later, dict(carried, expires_at=(expiry - timedelta(minutes=1)).isoformat()))
+        self.assertIsNone(shared.bundled_snapshot_directory(checkout, self.root))
+        self.assertEqual(self.refresh(Client(changed, 'b' * 40), later)['outcome'], 'UNAVAILABLE')
+        self.assertEqual(shared.current_shared_directory(self.root).name, COMMIT)
+        self.assertEqual(self.refresh(Client(unchanged, 'c' * 40), later + timedelta(minutes=6))['outcome'], 'UPDATED')
 
     def test_release_frontier_exact_public_schema_and_identity(self):
         docs = fixture()
@@ -482,8 +531,184 @@ class SharedSnapshotTests(unittest.TestCase):
             status['last_run_status'] = 'PARTIAL'
             status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)
             shared._validate(docs, at)
+            checkout = self.root / 'checkout'
+            checkout.mkdir(exist_ok=True)
+            for name, value in docs.items():
+                (checkout / name).write_text(json.dumps(value))
+            self.assertEqual(shared.bundled_snapshot_directory(checkout, self.root) is not None, index == 3)
             result = self.refresh(Client(docs, str(index) * 40), at)
             self.assertEqual(result['outcome'], 'UPDATED' if index == 3 else 'UNAVAILABLE')
+
+    def _inflation_row(self, currency, when, asset='123'):
+        from official_hicp import BFS_ASSET_BASE, BFS_HICP_TITLE
+        from official_inflation import ABS_URL
+        floor = frontier(currency, 'Inflation')
+        obs = dict(source=floor['source'], series_id=floor['series_id'], date=floor['date'],
+                   reference_period=floor['date'][:7], checked_at=when.isoformat(), frequency='monthly', value=2.)
+        if currency == 'CHF':
+            obs.update(source_url=BFS_ASSET_BASE + asset + '/master', source_title=BFS_HICP_TITLE,
+                       license='OPEN-BY', redistribution_status='permitted_with_attribution', is_estimate=False,
+                       seasonal_adjustment='NSA', unit='annual percent change', published_at=floor['published_at'])
+        else:
+            obs.update(source_url=ABS_URL, unit='percent_yoy', seasonal_adjustment='unadjusted',
+                       next_due_at='2026-01-21T00:30:00+00:00')
+        row = live_data.build_record('Inflation', 0., obs, 'FRESH', when.isoformat(), currency=currency)
+        # During this deployment the writer must still use the old schema.
+        self.assertNotIn('release_frontier', row)
+        row['release_frontier'] = dict(floor, next_due_at=obs.get('next_due_at'))
+        return row
+
+    def test_inflation_readers_check_both_clocks_with_and_without_saved_frontier(self):
+        for saved in (False, True):
+            original = self._inflation_row('AUD', NOW)
+            if not saved:
+                original.pop('release_frontier')
+            self.assertTrue(live_data.eligible(original, NOW, 'Inflation', 'AUD')[0])
+            for bad in ('2026-01-08 02:00:00+00:00', '2026-01-08T02:00:00-00:00',
+                        '2026-01-08T02:00:00.0000000+00:00'):
+                with self.subTest(saved=saved, bad=bad):
+                    later = bad.replace('2026-01-08', '2026-01-21')
+                    self.assertFalse(live_data.eligible(dict(original, next_due_at=later), NOW, 'Inflation', 'AUD')[0])
+                    docs = fixture(NOW)
+                    row = copy.deepcopy(original)
+                    row['observation']['published_at'] = bad
+                    docs[shared.FILES[0]]['currencies']['AUD']['Inflation'] = row
+                    # A zero reported count cannot hide the malformed original.
+                    with self.assertRaises(shared.Invalid):
+                        shared._validate(docs, NOW)
+
+    def _assert_inflation_transition(self, currency, first, second, allowed):
+        def batch(when, row):
+            docs = fixture(when)
+            core, status = (docs[name] for name in shared.FILES[:2])
+            core['currencies'][currency]['Inflation'] = row
+            if row['validation'] == 'VALID':
+                core.update(status='PARTIAL', eligible_factors=1)
+                status['last_run_status'] = 'PARTIAL'
+                status['components']['live_core'].update(status='PARTIAL', eligible_factors=1)
+            # Only the transition should be able to fail, not either snapshot by itself.
+            self.assertEqual(shared._validate(docs, when), when)
+            return docs
+
+        later = NOW + timedelta(minutes=6)
+        previous, candidate = batch(NOW, first), batch(later, second)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            self.assertEqual(shared.refresh_shared_snapshot(NOW, root, Client(previous))['outcome'], 'UPDATED')
+            checkout = root / 'checkout'
+            checkout.mkdir()
+            for name, value in candidate.items():
+                (checkout / name).write_text(json.dumps(value))
+            self.assertEqual(shared.bundled_snapshot_directory(checkout, root) is not None, allowed)
+            result = shared.refresh_shared_snapshot(later, root, Client(candidate, 'b' * 40))
+            self.assertEqual(result['outcome'], 'UPDATED' if allowed else 'UNAVAILABLE')
+            active = shared.current_shared_directory(root)
+            self.assertEqual(active.name, 'b' * 40 if allowed else COMMIT)
+
+    def test_inflation_upgrade_is_optional_until_a_floor_is_known(self):
+        for currency in ('AUD', 'CHF'):
+            first = self._inflation_row(currency, NOW)
+            second = self._inflation_row(currency, NOW + timedelta(minutes=6))
+            for before, after in ((False, False), (False, True), (True, False), (True, True)):
+                with self.subTest(currency=currency, before=before, after=after):
+                    left, right = copy.deepcopy(first), copy.deepcopy(second)
+                    if not before:
+                        left.pop('release_frontier')
+                    if not after:
+                        right.pop('release_frontier')
+                    self._assert_inflation_transition(currency, left, right, not before or after)
+
+    def test_inflation_floor_cannot_retreat_even_during_an_outage(self):
+        for currency in ('AUD', 'CHF'):
+            first = self._inflation_row(currency, NOW)
+            blocked = fixture(NOW + timedelta(minutes=6))[shared.FILES[0]]['currencies'][currency]['Inflation']
+            floor = first['release_frontier']
+            if currency == 'AUD':
+                invalid = (dict(date='2025-10-01', latest_date='2025-10-01'),
+                           dict(next_due_at=None), dict(next_due_at='2026-01-22T00:30:00+00:00'))
+                valid = dict(next_due_at='2026-01-20T00:30:00+00:00')
+            else:
+                invalid = (dict(date='2025-10-31', latest_date='2025-10-31'),
+                           dict(published_at='2025-12-03T07:29:00+00:00'))
+                valid = dict(published_at='2025-12-03T07:31:00+00:00')
+            self._assert_inflation_transition(currency, first, blocked, False)
+            legacy = copy.deepcopy(first)
+            legacy.pop('release_frontier')
+            for change in (*invalid, valid):
+                with self.subTest(currency=currency, change=change):
+                    row = dict(blocked, release_frontier=dict(floor, **change))
+                    self._assert_inflation_transition(currency, first, row, change == valid)
+                    self._assert_inflation_transition(currency, legacy, row, change == valid)
+            later = '2025-12-01' if currency == 'AUD' else '2025-12-31'
+            successor = dict(floor, date=later, latest_date=later, next_due_at=None)
+            if currency == 'CHF':
+                successor['published_at'] = '2026-01-08T07:30:00+00:00'
+            self._assert_inflation_transition(currency, first, dict(blocked, release_frontier=successor), True)
+
+    def test_swiss_hold_needs_a_new_verified_read_of_the_permitted_file(self):
+        at = NOW.isoformat()
+        later = NOW + timedelta(minutes=6)
+        original = self._inflation_row('CHF', NOW)
+        pending = dict(score=None, observation={}, validation='UNVERIFIED',
+                       last_attempt_at=at, reason=live_data._SWISS_PENDING, pending_hicp_asset='124',
+                       release_frontier=original['release_frontier'])
+        excluded = dict(score=None, observation={}, validation='UNVERIFIED',
+                        last_attempt_at=at, reason=live_data._SWISS_INTERRUPTED, excluded_hicp_asset='123',
+                        release_frontier=original['release_frontier'])
+        unresolved = dict(score=None, observation={}, validation='UNVERIFIED',
+                          last_attempt_at=at, reason=live_data._SWISS_UNKNOWN, unresolved_hicp=True)
+        legacy = copy.deepcopy(original)
+        legacy.pop('release_frontier')
+        self._assert_inflation_transition('CHF', legacy, pending, True)
+        no_history = dict(pending)
+        no_history.pop('release_frontier')
+        self._assert_inflation_transition('CHF', legacy, no_history, False)
+        for first in (pending, excluded, unresolved):
+            for asset in ('123', '124', '125'):
+                for evidence in (True, False):
+                    with self.subTest(hold=first['reason'], asset=asset, evidence=evidence):
+                        row = self._inflation_row('CHF', later, asset)
+                        if not evidence:
+                            row.pop('release_frontier')
+                        allowed = evidence and (first is pending and asset == '124'
+                                                or first is excluded and asset != '123')
+                        self._assert_inflation_transition('CHF', first, row, allowed)
+            self._assert_inflation_transition('CHF', first, first, True)
+        self._assert_inflation_transition('CHF', pending, self._inflation_row('CHF', NOW, '124'), False)
+        self._assert_inflation_transition('CHF', pending, dict(self._inflation_row('CHF', later, '124'),
+                                                               last_error='SOURCE_UNAVAILABLE'), False)
+        self._assert_inflation_transition('CHF', pending, dict(pending, pending_hicp_asset='125'), False)
+        self._assert_inflation_transition('CHF', excluded, pending, True)
+        self._assert_inflation_transition('CHF', excluded, dict(pending, pending_hicp_asset='123'), False)
+
+    def test_bridge_never_emits_the_new_inflation_fields_or_rewrites_a_successor_cache(self):
+        path = self.root / 'offline.json'
+        for cc in ('CHF', 'AUD'):
+            row = self._inflation_row(cc, NOW)
+            prior = copy.deepcopy(row)
+            prior.pop('release_frontier')
+            for status, value in (('VALID', 0.), ('SOURCE_UNAVAILABLE', None), ('UNVERIFIED', None)):
+                built = live_data.build_record('Inflation', value, prior['observation'] if value == 0. else {},
+                                               'FRESH', NOW.isoformat(), previous=prior, validation=status, currency=cc)
+                self.assertNotIn('release_frontier', built)
+            core = fixture(NOW)[shared.FILES[0]]
+            core['currencies'][cc]['Inflation'] = row
+            path.write_text(json.dumps(core))
+            original = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, '^NEW_RELEASE_STATE_REQUIRES_UPDATED_COLLECTOR$'):
+                live_data.collect(None, path)
+            self.assertEqual(path.read_bytes(), original)
+        for marker in ('pending_hicp_asset', 'excluded_hicp_asset', 'unresolved_hicp',
+                       'hicp_reservation', 'hicp_discovery', 'hicp_initializing'):
+            core = fixture(NOW)[shared.FILES[0]]
+            target = core if marker.startswith('hicp_') else core['currencies']['CHF']['Inflation']
+            target[marker] = True if marker in ('unresolved_hicp', 'hicp_initializing') else '123'
+            path.write_text(json.dumps(core))
+            original = path.read_bytes()
+            with self.assertRaisesRegex(RuntimeError, '^NEW_RELEASE_STATE_REQUIRES_UPDATED_COLLECTOR$'):
+                live_data.collect(None, path)
+            self.assertEqual(path.read_bytes(), original)
+
 
     def test_persistent_poll_and_sha_change_rollback(self):
         self.assertEqual(self.refresh()['outcome'], 'UPDATED')

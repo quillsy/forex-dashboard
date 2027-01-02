@@ -197,10 +197,20 @@ class EurostatPeriodFloorTests(unittest.TestCase):
         after = datetime(2027, 1, 6, 12, tzinfo=timezone.utc)
         labour = record("Arbeitsmarkt", "2026-10", now=after)
         self.assertTrue(live.eligible(labour, after, "Arbeitsmarkt", "EUR")[0])
-        swiss = live.build_record("Inflation", 0.0, {
-            "date": "2026-11-30", "value": 0.0, "source": "BFS",
-            "series_id": "BFS:HICP:CH:_T:M:RCH_A"}, "FRESH", after.isoformat())
+        swiss = swiss_record(after)
         self.assertTrue(live.eligible(swiss, after, "Inflation", "CHF")[0])
+
+
+def swiss_record(at, day="2026-11-30", value=2., prior=None):
+    from official_hicp import BFS_HICP_TITLE, BFS_ASSET_BASE
+    publication = "2026-12-03" if day == "2026-11-30" else "2026-11-03"
+    obs = dict(source="BFS", series_id="BFS:HICP:CH:_T:M:RCH_A", source_title=BFS_HICP_TITLE,
+               source_url=BFS_ASSET_BASE + "123/master", license="OPEN-BY",
+               redistribution_status="permitted_with_attribution", is_estimate=False,
+               unit="annual percent change", seasonal_adjustment="NSA", frequency="monthly",
+               published_at=publication + "T07:30:00Z", checked_at=at.isoformat(),
+               value=value, date=day, reference_period=day[:7])
+    return live.build_record("Inflation", (value - 2.) * 50., obs, "FRESH", at.isoformat(), previous=prior)
 
 
 class HeldPmiTests(unittest.TestCase):
@@ -562,6 +572,8 @@ class MacroReadingTests(unittest.TestCase):
                        seasonal_adjustment=adjustment)
             if factor == "GDP":
                 obs["transformation"] = "100 * (current / matching prior-year quarter - 1); same-vintage real SAAR levels"
+            if factor != "Inflation":
+                obs["checked_at"] = NOW.isoformat()
             core["currencies"]["CAD"][factor] = live.build_record(factor, score, obs, "FRESH", NOW.isoformat())
         return core
 
@@ -591,18 +603,21 @@ class MacroReadingTests(unittest.TestCase):
 
 
 class InflationBatchTests(unittest.TestCase):
+    # Select a common cut-off before the unavailable US October YoY.
+    at = datetime(2026, 11, 9, 20, tzinfo=timezone.utc)
+
     def setUp(self):
         from official_bls import PINNED_DUES, _pdf_url
         from pair_comparison import CONTRACTS
 
         # Synthetic observations at a common cut-off, with real series metadata.
-        self.docs = snapshot_fixture(NOW)
+        self.docs = snapshot_fixture(self.at)
         self.core, status = (self.docs[name] for name in shared.FILES[:2])
         self.core.update(status="PARTIAL", eligible_factors=8)
         status["last_run_status"] = "PARTIAL"
         status["components"]["live_core"].update(status="PARTIAL", eligible_factors=8)
         rows = self.core["currencies"]
-        rows["EUR"]["Inflation"] = record("Inflation", value=2.0)
+        rows["EUR"]["Inflation"] = record("Inflation", "2026-10", value=2.0, now=self.at)
         urls = {
             "USD": "https://fred.stlouisfed.org/series/CPIAUCNS",
             "GBP": "https://www.ons.gov.uk/economy/inflationandpriceindices/timeseries/d7g7/mm23/data",
@@ -616,20 +631,27 @@ class InflationBatchTests(unittest.TestCase):
             source, series = CONTRACTS[code, "Inflation"]
             obs = dict(source=source, series_id=series, source_url=url, value=2., unit="annual percent change",
                        seasonal_adjustment="NSA", date="2026-10-31", reference_period="2026-10", frequency="monthly")
+            if code == "AUD":
+                obs.update(date="2026-10-01", unit="percent_yoy", seasonal_adjustment="unadjusted")
+            if code == "CHF":
+                obs = swiss_record(self.at, "2026-10-31")["observation"]
             if code == "NZD":
                 obs.update(date="2026-09-30", reference_period="2026-Q3", frequency="quarterly")
             if code == "GBP":
-                obs.update(release_date_known="2026-11-18")
+                obs.update(date="2026-09-30", reference_period="2026-09", release_date_known="2026-10-21")
             if code == "USD":
                 due = PINNED_DUES["Inflation"]
-                obs.update(published_at=due["2026-10"], next_due_at=due["2026-11"], bls_release_period="2026-10",
-                           bls_release_url=_pdf_url("Inflation", live.timestamp(due["2026-10"])))
-            rows[code]["Inflation"] = live.build_record("Inflation", 0., obs, "FRESH", NOW.isoformat())
+                obs.update(date="2026-09-01", reference_period="2026-09", published_at=due["2026-09"],
+                           next_due_at=due["2026-10"], bls_release_period="2026-09",
+                           bls_release_url=_pdf_url("Inflation", live.timestamp(due["2026-09"])))
+            if code in ("AUD", "CHF", "JPY"):
+                obs["checked_at"] = self.at.isoformat()
+            rows[code]["Inflation"] = live.build_record("Inflation", 0., obs, "FRESH", self.at.isoformat())
 
     def test_completed_batches_require_original_series_and_recomputed_score(self):
-        self.assertEqual(shared._validate(self.docs, NOW), NOW)
+        self.assertEqual(shared._validate(self.docs, self.at), self.at)
         for code in live.CURRENCIES:
-            self.assertEqual(live.details(code, NOW, self.core)["Inflation"], 0.)
+            self.assertEqual(live.details(code, self.at, self.core)["Inflation"], 0.)
             for field, value in (("score", 101), ("score", -1), ("unit", "index"), ("source", "different"),
                                  ("series_id", "wrong"), ("source_url", None), ("value", 1.5)):
                 with self.subTest(code=code, field=field, mutation=value):
@@ -637,21 +659,21 @@ class InflationBatchTests(unittest.TestCase):
                     batch = docs[shared.FILES[0]]
                     row = batch["currencies"][code]["Inflation"]
                     (row if field == "score" else row["observation"])[field] = value
-                    self.assertFalse(live.eligible(row, NOW, "Inflation", code, batch=batch)[0])
-                    result = live.details(code, NOW, batch)
+                    self.assertFalse(live.eligible(row, self.at, "Inflation", code, batch=batch)[0])
+                    result = live.details(code, self.at, batch)
                     self.assertIsNone(result["Inflation"])
                     self.assertEqual(result["_completeness"], 0)
                     with self.assertRaises(shared.Invalid):
-                        shared._validate(docs, NOW)
+                        shared._validate(docs, self.at)
                     self.assertEqual(row["validation"], "VALID")  # Read-only checks.
 
     def test_missing_header_cannot_bypass_direct_batch_check(self):
         row = self.core["currencies"]["USD"]["Inflation"]
         row["score"] = -1
         batch = {key: self.core[key] for key in ("currencies", "completed_at")}
-        self.assertIsNone(live.details("USD", NOW, batch)["Inflation"])
-        self.assertEqual(live.details("EUR", NOW, batch)["Inflation"], 0.)
-        with patch.object(live, "load", return_value=batch), patch.object(live, "now_utc", return_value=NOW):
+        self.assertIsNone(live.details("USD", self.at, batch)["Inflation"])
+        self.assertEqual(live.details("EUR", self.at, batch)["Inflation"], 0.)
+        with patch.object(live, "load", return_value=batch), patch.object(live, "now_utc", return_value=self.at):
             rows = live.render_status(MagicMock(), return_rows=True)
         inflation = {r["Währung"]: r["Wert"] for r in rows if r["Faktor"] == "Inflation"}
         self.assertIsNone(inflation["USD"])

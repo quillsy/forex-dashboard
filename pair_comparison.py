@@ -149,14 +149,17 @@ def _matches_link(code, factor, obs):
 def observation_reading(code, factor, obs, completed):
     """Check a single instrument independently of the comparison and its stricter pair gates."""
     try:
+        if (code, factor) == ("USD", "Inflation") and live.us_cpi_annual_error(obs):
+            return None
         source, series = CONTRACTS[code, factor]
         if code == "USD" and factor == "Geldpolitik" and obs.get("source") == TREASURY_SOURCE + " (TextView)":
             source = TREASURY_SOURCE + " (TextView)"
         allowed = series if isinstance(series, tuple) else (series,)
         if (obs.get("source") != source or obs.get("series_id") not in allowed
                 or not _matches_link(code, factor, obs)
-                or any(not live.timestamp(obs[key]) <= completed for key in ("checked_at", "published_at")
-                       if obs.get(key) is not None)):
+                or not live._observation_known_by(obs, completed, code, factor)
+                or (obs.get("published_at") is not None
+                    and not live._strict_stamp(obs["published_at"]) <= completed)):
             return None
         # Day-only releases use the publisher's date, even across UTC midnight.
         release = obs.get("release_date_known")

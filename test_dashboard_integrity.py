@@ -614,7 +614,7 @@ class PairComparisonTests(unittest.TestCase):
         import live_data as live
         from decimal import Decimal
         from official_macro import BEA_GDP_WORKBOOK
-        obs = dict(source="BEA", series_id="BEA:T10106-Q:A191RX:YoY",
+        obs = dict(source="BEA", series_id="BEA:T10106-Q:A191RX:YoY", checked_at=self.now.isoformat(),
                    source_url=BEA_GDP_WORKBOOK, reference_period="2026-Q3",
                    date="2026-09-30", value=2.1, unit="percent YoY", frequency="quarterly",
                    seasonal_adjustment="SAAR", is_estimate=True,

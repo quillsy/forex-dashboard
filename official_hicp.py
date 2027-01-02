@@ -163,6 +163,12 @@ def discover_swiss_hicp(content):
         raise ValueError('BFS_HICP_DISCOVERY_INVALID') from None
 
 
+def swiss_hicp_title_matches(title):
+    return (isinstance(title, str) and len(title) <= 180
+            and all(ord(char) >= 32 for char in title)
+            and ' '.join(title.split()) in (BFS_HICP_TITLE, BFS_HICP_SHORT_TITLE))
+
+
 def parse_swiss_hicp(content, metadata, *, now=None):
     """FSO all-items monthly HICP YoY, never the national CPI/LIK."""
     import io

@@ -11,6 +11,50 @@ raw index as inflation. Source: https://fred.stlouisfed.org/docs/api/fred/series
 """
 
 
+US_CPI_MISSING = "US-Jahresrate fehlt. Für Oktober 2025 liegt kein unbereinigter Verbraucherpreisindex vor."
+
+
+def us_cpi_annual_error(observation, archive=None):
+    """Check the US headline YoY field, never the monthly level or release calendar.
+
+    BLS November 2025 CPI table 1, E7 and note. The October 2025 level
+    is missing as the numerator in Oct 2025 and denominator in Oct 2026.
+    An old-format observation may omit duplicate metadata, not contradict it.
+    """
+    from datetime import date
+    from calendar import monthrange
+    invalid = "US-Verbraucherpreisindex und Berichtsmonat widersprechen sich"
+    if not isinstance(observation, dict):
+        return invalid
+    try:
+        day = date.fromisoformat(observation.get("date"))
+    except (ValueError, TypeError):
+        return invalid
+    period = day.isoformat()[:7]
+    if period in ("2025-10", "2026-10"):
+        return US_CPI_MISSING
+    if (day.isoformat() != observation.get("date")
+            or day.day not in (1, monthrange(day.year, day.month)[1])
+            or observation.get("series_id") not in (None, "CPIAUCNS")
+            or observation.get("bls_release_period") not in (None, period)
+            or observation.get("reference_period") not in (None, period)
+            or observation.get("frequency") not in (None, "monthly")
+            or observation.get("seasonal_adjustment") not in (None, "NSA", "unadjusted")
+            or observation.get("unit") not in (None, "annual percent change", "percent_yoy", "percent YoY")):
+        return invalid
+    if archive is not None:
+        if not isinstance(archive, dict):
+            return invalid
+        for copy in (archive, archive.get("raw_values", {})):
+            if (not isinstance(copy, dict)
+                    or copy.get("cpi_series") not in (None, "CPIAUCNS")
+                    or copy.get("cpi_dataset") not in (None, "CPIAUCNS")
+                    or copy.get("cpi_frequency") not in (None, "monthly")
+                    or copy.get("cpi_observation_date") not in (None, day.isoformat())):
+                return invalid
+    return None
+
+
 def _contract(category, title, units, frequency, adjustment):
     return {"category": category, "title": title, "units": units,
             "frequency": frequency, "seasonal_adjustment": adjustment}
