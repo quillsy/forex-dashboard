@@ -289,3 +289,41 @@ footer{padding:18px 1px 5px;gap:5px 16px}
 @media(max-width:999px){
   .phaseLists{grid-template-columns:minmax(0,1fr);gap:10px}
 }
+
+/* A 1280px desktop has 920px left after the host sidebar and gutters. */
+@media(min-width:880px) and (max-width:1089px){
+  main{padding:14px 14px 12px}
+  .nav{gap:4px clamp(13px,1.58vw,18px)}.nav button{font-size:13.5px;min-height:37px;padding:6px 1px 8px}
+  .nav,.filter{margin-bottom:9px}.filter{gap:8px 12px}header{margin-bottom:8px}
+  h1{font-size:23px}h2{font-size:17px}
+  .metrics{padding:11px 0}.metric{padding:0 12px;gap:3px}
+  .metric .number{font-size:21px;line-height:1.28}.metric dt{font-size:12px}
+  .section,.side{gap:12px}.side,.side.wide,.side.equal{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .panel{padding:14px}.panel.vset,.panel.bigger{display:flex;flex-direction:column;gap:10px}
+  .panel.bigger{justify-content:space-between}.bigger .gauge{height:20px;margin:6px 0}
+  .head{align-items:center;gap:6px 10px}.head .group button{font-size:12px;min-height:29px;padding:4px 8px}
+  .legend{gap:5px 12px}.sub{font-size:12.5px;margin-top:3px}
+  .heatbox{margin:0}.heatmap{border-spacing:3px}.heatmap .cell{min-height:29px;font-size:12px}
+  .heatmap th{font-size:11.5px}.heatmap th:first-child{width:10%}
+  .mapPanel{padding:11px 9px;gap:8px}.mapPanel .mapread{gap:6px 12px}
+  .bigmap{border-spacing:1px}.bigmap.all28{min-width:0}
+  .bigmap.all28 th:first-child{width:61px}
+  .bigmap.all28 th{font-size:10.7px}
+  .bigmap.all28 .tile,.bigmap.all28 .centerCell{
+    white-space:nowrap;min-height:18px;padding:1px 0;font-size:clamp(10px,1.1vw,11.4px);
+    font-weight:550;letter-spacing:-.04em
+  }
+  .leader,.phaseLists{grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+  .leader .ladder{font-size:11.8px;min-width:0}
+  .leader .ladder th,.phaseLists .phases th{font-size:11.1px}
+  .leader .ladder .pick,.leader .ladder .tag,.phaseLists .phases .pick,.phaseLists .phases .tag{
+    font-size:11.5px;min-height:24px;padding:3px 4px;line-height:1.3
+  }
+  .leader .ladder td,.leader .ladder th,.phaseLists .phases td,.phaseLists .phases th{padding:3px 2px}
+  .leader .ladder .spark{min-width:40px;height:22px;max-width:108px}
+  .phaseLists .phases .trail{gap:1px;min-width:143px}
+  .phaseLists .phases td:nth-child(3){width:39%}
+  .phaseLists .phases{font-size:12px}
+  .data:not(.ladder,.phases) th,.data:not(.ladder,.phases) td{padding:8px 4px}
+  .kvs{gap:10px}.stack{gap:7px}.kvs .value{font-size:21px}
+}

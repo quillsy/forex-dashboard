@@ -12,7 +12,7 @@ ASSETS = {
     "frame.html": "0c1e12cd3e721dc847b838eb5a9e59b314325fb8bb0683cf82724d8902665f52",
     "model.js": "dab89cedc6a765b141973410b95c983cd3623b9eabf7adfebf63bd9bd947c881",
     "screen.js": "5043166c7bcca394a99ca80cf64643e42fb60c79044fd4c588e5a58b723a439d",
-    "styles.css": "5329fc3c1c63fa8ff0b8f668ec60a674f61975894591f01e2eb58a1a3b001eff"
+    "styles.css": "2c46fee3b256faedb551001415815f4560b08084fb552b1d114ef002d1e8eb30"
 }
 
 
