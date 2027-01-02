@@ -103,6 +103,34 @@ class ProviderRetryTests(unittest.TestCase):
                 self.assertEqual(transport.usage["opendata.swiss"]["outcomes_this_run"], {"TIMEOUT": 1})
                 self.assertNotIn("private", self.path.read_text())
 
+    def test_swiss_direct_service_keeps_portal_counts_and_pauses_in_both_directions(self):
+        from official_quarterly_labour import CH_CATALOG
+        portal = "https://opendata.swiss/api/3/action/package_search"
+        self.assertEqual(CH_CATALOG, "https://ckan.opendata.swiss/api/3/action/package_search")
+        for first, second in ((portal,CH_CATALOG),(CH_CATALOG,portal)):
+            self.path.unlink(missing_ok=True)
+            self.client.reset_mock()
+            self.response(429, "900")
+            self.transport(durable=True).get(first, allow_redirects=False)
+            with self.assertRaisesRegex(requests.RequestException, "PROVIDER_COOLDOWN"):
+                self.transport(durable=True).get(second, allow_redirects=False)
+            self.client.get.assert_called_once_with(first, allow_redirects=False)
+            saved = json.loads(self.path.read_text())["providers"]
+            self.assertEqual(set(saved), {"opendata.swiss"})
+            self.assertEqual(saved["opendata.swiss"]["requests_observed_utc_day"], 1)
+            self.assertEqual(saved["opendata.swiss"]["requests_uncertain_utc_day"], 0)
+
+    def test_swiss_direct_service_rejects_noncanonical_requests_before_io(self):
+        from official_quarterly_labour import CH_CATALOG
+        for url, options in ((CH_CATALOG, {}), (CH_CATALOG, dict(allow_redirects=True)),
+                             (CH_CATALOG + "?extra", dict(allow_redirects=False)),
+                             (CH_CATALOG, dict(allow_redirects=False, json={})),
+                             (CH_CATALOG + "/other", dict(allow_redirects=False))):
+            with self.assertRaisesRegex(requests.RequestException, "INVALID_PROVIDER_ORIGIN"):
+                self.transport(durable=True).get(url, **options)
+        self.client.get.assert_not_called()
+        self.assertFalse(self.path.exists())
+
     def test_swiss_labour_catalogue_read_timeout_is_charged_once_without_retry(self):
         from official_quarterly_labour import CH_CATALOG, fetch_ch_labour
         self.client.get.side_effect = requests.exceptions.ReadTimeout("private-detail")

@@ -130,14 +130,33 @@ def _refresh_comparisons(bond, row, points, checked):
 _CURRENT = object()
 
 
+class _Curves(dict):
+    check_german_files = None
+
+
+def _clear_long_end(bond):
+    bond.update({"5Y Rendite": "N/A", "10Y Rendite": "N/A", "Status (5Y)": "Nicht verfügbar",
+                 "Quelle 5Y": "N/A", "Quelle 10Y": "N/A", "10Y minus 2Y": "N/A",
+                 "5Y minus 2Y": "N/A", "10Y minus 5Y": "N/A"})
+
+
 def _clear_curve(bond):
     bond.update({"Trend (2Y)": "N/A", "Vergleichstag 1W": "—", "Vergleichstag 1M": "—",
-                 "Veränderung 1W (2Y)": "N/A", "Veränderung 1M (2Y)": "N/A",
-                 "5Y Rendite": "N/A", "10Y Rendite": "N/A", "Status (5Y)": "Nicht verfügbar",
-                 "Quelle 5Y": "N/A", "Quelle 10Y": "N/A", "10Y minus 2Y": "N/A",
-                 "5Y minus 2Y": "N/A", "10Y minus 5Y": "N/A",
-                 "Datenhinweis": "Keine bestätigte Zweijahresrendite.",
+                 "Veränderung 1W (2Y)": "N/A", "Veränderung 1M (2Y)": "N/A"})
+    _clear_long_end(bond)
+    bond.update({"Datenhinweis": "Keine bestätigte Zweijahresrendite.",
                  "Marktdatum": "—", "Alter der Rendite": "—", "Faktor geprüft (UTC)": "—"})
+
+
+def _gap_note(code, row):
+    # The five structural gaps are independent of an hourly check expiring.
+    import live_data
+    detail = live_data._overview_gap(row) if hasattr(live_data, "_overview_gap") else None
+    if code not in LABELS and code in ("GBP", "CHF", "CAD", "AUD", "NZD"):
+        note = "Keine bestätigte Zinskurve, da für diese Währung keine 2J-Reihe freigegeben ist."
+    else:
+        note = "Keine bestätigte Zweijahresrendite für die aktuelle Zinskurve."
+    return " ".join(filter(None, (note, detail)))
 
 
 def _withhold(bond, reason):
@@ -171,7 +190,7 @@ def prepare(bonds, factors, now=_CURRENT, reader=None, *, points=None, batch=Non
         return _incomplete_reader(bonds)
     now = _check_instant(datetime.now(timezone.utc) if now is _CURRENT else now)
     rows = {r["Währung"]: r for r in factors if r.get("Faktor") == "Geldpolitik"}
-    curves = {}
+    curves = _Curves()
     for bond in bonds:
         code = bond["Währung"]
         row = rows.get(code, {})
@@ -198,6 +217,8 @@ def prepare(bonds, factors, now=_CURRENT, reader=None, *, points=None, batch=Non
                 or bond.get("2Y Rendite") == "N/A"):
             if bond.get("2Y Rendite") != "N/A":
                 _withhold(bond, "Keine bestätigte Zweijahresrendite.")
+            elif row.get("Status") == "Gesperrt":
+                bond["Datenhinweis"] = _gap_note(code, row)
             continue
         precision = 3 if code == "JPY" else 2
         if bond.get("2Y Rendite") != f"{two:.{precision}f} %".replace(".", ","):
@@ -223,7 +244,7 @@ def prepare(bonds, factors, now=_CURRENT, reader=None, *, points=None, batch=Non
         except (ValueError, TypeError, OverflowError):
             _withhold(bond, "Beobachtungstag nicht bestätigt.")
             continue
-        if row.get("Letzter Abruf") != "Siehe Prüfzeit":
+        if row.get("Letzter Abruf") != "Siehe Prüfzeit" or (batch is not None and record.get("last_error")):
             message = "Die letzte Prüfung ist fehlgeschlagen. Zusatzlaufzeiten bleiben gesperrt."
             bond["Datenhinweis"] = " · ".join(filter(None, (message, note)))
             continue
@@ -239,9 +260,15 @@ def prepare(bonds, factors, now=_CURRENT, reader=None, *, points=None, batch=Non
             rates = {}
             if row.get("Quelle") == DE:
                 if reader is None:
-                    from euro_curve import rates_for
-                    reader = rates_for
-                rates = reader(day, now)
+                    try:
+                        from euro_curve import rates_for
+                        rates = rates_for(day, now, live=True)
+                        curves.check_german_files = getattr(rates, "confirmed_at", None)
+                    except (ImportError, TypeError):
+                        # Older readers cannot verify the reservation.
+                        rates = {}
+                else:
+                    rates = reader(day, now)
         valid = {y: rate for y, rate in rates.items() if y in (5,10) and _bond_rate(code, rate)}
         issuer = {"USD": "US Treasury", "JPY": "Japan MOF", "EUR": "Source: Deutsche Bundesbank"}[code]
         for y, rate in valid.items():
@@ -279,6 +306,9 @@ def recheck_live(bonds, curves):
         curves.clear()
         _incomplete_reader(bonds)
         return
+    # Sample the expiry clock only after any local receipt reads.
+    check = getattr(curves, "check_german_files", None) if "EUR" in curves else None
+    german_at = check() if check else None
     now = _check_instant(now_utc())
     batch = _RENDER_INPUT.get()
     for bond in bonds:
@@ -291,6 +321,11 @@ def recheck_live(bonds, curves):
                 and record.get("observation", {}).get("date") == bond.get("Beobachtungstag")):
             from pair_comparison import release_day
             _market_age(bond, release_day(code, now), date.fromisoformat(bond["Beobachtungstag"]))
+            if code == "EUR" and check and (german_at is None or german_at > now):
+                curves.pop(code, None)
+                _clear_long_end(bond)
+                bond["Datenhinweis"] = ("Die Nachweise für 5Y und 10Y haben sich geändert. "
+                                        "Bitte Ansicht aktualisieren. " + bond["Datenhinweis"])
             # UTC freshness and market-local calendar age change independently.
             if current_freshness(record, now, "Geldpolitik") == "AGING":
                 for years in (2, 5):

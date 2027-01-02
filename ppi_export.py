@@ -5,7 +5,10 @@ from datetime import timedelta, timezone
 
 from research_clock import instant, stamp
 
+# Only these three panels share the headline/core receipt parser.
 TABLES = {"fx_table_us_ppi": "USD", "fx_table_ppi_gbp": "GBP", "fx_table_ppi_chf": "CHF"}
+
+EXPORT_TABLES = {**TABLES, "fx_table_ppi_cad": "CAD"}
 
 ATTEMPTS = "ppi_attempts.json"
 RELEASE_WAIT = timedelta(minutes=15)
@@ -62,9 +65,9 @@ def parse_ppi_json(raw):
     return json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_number, parse_float=finite_number)
 
 
-def _file_version(info):
+def _file_version(info, *, limit=8192):
     import stat
-    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 8192:
+    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
         raise ValueError("PPI_FILE_INVALID")
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -97,6 +100,8 @@ def _utc(value):
 
 class View:
     """Snapshot checks are local and never trigger a provider request."""
+
+    receipt_column = "Erster Empfang (UTC)"
 
     def __init__(self, currency, path, now):
         from ppi_international import rows_for, window
@@ -195,7 +200,7 @@ class View:
         now = instant(now_utc())
         self.guard(now)
         fields = {"Prüfzeit im Datensatz (UTC)": _utc(self.retrieved),
-                  "Erster Empfang (UTC)": _utc(self.received) if self.received is not None else "",
+                  self.receipt_column: _utc(self.received) if self.received is not None else "",
                   "Auswertung (UTC)": _utc(self.start),
                   "Stand geprüft (UTC)": _utc(now), "Gesperrt ab (UTC)": _utc(self.due)}
         if self.currency == "USD":
@@ -206,7 +211,7 @@ class View:
 
     def matches(self, key, data):
         import pandas as pd
-        if TABLES.get(key) != self.currency or len(self.rows) != 2:
+        if EXPORT_TABLES.get(key) != self.currency or len(self.rows) != 2:
             return False
         frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
         return frame.equals(pd.DataFrame(self._original))

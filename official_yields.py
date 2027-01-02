@@ -109,7 +109,8 @@ def _mof_value(raw):
     raw = raw.strip()
     if raw in {"", "-", "--"}:
         return None
-    if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw):
+    # Match the three-decimal JGB display before a float can round or underflow.
+    if not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]{1,3}0*)?", raw):
         raise ValueError("MOF_OBSERVATION_INVALID")
     value = float(raw)
     if not math.isfinite(value) or not -5 <= value <= 30:
@@ -244,7 +245,8 @@ TREASURY_SOURCE = 'US Treasury nominal 2Y constant maturity'
 
 def _treasury_value(text):
     # float() alone silently accepts corrupted numbers such as "4.7_4".
-    if not re.fullmatch(r'[0-9]+(?:\.[0-9]+)?', (text or '').strip()):
+    # Allow zero padding, never silently round below one basis point.
+    if not re.fullmatch(r'[0-9]+(?:\.[0-9]{1,2}0*)?', (text or '').strip()):
         raise ValueError('TREASURY_OBSERVATION_INVALID')
     value = float(text)
     if not math.isfinite(value) or not 0 <= value <= 30:

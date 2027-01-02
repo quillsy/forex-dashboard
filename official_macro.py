@@ -534,6 +534,8 @@ def statcan_cpi_next_due(period):
 
     Official 2026-2027 major economic release calendar, checked 2026-10-03:
     https://www150.statcan.gc.ca/n1/release-diffusion/2026-eng.pdf
+    2027-2028 CPI and LFS schedules, checked 2027-01-02, pp. 1-2 and 4-6:
+    https://www150.statcan.gc.ca/n1/release-diffusion/2027-eng.pdf
     The Daily publishes at 08:30 Eastern (America/Toronto):
     https://www150.statcan.gc.ca/n1/dai-quo/cal2-eng.htm
     Keys identify the latest observation; dates release the following month.
@@ -547,7 +549,13 @@ def statcan_cpi_next_due(period):
         '2026-07': '2026-09-14', '2026-08': '2026-10-19',
         '2026-09': '2026-11-16', '2026-10': '2026-12-14',
         '2026-11': '2027-01-18', '2026-12': '2027-02-16',
-        '2027-01': '2027-03-15',
+        '2027-01': '2027-03-15', '2027-02': '2027-04-19',
+        '2027-03': '2027-05-17', '2027-04': '2027-06-21',
+        '2027-05': '2027-07-19', '2027-06': '2027-08-16',
+        '2027-07': '2027-09-20', '2027-08': '2027-10-18',
+        '2027-09': '2027-11-15', '2027-10': '2027-12-20',
+        '2027-11': '2028-01-17', '2027-12': '2028-02-14',
+        '2028-01': '2028-03-20',
     }
     day = release_days.get(period)
     return _statcan_publication_time(day + 'T08:30') if day is not None else None
@@ -653,6 +661,28 @@ def validate_statcan_cpi(series_payload, data_payload, cube_payload, *, now=None
     return validated
 
 
+def statcan_labour_next_due(period):
+    """Deadline for the month after this LFS observation, as for CPI above.
+
+    StatCan 2026-2027 and 2027-2028 calendars, 08:30 Toronto. Outside the
+    verified schedule, parse_statcan_labour retains the hourly check.
+    """
+    release_days = {
+        '2026-07': '2026-09-04', '2026-08': '2026-10-09',
+        '2026-09': '2026-11-06', '2026-10': '2026-12-04',
+        '2026-11': '2027-01-08', '2026-12': '2027-02-05',
+        '2027-01': '2027-03-12', '2027-02': '2027-04-09',
+        '2027-03': '2027-05-07', '2027-04': '2027-06-04',
+        '2027-05': '2027-07-09', '2027-06': '2027-08-06',
+        '2027-07': '2027-09-10', '2027-08': '2027-10-08',
+        '2027-09': '2027-11-05', '2027-10': '2027-12-03',
+        '2027-11': '2028-01-07', '2027-12': '2028-02-04',
+        '2028-01': '2028-03-10',
+    }
+    day = release_days.get(period)
+    return _statcan_publication_time(day + 'T08:30') if day is not None else None
+
+
 def parse_statcan_labour(series_payload, data_payload, cube_payload, *, now=None):
     """Exact national SA unemployment vector, cross-checked against latest cube.
 
@@ -729,21 +759,7 @@ def parse_statcan_labour(series_payload, data_payload, cube_payload, *, now=None
     value, end, published = observations[period]
     if period != cube.get('cubeEndDate') or published != cube_release:
         raise ValueError('StatCan vector lags latest cube publication')
-    # Official 2026-2027 LFS release calendar (reference month -> next release):
-    # https://www150.statcan.gc.ca/n1/release-diffusion/2026-eng.pdf
-    # The Daily's release time is 08:30 Eastern:
-    # https://www150.statcan.gc.ca/n1/dai-quo/cal2-eng.htm
-    # If the calendar does not cover a later period, retain hourly checks.
-    release_days = {
-        '2026-07-01': '2026-09-04', '2026-08-01': '2026-10-09',
-        '2026-09-01': '2026-11-06', '2026-10-01': '2026-12-04',
-        '2026-11-01': '2027-01-08', '2026-12-01': '2027-02-05',
-        '2027-01-01': '2027-03-12',
-    }
-    next_day = release_days.get(period)
-    due = (datetime.strptime(next_day, '%Y-%m-%d').replace(
-        hour=8, minute=30, tzinfo=ZoneInfo('America/Toronto')).astimezone(timezone.utc)
-        if next_day else None)
+    due = statcan_labour_next_due(period[:7])
     if due is not None and checked >= due:
         raise ValueError('Scheduled StatCan labour release not confirmed')
     return {'value': value, 'date': end.isoformat(), 'reference_period': period[:7],
@@ -1105,8 +1121,15 @@ def parse_statcan_gdp(series_payload, data_payload, cube_payload, *, now=None):
     quarter = (int(period[5:7]) + 2) // 3
     # Official 2026-2027 release calendar, verified 2026-09-08, pp.1-2:
     # https://www150.statcan.gc.ca/n1/en/release-diffusion/2026-eng.pdf
-    # Date-only evidence: conservatively block at start of the Eastern day.
-    release_days = {'2026-04-01': '2026-11-30', '2026-07-01': '2027-03-01'}
+    # 2027–28, income and expenditure (not monthly GDP by industry), p. 2
+    # https://www150.statcan.gc.ca/n1/release-diffusion/2027-eng.pdf
+    # Keys are starts of the last available quarter. Preserve the earlier
+    # Toronto midnight block regardless of the planned 08:30 announcement.
+    release_days = {
+        '2026-04-01': '2026-11-30', '2026-07-01': '2027-03-01',
+        '2026-10-01': '2027-05-28', '2027-01-01': '2027-08-31',
+        '2027-04-01': '2027-11-30', '2027-07-01': '2028-02-29',
+    }
     next_day = release_days.get(period)
     due = (datetime.strptime(next_day, '%Y-%m-%d').replace(tzinfo=ZoneInfo('America/Toronto'))
            .astimezone(timezone.utc) if next_day else None)

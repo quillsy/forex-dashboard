@@ -74,11 +74,45 @@ def _rates(snapshot, day, now):
     return result
 
 
-def rates_for(day: str, now: datetime) -> dict[int, float]:
-    """The caller supplies the day of its verified EUR 2Y observation."""
+class _DatedRates(dict):
+    """Keep local generation evidence out of all exported numbers and labels."""
+    def __init__(self, rates, checked, versions):
+        super().__init__(rates)
+        self.checked = checked
+        self.versions = versions
+
+    def confirmed_at(self):
+        try:
+            from ppi_export import _issue
+            if (not DATA.is_symlink() and
+                    self.versions == tuple(_issue(DATA / name)[1] for name in (ATTEMPT, FILE))):
+                return self.checked
+        except (ImportError, OSError):
+            pass
+        return None
+
+
+def rates_for(day: str, now: datetime, *, live=False) -> dict[int, float]:
+    """A retained prior day is readable for inspection only, never a live curve."""
     try:
-        return _rates(read(DATA / FILE), day, now)
-    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError):
+        from ppi_export import _issue
+        now = instant(now)
+        require(not DATA.is_symlink())
+        entry, journal = _issue(DATA / ATTEMPT)
+        snapshot, version = _issue(DATA / FILE)
+        require(journal and version and set(entry) == {"date", "started_at"})
+        start = _stamp(entry["date"], entry["started_at"], now, reservation=True)
+        rates = _rates(snapshot, day, now)
+        end = _stamp(day, snapshot["retrieved_at"], now)
+        if entry["date"] == day:
+            require(start <= end < start + timedelta(minutes=15))
+            require((start == _SEED_START) == (end == _SEED_FINISH))
+        else:
+            require(not live and day < entry["date"] and end <= start)
+        result = _DatedRates(rates, now, (journal, version))
+        require(result.confirmed_at() == now)
+        return result if live else rates
+    except (ValueError, KeyError, TypeError, AttributeError, ImportError, OverflowError, OSError):
         return {}
 
 

@@ -545,6 +545,38 @@ _HOURLY_EXPIRED = "Aktualität seit über einer Stunde unbestätigt"
 _CH_TIMEOUT_EXPIRED = _HOURLY_EXPIRED + " · " + _CH_TIMEOUT
 
 
+_CH_UNCONFIRMED = "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt"
+_CH_CATALOG_REDIRECT = "BFS-Katalog auf opendata.swiss hat weitergeleitet. Die Quartalsdatei ist nicht bestätigt."
+
+
+def _ch_labour_redirect(data, directory):
+    """Match the single catalog request. Never read a redirect target or qualify a value."""
+    try:
+        row = data["currencies"]["CHF"]["Arbeitsmarkt"]
+        obs = row["observation"]
+        if (row.get("validation") != "UNVERIFIED" or row.get("reason") != _CH_UNCONFIRMED
+                or row.get("last_error") or row.get("checked_at") is not None
+                or row.get("score") is not None or obs.get("value") is not None
+                or obs.get("source") != "UNAVAILABLE" or obs.get("frequency") != "quarterly"
+                or obs.get("freshness") != "UNAVAILABLE" or row["last_attempt_at"] != data["last_attempt_at"]):
+            return False
+        from shared_snapshot import _decode
+        status = _decode((Path(directory) / "data_collection_status.json").read_bytes())
+        core = status["components"]["live_core"]
+        provider = status["providers"]["opendata.swiss"]
+        code = provider["status"]
+        return (all(type(core[k]) is type(data[k]) and core[k] == data[k]
+                    for k in ("completed_at", "status", "eligible_factors"))
+                and code in ("HTTP_301", "HTTP_302", "HTTP_303", "HTTP_307", "HTTP_308")
+                and type(provider["requests_this_run"]) is int and provider["requests_this_run"] == 1
+                and provider["outcomes_this_run"] == {code: 1} and type(provider["outcomes_this_run"][code]) is int
+                and _strict_stamp(data["last_attempt_at"]) <= _strict_stamp(provider["last_attempt_at"])
+                <= _strict_stamp(provider["last_checked_at"]) <= _strict_stamp(provider["last_failure_at"])
+                <= _strict_stamp(data["completed_at"]))
+    except (OSError, KeyError, TypeError, AttributeError, ValueError, OverflowError, RecursionError):
+        return False
+
+
 def _ch_labour_timeout(data, directory):
     """Explain one failed catalogue lookup without requalifying the saved ILO rate."""
     try:
@@ -2692,6 +2724,9 @@ def _overview_gap(row):
                 and reason == "Aktualität seit über einer Stunde unbestätigt"
                 and str(row.get("Aktualitätsprüfung fällig", "")).startswith("Fällig seit ")):
             return label + " · Prüffrist abgelaufen, Abruf fehlgeschlagen"
+    if (code == "CHF" and factor == "Arbeitsmarkt" and reason == _CH_CATALOG_REDIRECT
+            and attempt == "Keine bestätigte Prüfung"):
+        return "Arbeitsmarkt · BFS-Katalog hat weitergeleitet, Quartalsdatei nicht bestätigt"
     swiss_timeout = (code == "CHF" and factor == "Arbeitsmarkt"
                      and attempt == "Fehlgeschlagen · Vorwert gesperrt"
                      and reason == _CH_TIMEOUT_EXPIRED)
@@ -2735,7 +2770,7 @@ def _gap_requirement(row):
     if not note:
         return f"{label} · Erneute Prüfung der Originalquelle erforderlich"
     reason = row.get("Grund")
-    if (currency, factor) == ("CHF", "Arbeitsmarkt") and reason == _CH_TIMEOUT_EXPIRED:
+    if (currency, factor) == ("CHF", "Arbeitsmarkt") and reason in (_CH_TIMEOUT_EXPIRED, _CH_CATALOG_REDIRECT):
         return "Arbeitsmarkt · BFS-Katalog und amtliche Quartalsdatei erneut prüfen"
     if (currency != "AUD" and factor in ("Inflation", "Arbeitsmarkt", "GDP")
             and reason == "Aktualität seit über einer Stunde unbestätigt"):
@@ -2799,10 +2834,11 @@ def factor_gap_labels(rows, currency, details):
         if len(matches) != 1 or type(reason) is not str:
             continue
         row_reason = matches[0].get("Grund")
-        # The status view can add one independently confirmed transport failure.
+        # Only independently confirmed catalog diagnostics may refine this reason.
         if reason != row_reason and not (
                 (currency, factor) == ("CHF", "Arbeitsmarkt")
-                and reason == _HOURLY_EXPIRED and row_reason == _CH_TIMEOUT_EXPIRED):
+                and ((reason == _HOURLY_EXPIRED and row_reason == _CH_TIMEOUT_EXPIRED)
+                     or (reason == _CH_UNCONFIRMED and row_reason == _CH_CATALOG_REDIRECT))):
             continue
         # The table accepts only known reason/attempt combinations. Do not echo raw text.
         note = _overview_gap(matches[0])
@@ -2944,6 +2980,9 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                               f"{berlin:%d.%m.%Y um %H:%M:%S} Uhr (Berlin).")
                 else:
                     reason += " · Leitzinsprüfung fehlgeschlagen"
+            if (currency == "CHF" and factor == "Arbeitsmarkt" and completed and not valid
+                    and reason == _CH_UNCONFIRMED and _ch_labour_redirect(data, selected_live_directory())):
+                reason = _CH_CATALOG_REDIRECT
             if (currency == "CHF" and factor == "Arbeitsmarkt" and completed
                     and record.get("last_error") and _ch_labour_timeout(data, selected_live_directory())):
                 reason = _CH_TIMEOUT if valid else reason + " · " + _CH_TIMEOUT
@@ -3418,6 +3457,7 @@ def bond_table(rows, points=None):
 
 
 def macro_table(rows, factor):
+    from dashboard_ui import format_macro_rate
     label = {"GDP": "Reales BIP-Wachstum (YoY)", "Arbeitsmarkt": "Arbeitslosenquote"}[factor]
     result = []
     for row in rows:
@@ -3425,7 +3465,7 @@ def macro_table(rows, factor):
             continue
         value, status = _display_value(row)
         item = {"Währung": row["Währung"],
-                label: f"{value:.2f} %".replace(".", ",") if value is not None else "—",
+                label: format_macro_rate(value),
                 "Status": status,
                 "Referenzperiode": row["Referenzperiode"] if value is not None else "—"}
         if factor == "Arbeitsmarkt":
@@ -3441,6 +3481,7 @@ def macro_table(rows, factor):
 
 
 def inflation_table(rows):
+    from dashboard_ui import format_macro_rate
     result = []
     for row in rows:
         if row["Faktor"] != "Inflation":
@@ -3448,7 +3489,7 @@ def inflation_table(rows):
         code = row["Währung"]
         value, status = _display_value(row)
         result.append({"Währung": code,
-                       "Zum Vorjahr": f"{value:.2f} %".replace(".", ",") if value is not None else "—",
+                       "Zum Vorjahr": format_macro_rate(value),
                        "Index": inflation_index(code),
                        "Bezugszeitraum": row["Referenzperiode"] if value is not None else "—",
                        "Status": status,

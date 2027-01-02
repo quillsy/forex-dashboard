@@ -223,6 +223,8 @@ class QuarterlyLabourTests(unittest.TestCase):
     def test_ch_fetch_dynamic_url_and_conflicting_releases(self):
         session = Session([Response(payload=catalog()), Response(content=ch_csv())])
         self.assertEqual(fetch_ch_labour(now=NOW, session=session)['source_url'], 'https://opendata.swiss/dataset/ilo-quarterly-labour')
+        self.assertEqual(session.calls[0][0], 'https://ckan.opendata.swiss/api/3/action/package_search')
+        self.assertEqual(len(session.calls), 2)
         self.assertEqual(session.calls[1][0], URL)
         self.assertEqual([options['timeout'] for _, options in session.calls], [(20, 30), 20])
         self.assertTrue(all(options['allow_redirects'] is False for _, options in session.calls))

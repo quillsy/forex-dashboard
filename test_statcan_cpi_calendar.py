@@ -14,7 +14,9 @@ class StatCanCpiCalendarTests(unittest.TestCase):
                          datetime(2026, 10, 19, 12, 30, tzinfo=timezone.utc))
         self.assertEqual(statcan_cpi_next_due('2026-09'),
                          datetime(2026, 11, 16, 13, 30, tzinfo=timezone.utc))
-        self.assertIsNone(statcan_cpi_next_due('2027-02'))
+        self.assertEqual(statcan_cpi_next_due('2027-02'),
+                         datetime(2027, 4, 19, 12, 30, tzinfo=timezone.utc))
+        self.assertIsNone(statcan_cpi_next_due('2028-02'))
 
     def test_stale_month_blocks_exactly_at_the_scheduled_release(self):
         payloads = test_official_macro.StatCanCpiContractTests.fixture()
@@ -70,14 +72,14 @@ class StatCanCpiCalendarTests(unittest.TestCase):
     def test_period_outside_the_calendar_remains_hourly(self):
         payloads = test_official_macro.StatCanCpiContractTests.fixture()
         points = payloads[1][0]['object']['vectorDataPoint']
-        end = 2027 * 12 + 1
+        end = 2028 * 12 + 1
         for point, serial in zip(points, range(end - 12, end + 1)):
             year, month = divmod(serial, 12)
             point.update(refPer=f'{year}-{month + 1:02d}-01',
                          refPerRaw=f'{year}-{month + 1:02d}-01',
-                         releaseTime='2027-03-15T08:30')
-        payloads[2][0]['object'].update(cubeEndDate='2027-02-01', releaseTime='2027-03-15T08:30')
-        result = validate_statcan_cpi(*payloads, now=datetime(2027, 3, 15, 12, 30, tzinfo=timezone.utc))
+                         releaseTime='2028-03-20T08:30')
+        payloads[2][0]['object'].update(cubeEndDate='2028-02-01', releaseTime='2028-03-20T08:30')
+        result = validate_statcan_cpi(*payloads, now=datetime(2028, 3, 20, 12, 30, tzinfo=timezone.utc))
         self.assertIsNone(result[-1]['next_due_at'])
         self.assertIsNone(result[-1]['next_due_precision'])
         self.assertTrue(result[-1]['needs_hourly_check'])

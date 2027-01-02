@@ -1,0 +1,60 @@
+{
+  "projection": {
+    "adjustment": "NSA",
+    "basis": "2020-01=100",
+    "checked_at": "2027-01-02T16:30:55.693650+00:00",
+    "credit": "Source: Statistics Canada, Industrial product price index, by major product group, monthly, 2026-11. Reproduced and distributed on an \"as is\" basis with the permission of Statistics Canada.",
+    "geography": "Canada",
+    "indices": [
+      [
+        1346,
+        1505,
+        1462
+      ],
+      [
+        1352,
+        1437,
+        1420
+      ]
+    ],
+    "licence": "https://www.statcan.gc.ca/en/terms-conditions/open-licence",
+    "order": [
+      "year_ago",
+      "previous",
+      "current"
+    ],
+    "period": "2026-11",
+    "product": 18100265,
+    "receipts": [
+      {
+        "at": "2027-01-02T16:03:22.400781+00:00",
+        "sha256": "117fdfada66c52fc9f7b324ba06875c89f9ccd4e3436890761008f6c2a2edda4",
+        "source": "wds_definitions"
+      },
+      {
+        "at": "2027-01-02T16:03:45.821916+00:00",
+        "sha256": "5c4b8bcd175196d1cdc29227cdab519ec9f9afe758cf54eb596d9993d573c997",
+        "source": "wds_levels"
+      },
+      {
+        "at": "2027-01-02T16:05:21.708604+00:00",
+        "sha256": "25703d4e892f460f4d27f73f1af7e53b4e6d27851c782bf40448d4f3a3766556",
+        "source": "monthly_csv"
+      },
+      {
+        "at": "2027-01-02T16:18:22.033307+00:00",
+        "sha256": "825ae5b1433ad9ab0ec277d1c8eb29f2c680c66380a870276c3e7792fab34951",
+        "source": "daily_table"
+      }
+    ],
+    "reserved_at": null,
+    "schema": 1,
+    "source": "https://doi.org/10.25318/1810026501-eng",
+    "unit": "index tenths",
+    "vectors": [
+      1230995983,
+      1230995984
+    ]
+  },
+  "sha256": "09dcac5c9abcbd41a86b5e7f76e671fef7950b912f51b9a5f958d3bee7a039d5"
+}

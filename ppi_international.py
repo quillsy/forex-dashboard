@@ -139,3 +139,6 @@ def render_national_ppi(ui, now):
             ui.markdown(f"[{first['Quelle']}]({first['Publikation']}) · [{label}]({link})")
             ui.caption(first["Berechnung"] if currency == "CHF" else
                        "Contains public sector information licensed under the Open Government Licence v3.0.")
+
+    from ca_ippi_panel import render_ca_ippi
+    render_ca_ippi(ui, DATA, now)

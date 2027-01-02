@@ -309,6 +309,70 @@ class OfficialDenialTests(unittest.TestCase):
             live._explain_bea_denial(self.batch,self.root)
             self.assertEqual(self.gdp['reason'], self.reason)
 
+    def _redirect_fixture(self):
+        self.row = dict(score=None, validation="UNVERIFIED", reason=self.reason,
+                        last_attempt_at=self.attempt, observation=dict(source="UNAVAILABLE", value=None,
+                            frequency="quarterly", freshness="UNAVAILABLE"))
+        self.batch["currencies"]["CHF"] = {"Arbeitsmarkt": self.row}
+        self.redirect = dict(requests_this_run=1, status="HTTP_302", outcomes_this_run={"HTTP_302": 1},
+                             last_attempt_at=self.attempt, last_checked_at=self.attempt,
+                             last_failure_at=self.batch["completed_at"], error="private-sentinel")
+        self.status["providers"]["opendata.swiss"] = self.redirect
+        self.path.write_text(self.json.dumps(self.status))
+
+    def test_denial_describes_unconfirmed_swiss_redirect_without_values(self):
+        import live_data as live
+        from copy import deepcopy
+        from unittest.mock import MagicMock
+        from dashboard_ui import table_csv
+        self._redirect_fixture()
+        prior = deepcopy(self.batch)
+        now = live.timestamp("2026-12-12T00:31:30Z")
+        with patch.object(live, "load", return_value=self.batch), patch.object(live, "now_utc", return_value=now), \
+                patch.object(live, "selected_live_directory", return_value=self.root):
+            rows = live.render_status(MagicMock(), return_rows=True)
+        row, = [r for r in rows if r["Währung"] == "CHF" and r["Faktor"] == "Arbeitsmarkt"]
+        card, = live.macro_table([row], "Arbeitsmarkt")
+        detail = live.details("CHF", now=now, data=self.batch)
+        labels = live.factor_gap_labels(rows, "CHF", detail)
+        self.assertIsNone(row["Wert"])
+        self.assertIsNone(detail["Arbeitsmarkt"])
+        self.assertEqual(card["Arbeitslosenquote"], "—")
+        self.assertEqual(row["Status"], "Gesperrt")
+        for text in (row["Grund"], card["Status"], labels["Arbeitsmarkt"],
+                     table_csv([row]).decode("utf-8-sig"), table_csv([card]).decode("utf-8-sig")):
+            self.assertIn("weitergeleitet", text)
+            self.assertNotIn("private-sentinel", text)
+        self.assertIn("BFS-Katalog",live._gap_requirement(row))
+        self.assertEqual(self.batch,prior)
+
+    def test_swiss_redirect_diagnostics_require_matching_metadata(self):
+        import live_data as live
+        self._redirect_fixture()
+        for code in (301,302,303,307,308):
+            label = "HTTP_" + str(code)
+            with patch.dict(self.redirect, status=label, outcomes_this_run={label:1}):
+                self.path.write_text(self.json.dumps(self.status))
+                self.assertTrue(live._ch_labour_redirect(self.batch,self.root))
+        for change in (dict(status="HTTP_304",outcomes_this_run={"HTTP_304":1}),
+                       dict(requests_this_run=True), dict(requests_this_run=2),
+                       dict(outcomes_this_run={"HTTP_302":True}), dict(last_attempt_at=""),
+                       dict(last_checked_at=None), dict(last_checked_at="2026-12-12T00:31:09Z"),
+                       dict(last_failure_at="2026-12-12T00:31:26Z")):
+            with patch.dict(self.redirect, change):
+                self.path.write_text(self.json.dumps(self.status))
+                self.assertFalse(live._ch_labour_redirect(self.batch,self.root))
+        self.path.write_text(self.json.dumps(self.status))
+        for change in (dict(validation="VALID"),dict(score=0.0),dict(last_error="SOURCE_UNAVAILABLE"),
+                       dict(observation={}),dict(last_attempt_at=None),dict(reason="private-sentinel")):
+            with patch.dict(self.row, change):
+                self.assertFalse(live._ch_labour_redirect(self.batch,self.root))
+        for change in (dict(status="SUCCESS"),dict(eligible_factors=25),dict(completed_at=self.attempt)):
+            with patch.dict(self.batch, change):
+                self.assertFalse(live._ch_labour_redirect(self.batch,self.root))
+        self.path.unlink()
+        self.assertFalse(live._ch_labour_redirect(self.batch,self.root))
+
     def _swiss_fixture(self):
         import live_data as live
         self.row = live.build_record("Arbeitsmarkt", 0.0, dict(value=4.0, date="2026-09-30",

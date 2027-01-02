@@ -16,6 +16,7 @@ from urllib3.exceptions import ReadTimeoutError
 # category, so operators can diagnose stalled sources without exporting errors.
 _TIMEOUT_LABELS = {
     "opendata.swiss": "CH_CATALOG",
+    "ckan.opendata.swiss": "CH_CATALOG",
     "dam-api.bfs.admin.ch": "CH_FILE",
     "www150.statcan.gc.ca": "STATCAN",
     "data-api.ecb.europa.eu": "ECB_API",
@@ -355,6 +356,14 @@ class CollectorTransport:
         host = parsed.hostname
         if not host or parsed.scheme != "https" or parsed.username is not None:
             raise http.RequestException("INVALID_PROVIDER_ORIGIN")
+        if host == "ckan.opendata.swiss":
+            from official_quarterly_labour import CH_CATALOG
+            if (method != "get" or url != CH_CATALOG or kwargs.get("allow_redirects") is not False
+                    or _private_request(parsed, kwargs)):
+                raise http.RequestException("INVALID_PROVIDER_ORIGIN")
+            # The public portal and its documented CKAN service are one
+            # provider. Preserve existing counters and Retry-After deadlines.
+            host = "opendata.swiss"
         private = _private_request(parsed, kwargs)
         if private:
             if "verify" in kwargs and not kwargs["verify"]:

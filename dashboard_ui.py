@@ -193,8 +193,8 @@ def table_csv(data):
 
 def render_csv(ui, data, *, key, defer_download=False, cot_rows=None, ppi_view=None, policy_currency=None):
     from fx_csv_transfer import CORE_TABLES, core_guard, render
-    from ppi_export import TABLES as PPI_TABLES, View as PriceView
-    if key in PPI_TABLES:
+    from ppi_export import EXPORT_TABLES as PPI_TABLES, View as PriceView
+    if key in PPI_TABLES or ppi_view is not None:
         if not isinstance(ppi_view, PriceView) or not ppi_view.matches(key, data):
             ui.warning("PPI-Export nicht bestätigt. Bitte Ansicht aktualisieren.")
         elif not render(ui, key, ppi_view.build, ppi_view.guard):
@@ -260,7 +260,7 @@ def render_table(ui, data, *, title='Datentabelle', key, page_size=12, display_c
     import pandas as pd
     frame = data if isinstance(data, pd.DataFrame) else pd.DataFrame(data)
     from cot_export import TABLES, View
-    from ppi_export import TABLES as PPI_TABLES, View as PriceView
+    from ppi_export import EXPORT_TABLES as PPI_TABLES, View as PriceView
     prices = None
     if key in TABLES:
         rows = options.get("cot_rows")
@@ -408,6 +408,15 @@ def signed_score(value, digits=1, missing="—"):
         # Plain decimal notation keeps the existing CSV and numeric sort rules.
         return format(Decimal(f"{value:.2g}"), "+f")
     return text
+
+
+def format_macro_rate(value, *, compact=False):
+    """Preserve small nonzero changes in German tables and compact indicators."""
+    number = signed_score(value, digits=2, missing=None)
+    if number is None:
+        return "N/A" if compact else "—"
+    text = number.removeprefix("+")
+    return text + "%" if compact else text.replace(".", ",") + " %"
 
 
 def strength_ranks(rows):

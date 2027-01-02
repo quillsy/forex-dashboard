@@ -17,7 +17,9 @@ from zoneinfo import ZoneInfo
 import requests
 
 NZ_BASE = 'https://www.stats.govt.nz/information-releases/'
-CH_CATALOG = 'https://opendata.swiss/api/3/action/package_search'
+# Official CKAN Action API, direct host specified by the publisher.
+# https://handbook.opendata.swiss/de/content/nutzen/api-nutzen.html
+CH_CATALOG = 'https://ckan.opendata.swiss/api/3/action/package_search'
 CH_TITLE = ('Erwerbslosenquote gemäss ILO nach Geschlecht, Nationalität und Altersgruppen, '
             'brutto- und saisonbereinigte Werte. Durchschnittliche Quartalswerte')
 CH_RIGHTS = 'https://opendata.swiss/terms-of-use#terms_by'

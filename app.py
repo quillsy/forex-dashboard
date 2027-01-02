@@ -2544,11 +2544,12 @@ def get_official_2y_data(curr, target_date):
         valid = []
         for row in records:
             raw = row["value"]
-            if isinstance(raw, str) and not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw.strip()):
+            # Reject nonzero digits below the displayed precision before converting to float.
+            if isinstance(raw, str) and not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]{1,2}0*)?", raw.strip()):
                 return None
             value = finite_number(raw)
             date = pd.to_datetime(row["date"], errors="coerce")
-            if value is None or not -5 <= value <= 30 or pd.isna(date):
+            if value is None or not -5 <= value <= 30 or value != round(value, 2) or pd.isna(date):
                 return None
             if date > end:
                 continue
@@ -5614,7 +5615,10 @@ def get_latest_cot_percentile(curr, target_date=None):
 # ----------------- UI RENDERERS -----------------
 def render_bias_box(signal_val, base_curr, quote_curr, base_total_score, quote_total_score, sig):
     """Renders the Divergence Trading Bias banner with dynamic G8 quantitative signaling."""
-    if sig == "INSUFFICIENT DATA" or signal_val is None:
+    from dashboard_ui import signed_score
+    sig_val_str = signed_score(signal_val, missing="N/A")
+    if sig == "INSUFFICIENT DATA" or sig_val_str == "N/A":
+        sig_val_str = "N/A"
         bg_color = "rgba(132, 142, 156, 0.05)"
         border_color = "var(--fx-muted)"
         text_color = "var(--fx-muted)"
@@ -5626,45 +5630,44 @@ def render_bias_box(signal_val, base_curr, quote_curr, base_total_score, quote_t
         border_color = "var(--fx-good)"
         text_color = "var(--fx-good)"
         title = f"STARKER BUY-BIAS (STRONG BUY für {base_curr}/{quote_curr})"
-        desc = f"Die makroökonomische Divergenz spricht deutlich für den {base_curr} (Signal-Wert: {signal_val:+.1f}). Suche primär nach bullishen Einstiegen (SMC / FVG) im Chart."
+        desc = f"Die makroökonomische Divergenz spricht deutlich für den {base_curr} (Signal-Wert: {sig_val_str}). Suche primär nach bullishen Einstiegen (SMC / FVG) im Chart."
         badge = "STRONG BUY"
     elif sig == "MB":
         bg_color = "rgba(226, 177, 60, 0.05)"
         border_color = "var(--fx-amber)"
         text_color = "var(--fx-amber)"
         title = f"MITTLERER BUY-BIAS (MID BUY für {base_curr}/{quote_curr})"
-        desc = f"Milder fundamentaler Vorteil für {base_curr} (Signal-Wert: {signal_val:+.1f}). Nutze charttechnische Bestätigung vor Einstiegen."
+        desc = f"Milder fundamentaler Vorteil für {base_curr} (Signal-Wert: {sig_val_str}). Nutze charttechnische Bestätigung vor Einstiegen."
         badge = "MID BUY"
     elif sig == "NT":
         bg_color = "rgba(132, 142, 156, 0.05)"
         border_color = "var(--fx-muted)"
         text_color = "var(--fx-muted)"
         title = f"NEUTRAL / NO TRADE ({base_curr}/{quote_curr})"
-        desc = f"Keine signifikante fundamentale Divergenz zwischen {base_curr} und {quote_curr} (Signal-Wert: {signal_val:+.1f}). Seitwärtsbewegung wahrscheinlich. Neutraler Bias."
+        desc = f"Keine signifikante fundamentale Divergenz zwischen {base_curr} und {quote_curr} (Signal-Wert: {sig_val_str}). Seitwärtsbewegung wahrscheinlich. Neutraler Bias."
         badge = "NEUTRAL"
     elif sig == "MS":
         bg_color = "rgba(226, 177, 60, 0.05)"
         border_color = "var(--fx-amber)"
         text_color = "var(--fx-amber)"
         title = f"MITTLERER SELL-BIAS (MID SELL für {base_curr}/{quote_curr})"
-        desc = f"Milder fundamentaler Vorteil für {quote_curr} (Signal-Wert: {signal_val:+.1f}). Suche nach charttechnischen Bestätigungen für Short-Setups."
+        desc = f"Milder fundamentaler Vorteil für {quote_curr} (Signal-Wert: {sig_val_str}). Suche nach charttechnischen Bestätigungen für Short-Setups."
         badge = "MID SELL"
     elif sig == "SS":
         bg_color = "rgba(16, 185, 129, 0.08)"
         border_color = "var(--fx-good)"
         text_color = "var(--fx-good)"
         title = f"STARKER SELL-BIAS (STRONG SELL für {base_curr}/{quote_curr})"
-        desc = f"Die makroökonomische Divergenz spricht deutlich für den {quote_curr} (Signal-Wert: {signal_val:+.1f}). Suche primär nach bearishen Einstiegen im Chart."
+        desc = f"Die makroökonomische Divergenz spricht deutlich für den {quote_curr} (Signal-Wert: {sig_val_str}). Suche primär nach bearishen Einstiegen im Chart."
         badge = "STRONG SELL"
     else:
         bg_color = "rgba(132, 142, 156, 0.05)"
         border_color = "var(--fx-muted)"
         text_color = "var(--fx-muted)"
+        sig_val_str = "N/A"
         title = "BERECHNUNGSFEHLER"
         desc = "Unzureichende Daten zur Bestimmung des Biases."
         badge = "ERR"
-
-    sig_val_str = f"{signal_val:+.1f}" if signal_val is not None else "N/A"
 
     html_content = f"""
     <div class="fx-bias" style="
@@ -7110,13 +7113,14 @@ if not getattr(st, "_mock_mode", False):
             pmi_val = observations.get("PMI", {}).get("value")
             gdp_val = observations.get("GDP", {}).get("value")
 
+            from dashboard_ui import format_macro_rate
             raw_metrics = [
                 {"Kategorie": "Zentralbank Leitzins", "Wert": format_policy_rate(rate_val), "Modell-Score": f"{format_score(cats_d.get('Geldpolitik'))} (Blended)"},
                 {"Kategorie": "2Y Sovereign Yield", "Wert": f"{y2_val:.3f}%" if y2_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Geldpolitik'))} (Blended)"},
-                {"Kategorie": live_data.inflation_index(sel_curr_fund) + " zum Vorjahr", "Wert": f"{cpi_val:.2f}%" if cpi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Inflation'))}"},
-                {"Kategorie": "Arbeitslosenquote", "Wert": f"{unemp_val:.2f}%" if unemp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('Arbeitsmarkt'))}"},
+                {"Kategorie": live_data.inflation_index(sel_curr_fund) + " zum Vorjahr", "Wert": format_macro_rate(cpi_val, compact=True), "Modell-Score": f"{format_score(cats_d.get('Inflation'))}"},
+                {"Kategorie": "Arbeitslosenquote", "Wert": format_macro_rate(unemp_val, compact=True), "Modell-Score": f"{format_score(cats_d.get('Arbeitsmarkt'))}"},
                 {"Kategorie": "PMI Einkaufsmanagerindex", "Wert": f"{pmi_val:.1f}" if pmi_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('PMI'))}"},
-                {"Kategorie": "Reales BIP-Wachstum (YoY)", "Wert": f"{gdp_val:.2f}%" if gdp_val is not None else "N/A", "Modell-Score": f"{format_score(cats_d.get('GDP'))}"}
+                {"Kategorie": "Reales BIP-Wachstum (YoY)", "Wert": format_macro_rate(gdp_val, compact=True), "Modell-Score": f"{format_score(cats_d.get('GDP'))}"}
             ]
             for row, factor in zip(raw_metrics, ("Geldpolitik", "Geldpolitik", "Inflation", "Arbeitsmarkt", "PMI", "GDP")):
                 observation = observations.get(factor, {})
@@ -7195,8 +7199,8 @@ if not getattr(st, "_mock_mode", False):
             
         with col_deep2, st.expander("Modell, Gewichtung & Kontext", expanded=False):
             st.subheader("Modell & Gewichtung")
-            f_score_str = f"{f_score_d:+.1f}" if f_score_d is not None else "N/A"
-            core_str = f"{core_d:+.1f}" if core_d is not None else "N/A"
+            f_score_str = format_score(f_score_d)
+            core_str = format_score(core_d)
             score_label = "Score (nur CORE; Context nicht geprüft)" if details_f.get("_context_status") == "NOT_COLLECTED" else "Gesamt-Score (Final Score)"
             st.write(f"- **{score_label}:** `{f_score_str}`")
             st.write(f"- **BASE CORE Score:** `{core_str}`")
@@ -7535,8 +7539,8 @@ if not getattr(st, "_mock_mode", False):
             b_score, b_reg, b_core, b_corr, b_details = compute_currency_professional_score_and_regime(base_sel)
             q_score, q_reg, q_core, q_corr, q_details = compute_currency_professional_score_and_regime(quote_sel)
             
-            b_score_str = f"{b_score:+.1f}" if b_score is not None else "N/A"
-            q_score_str = f"{q_score:+.1f}" if q_score is not None else "N/A"
+            b_score_str = format_score(b_score)
+            q_score_str = format_score(q_score)
             badge_name, badge_color, sig_val, s_code = get_pair_signal_and_badge(base_sel, quote_sel)
             
             st.write(f"### Paar-Divergenz: {base_sel} vs {quote_sel}")
@@ -7578,7 +7582,7 @@ if not getattr(st, "_mock_mode", False):
             col_pb1, col_pb2 = st.columns(2)
             with col_pb1:
                 st.subheader(f"{base_sel} Faktoren")
-                st.metric("BASE CORE Score", f"{b_core:+.1f}" if b_core is not None else "N/A",
+                st.metric("BASE CORE Score", format_score(b_core),
                           delta=None if b_details.get("_context_status") == "NOT_COLLECTED" else f"Regime: {b_reg}")
                 st.caption(currency_coverage_caption(b_details))
                 pair_notes = explain_gaps(base_sel, b_details)
@@ -7596,7 +7600,7 @@ if not getattr(st, "_mock_mode", False):
                          + (" · " + pair_notes["GDP"] if "GDP" in pair_notes else ""))
             with col_pb2:
                 st.subheader(f"{quote_sel} Faktoren")
-                st.metric("QUOTE CORE Score", f"{q_core:+.1f}" if q_core is not None else "N/A",
+                st.metric("QUOTE CORE Score", format_score(q_core),
                           delta=None if q_details.get("_context_status") == "NOT_COLLECTED" else f"Regime: {q_reg}")
                 st.caption(currency_coverage_caption(q_details))
                 pair_notes = explain_gaps(quote_sel, q_details)

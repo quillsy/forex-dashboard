@@ -15,6 +15,7 @@ _CHECK_BY_TABLE = {
     'fx_table_us_ppi': _PPI_CHECK,
     'fx_table_ppi_gbp': _PPI_CHECK,
     'fx_table_ppi_chf': _PPI_CHECK,
+    'fx_table_ppi_cad': _PPI_CHECK,
 }
 
 _WINDOW = ContextVar('fx_csv_deadlines', default=None)
@@ -370,7 +371,7 @@ def _bond_inputs():
     base = Path(__file__).parent
     aux = base / "research_data"
     paths = (base / "live_signals.json", aux / "legacy_inflation_checks.json",
-             aux / "legacy_yield_checks.json", aux / "de_curve.json")
+             aux / "legacy_yield_checks.json", aux / "de_curve.json", aux / "de_curve_attempt.json")
     try:
         if aux.is_symlink():
             return None

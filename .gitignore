@@ -40,7 +40,12 @@ test_*.py
 !test_ecb_reference.py
 !test_ecb_daily.py
 !test_release_calendar.py
+!test_statcan_2027_calendar.py
 !test_ppi_us.py
+!test_ca_ippi_panel.py
+!test_ca_ippi_source.py
+!test_ca_ippi.py
+!test_collect_ca_ippi.py
 !test_aud_overview_gaps.py
 !test_availability_ui.py
 !test_bond_sources.py
@@ -56,6 +61,9 @@ test_*.py
 !test_small_observations.py
 !test_treasury_month_start.py
 !test_yield_direction.py
+!test_nominal_precision.py
+!test_macro_precision.py
+!test_german_curve_receipt.py
 !test_context_availability.py
 !test_context_boundaries.py
 
@@ -71,3 +79,4 @@ research_data/.collection.lock
 research_data/.ec_industry_collection.lock
 research_data/.mof_context.lock
 research_data/.*.json*
+research_data/.attempt-*.used

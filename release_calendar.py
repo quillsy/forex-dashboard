@@ -91,10 +91,17 @@ def _evidence(batch, code, factor, obs, due, checked):
         _, product = live.STATCAN_PRODUCTS[factor]
         if url != "https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=" + product:
             return False
-        if factor == "Inflation":
-            from official_macro import statcan_cpi_next_due
-            return statcan_cpi_next_due(obs.get("reference_period")) == due
-        return factor == "GDP" or due.astimezone(ZoneInfo("America/Toronto")).time() == time(8, 30)
+        if factor in ("Inflation", "Arbeitsmarkt"):
+            import official_macro
+            period = obs.get("reference_period")
+            if not isinstance(period, str) or period != obs["date"][:7]:
+                return False
+            # A still-loaded older module can lack the LFS calendar. Never
+            # accept an arbitrary day just because it has the right clock.
+            next_due = (official_macro.statcan_cpi_next_due if factor == "Inflation"
+                        else getattr(official_macro, "statcan_labour_next_due", None))
+            return next_due is not None and next_due(period) == due
+        return factor == "GDP"
     if code == "AUD":
         # A safety limit cannot supply missing publisher metadata.
         if factor == "Inflation":
@@ -157,7 +164,8 @@ def japan_labour_notice(now):
 # publications. They never extend the midnight cutoffs for the prior vintage.
 _NZ_CALENDAR = "https://www.stats.govt.nz/release-calendar/"
 _NZ_ICS = _NZ_CALENDAR + "calendar-export"
-_CA_GDP = "https://www150.statcan.gc.ca/n1/daily-quotidien/261130/dq261130a-eng.htm"
+# The income/expenditure calendar, not the monthly GDP release.
+_CA_GDP = "https://www150.statcan.gc.ca/n1/release-diffusion/2027-eng.pdf#page=2"
 _CA_SCHEDULE = "https://www150.statcan.gc.ca/n1/dai-quo/cal2-eng.htm"
 # Each NZ quarterly VEVENT has an explicit 10:45 start in Pacific/Auckland.
 # The separate monthly CPI release for April 2027 is outside this contract.
@@ -166,7 +174,9 @@ _QUARTERS = {
                      ("2027-Q1", "2027-06-17")),
     ("NZD", "Inflation"): (("2026-Q4", "2027-01-27"), ("2027-Q1", "2027-04-23")),
     ("NZD", "Arbeitsmarkt"): (("2026-Q4", "2027-02-03"), ("2027-Q1", "2027-05-05")),
-    ("CAD", "GDP"): (("2026-Q4", "2027-03-01"),),
+    ("CAD", "GDP"): (("2026-Q4", "2027-03-01"), ("2027-Q1", "2027-05-28"),
+                     ("2027-Q2", "2027-08-31"), ("2027-Q3", "2027-11-30"),
+                     ("2027-Q4", "2028-02-29")),
 }
 
 
@@ -194,7 +204,9 @@ def _quarter_clock(code, factor, obs, local, now):
             or obs.get("reference_period") != f"{prior.year}-Q{prior.month // 3}"):
         return None
     if code == "CAD":
-        if obs.get("release_date_known") != "2026-11-30":
+        previous = {"2026-Q3": "2026-11-30", **dict(_QUARTERS[("CAD", "GDP")])}
+        release = previous.get(obs["reference_period"])
+        if release is None or obs.get("release_date_known") != release:
             return None
     else:
         prefix = {"GDP": "gross-domestic-product", "Inflation": "consumers-price-index",

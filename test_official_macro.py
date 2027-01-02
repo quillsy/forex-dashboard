@@ -768,6 +768,12 @@ class StatcanLabourTests(unittest.TestCase):
             refPer='2027-02-01', releaseTime='2027-03-12T08:30')
         data[2][0]['object'].update(cubeEndDate='2027-02-01', releaseTime='2027-03-12T08:30')
         result = parse_statcan_labour(*data, now=datetime(2027, 3, 12, 14, tzinfo=timezone.utc))
+        self.assertEqual(result['next_due_at'], '2027-04-09T12:30:00+00:00')
+        self.assertFalse(result['needs_hourly_check'])
+        data[1][0]['object']['vectorDataPoint'][0].update(
+            refPer='2028-02-01', releaseTime='2028-03-10T08:30')
+        data[2][0]['object'].update(cubeEndDate='2028-02-01', releaseTime='2028-03-10T08:30')
+        result = parse_statcan_labour(*data, now=datetime(2028, 3, 10, 14, tzinfo=timezone.utc))
         self.assertIsNone(result['next_due_at'])
         self.assertTrue(result['needs_hourly_check'])
 

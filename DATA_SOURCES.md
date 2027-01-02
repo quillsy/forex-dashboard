@@ -455,3 +455,60 @@ The live view reserves the last 1.5 seconds of its 30-second recheck window
 for the refresh. A new request inside that margin needs a fresh click after
 the view updates. Existing checks on source deadlines, contents and the
 browser clock still apply. The collector schedule is unchanged.
+
+### Canadian industrial prices and official calendars
+
+Statistics Canada publishes the monthly [Industrial product price index by
+major product group](https://doi.org/10.25318/1810026501-eng). This research
+panel covers the total IPPI and the IPPI excluding energy and petroleum
+products. Both series are unadjusted, with January 2020 equal to 100. Their
+score weight is zero. The exclusion series is not an official core PPI.
+The [Statistics Canada Open Licence](https://www.statcan.gc.ca/en/terms-conditions/open-licence)
+covers these data. The file credits the source for reproduced levels.
+The panel and CSV credit Statistics Canada for the derived changes.
+
+The [17 December 2026 table](https://www150.statcan.gc.ca/n1/daily-quotidien/261217/t001b-eng.htm)
+identifies November as preliminary and October as revised. A manual check
+on 2 January 2027 matched the six levels and four published changes. This
+initial issue has a fixed digest and no automated reservation. Its receipt
+and verification dates are separate from the publication date. They must
+not be backdated for historical analysis.
+
+Later editions use the existing producer-price job. A successful current
+Statistics Canada check and no active host pause are required. The job
+reserves one attempt per issue at least 15 minutes after the scheduled
+08:30 Toronto release. It publishes the reservation before any request.
+It uses the [Web Data Service](https://www.statcan.gc.ca/en/developers/wds/user-guide)
+to check series definitions and 14 monthly points per series. All 28
+observations and their revision markers must match the [full table download](https://www150.statcan.gc.ca/n1/tbl/csv/18100265-eng.zip).
+The job retains only the current, prior-month and prior-year levels from
+the same edition. Percentage changes use exact tenths and round half away
+from zero to one decimal place.
+
+The 15-minute attempt limit includes transfer, parsing and file checks.
+A failed attempt leaves the previous file intact. The prior edition stops
+being displayed and exported at the next release, including when a new
+attempt fails. The [official release calendar, page 2](https://www150.statcan.gc.ca/n1/release-diffusion/2027-eng.pdf#page=2)
+also sets the deadlines for CPI, the Labour Force Survey and quarterly GDP
+by income and expenditure. Monthly GDP by industry is a different series.
+The dashboard makes no extrapolation beyond confirmed dates.
+
+### German federal securities
+
+Both additional German yields require a matching local daily reservation.
+The check must finish before the 15-minute limit. A new reservation or a
+file change during delivery invalidates the dependent maturities and
+spreads. The two-year factor retains its own source and expiry checks.
+
+### Swiss labour catalogue
+
+The [Swiss open data handbook](https://handbook.opendata.swiss/de/content/nutzen/api-nutzen.html)
+specifies the [direct CKAN API](https://ckan.opendata.swiss/api/3/action/package_search).
+The public portal remains the dataset source. Its API and the direct
+service share a single provider counter and pause in the collector. No
+request to the portal precedes the API request. Redirects are rejected on
+both the catalogue and the official CSV. A matched redirect has its own
+explanation and cannot authorize a prior or a replacement observation.
+A public check on 2 January 2027 matched the latest quarterly ILO
+publication, the publisher, the series definition and the OPEN-BY licence.
+The asset is rediscovered on each scheduled check.

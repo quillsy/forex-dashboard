@@ -267,7 +267,7 @@ def collect(currency, stamp, fetch=request):
     return swiss_prices(fetch(book), fetch(note), stamp)
 
 
-def save(path, obj):
+def save(path, obj, *, before_replace=None):
     from publication_guard import validate_outputs
     require(not path.is_symlink())
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=".ppi-", suffix=".json",
@@ -280,6 +280,8 @@ def save(path, obj):
             os.fsync(output.fileno())
             output.close()
             validate_outputs([tmp])
+            if before_replace is not None:
+                before_replace()
             os.replace(tmp, path)
         finally:
             tmp.unlink(missing_ok=True)
@@ -313,7 +315,7 @@ def _proof(currency, period, start):
 
 
 def _pending(folder, currency):
-    require(currency in FILES or currency == "EUR")
+    require(currency in FILES or currency in ("EUR", "CAD"))
     return folder / f".attempt-{currency}.ready.json"
 
 
@@ -451,15 +453,27 @@ def refresh(folder, currency, now, fetch=request, *, clock=None):
 
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "reserve":
-        print(" ".join(reserve(DATA, datetime.now(timezone.utc))))
+        now = datetime.now(timezone.utc)
+        due = list(reserve(DATA, now))
+        try:
+            from collect_ca_ippi import reserve as reserve_ca
+            if reserve_ca(DATA, now):
+                due.append("CAD")
+        except Exception:
+            print("CAD IPPI reservation unavailable.", file=sys.stderr)
+        print(" ".join(due))
         return
     require(len(sys.argv) >= 3 and sys.argv[1] == "refresh")
     currencies = sys.argv[2:]
-    require(len(set(currencies)) == len(currencies) and set(currencies) <= set(FILES))
+    require(len(set(currencies)) == len(currencies) and set(currencies) <= set(FILES) | {"CAD"})
     success = True
     for currency in currencies:
         try:
-            refresh(DATA, currency, datetime.now(timezone.utc))
+            if currency == "CAD":
+                from collect_ca_ippi import refresh as refresh_ca
+                refresh_ca(DATA, datetime.now(timezone.utc))
+            else:
+                refresh(DATA, currency, datetime.now(timezone.utc))
         except Exception:
             print(currency, "PPI update unavailable. Retained previous snapshot.", file=sys.stderr)
             success = False
