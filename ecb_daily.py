@@ -183,6 +183,12 @@ def render_daily(ui, fallback=None):
     ui.caption(f'[Quelle · EZB-Statistik]({SOURCE_PAGE}) · [Nutzungsbedingungen]({USAGE_POLICY}). '
                'Tägliche Referenzwerte zur Information. Keine Echtzeit- oder Transaktionskurse. '
                'Sie fließen weder in CORE noch in Signale ein.')
+    # Optional analysis runs only when opened, independently of the daily collector.
+    try:
+        from fx_risk.panel import show_panel
+        show_panel(ui, data, fallback)
+    except Exception:
+        ui.warning('Risikoanalyse vorübergehend nicht verfügbar.')
 
 
 if __name__ == '__main__':

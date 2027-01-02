@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-@@JS@@'; style-src 'sha256-@@CSS@@'; connect-src 'none'; img-src data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+<meta name="referrer" content="no-referrer">
+<link rel="icon" href="data:,">
+<title>FX · Risiko und Szenarien</title>
+<style>@@STYLE@@</style>
+</head>
+<body>
+<main id="fx">
+  <header>
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 42 42" aria-hidden="true">
+        <rect x="1" y="1" width="40" height="40" rx="12" fill="var(--brand)"/>
+        <path d="M8 26l6-8 7 11 6-16 7 7M8 21l6-7 7 7 6-2 7 8" stroke-linejoin="round" stroke-linecap="round" stroke-width="2.2" fill="none" stroke="var(--ice)"/>
+        <circle cx="27" cy="13" r="2.6" fill="var(--sun)"/>
+      </svg>
+      <div><p class="eyebrow">FX Fundamental Dashboard</p><h1>Risiko &amp; Szenarien</h1></div>
+    </div>
+    <div class="stamp"><span>EZB · Tagesreferenzen</span><strong id="asof">Stand wird geprüft</strong></div>
+  </header>
+  <div id="nav" class="nav" aria-label="Ansicht" role="group"></div>
+  <div id="filter" class="filter"></div>
+  <div id="sr" class="sr" aria-live="polite"></div>
+  <section id="main" aria-label="Auswertung"><p>Die Auswertung wird vorbereitet.</p></section>
+  <noscript>Für die Berechnungen muss JavaScript lokal aktiv sein.</noscript>
+  <footer>
+    <div><strong>Source: ECB statistics</strong> · Eigene Berechnungen · Referenzkurse vom <span id="span"></span></div>
+    <div>Kein Echtzeitkurs · Ohne Zinsen, Spreads und Ausführungskosten</div>
+  </footer>
+</main>
+<script>@@SCRIPT@@</script>
+</body>
+</html>

@@ -133,3 +133,12 @@ class ECBTests(unittest.TestCase):
             self.assertIsNone(check(revision))
             self.assertIsNone(check(revision))
             self.assertEqual(get.call_count,2)
+
+
+def load_tests(loader, tests, pattern):
+    'Include the analysis when loading the ECB suite by name, but only once in discovery.'
+    if pattern is None:
+        tests.addTests(loader.loadTestsFromNames((
+            "test_fx_risk_input", "test_fx_risk_math", "test_fx_risk_review", "test_fx_risk_view",
+        )))
+    return tests
