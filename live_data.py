@@ -715,7 +715,7 @@ def _yield_metadata(currency, record, completed):
             or not _yield_times(currency, obs, completed)):
         return False
     if record.get("validation") == "VALID":
-        return _verified_2y(currency, obs)
+        return _supported_2y(currency, obs)
     # Older, blocked rows can omit the unit or URL. Allow the original
     # labels for diagnostics without qualifying these records as readings.
     source, series = _YIELD_SERIES.get(currency, (None, None))
@@ -733,10 +733,16 @@ def _yield_metadata(currency, record, completed):
 
 def _yield_for_display(currency, observation, valid):
     """Retain only verified provenance if a dated instrument has expired."""
-    if not isinstance(observation, dict) or not _verified_2y(currency, observation):
+    if not isinstance(observation, dict) or not _supported_2y(currency, observation):
         return {}
     fields = _YIELD_FIELDS if valid else ("source", "source_url", "date", "series_id", "frequency", "unit")
     return {k: observation[k] for k in fields if k in observation}
+
+
+def _supported_2y(currency, observation):
+    """Require the chart's precision for any live reading, never for a historical veto."""
+    return (_bond_rate(currency, observation.get("yield_2y"))
+            and _verified_2y(currency, observation))
 
 
 def _verified_2y(currency, observation):
@@ -844,7 +850,7 @@ def _bound_policy_deadlines(data, directory):
                 or number(policy.get("rate")) != number(observation.get("policy_rate"))):
             record.update(validation="UNVERIFIED", reason="Leitzins-Aktualitätsbeleg fehlt oder ist widersprüchlich")
             continue
-        if not _verified_2y(currency, observation):
+        if not _supported_2y(currency, observation):
             record.update(validation="UNVERIFIED", reason="Tägliche 2J-Rendite und Quellenangaben nicht bestätigt")
             continue
         if not _monetary_score_matches(record):
@@ -974,6 +980,11 @@ def eligible(record, now=_CURRENT, factor=None, currency=None, *, batch=None):
     Standalone records are used to track release deadlines before assembly.
     A completed live snapshot must also prove the source and recomputed score.
     """
+    return _source_record_check(record, now, factor, currency, batch, prior_day=False)
+
+
+def _source_record_check(record, now, factor, currency, batch, *, prior_day):
+    """Preserve the original source, score and time checks for legacy date vetoes."""
     now = _check_instant(now_utc() if now is _CURRENT else now)
     if now is None:
         return False, "Ungültige Prüfzeit"
@@ -1045,7 +1056,8 @@ def eligible(record, now=_CURRENT, factor=None, currency=None, *, batch=None):
         cutoff = _strict_stamp(batch.get("completed_at")) if batch is not None else now
         if not _yield_times(currency, observation, cutoff):
             return False, "Zeitangaben der Zweijahresrendite nicht bestätigt"
-        if not _verified_2y(currency, observation):
+        verify = _verified_2y if prior_day else _supported_2y
+        if not verify(currency, observation):
             return False, "Zweijahresrendite passt nicht zum belegten Währungsvertrag"
         if not _monetary_score_matches(record):
             return False, "Geldpolitik-Score widerspricht Leitzins und Zweijahresrendite"
@@ -1390,7 +1402,18 @@ def _public_reason(value):
 
 
 def _curve_projection(currency, observation):
-    """Only numeric, same-date fields from a verified nominal 2Y source."""
+    """Only representable quotes can be displayed or stored as readings."""
+    if not _bond_rate(currency, observation.get("yield_2y")):
+        return {}
+    values = dict(observation)
+    for key in ("yield_5y", "yield_10y"):
+        if not _bond_rate(currency, values.get(key)):
+            values.pop(key, None)
+    return _nominal_curve(currency, values)
+
+
+def _nominal_curve(currency, observation):
+    """Also compare older unrepresentable quotes for same-day disagreements."""
     if (currency not in ("USD", "JPY") or not observation.get("curve_date")
             or observation["curve_date"] != observation.get("date")
             or not _verified_2y(currency, observation)):
@@ -1813,6 +1836,11 @@ def build_record(factor, score, observation, freshness, checked_at, previous=Non
         return record if eligible(record, checked, factor=factor, currency=currency)[0] else blocked
     record = _build_record(factor, score, observation, freshness, checked_at,
                            previous, validation, reason)
+    # Reject an unrepresentable source quote locally, before a VALID claim
+    # could cause the receiving snapshot validator to reject the whole batch.
+    if (factor == "Geldpolitik" and currency in _YIELD_SERIES and record.get("validation") == "VALID"
+            and not _bond_rate(currency, record["observation"].get("yield_2y"))):
+        return _blocked_record(factor, "Tägliche 2J-Rendite und Quellenangaben nicht bestätigt", checked_at)
     frontier = None
     if isinstance(previous, dict):
         frontier = _release_frontier(factor, previous.get("release_frontier"))
@@ -2006,9 +2034,10 @@ def _protect_yield_day(currency, record, prior, checked_at):
     if prior.get("validation") == "VALID":
         checked = timestamp(prior.get("checked_at"))
         if (checked is None or checked > now or not isinstance(old, dict)
-                or not _verified_2y(currency, old) or not _monetary_score_matches(prior)
-                or not eligible(prior, checked, "Geldpolitik", currency)[0]):
+                or not _source_record_check(prior, checked, "Geldpolitik", currency, None, prior_day=True)[0]):
             return record
+        # A legacy rate outside the display grid can still veto a rollback.
+        # Only its date survives. It never becomes an eligible observation.
         floor = _yield_frontier(currency, old["date"], checked)
     else:
         saved = prior.get("release_frontier")
@@ -2021,7 +2050,7 @@ def _protect_yield_day(currency, record, prior, checked_at):
         return record
     if record.get("validation") == "VALID":
         current = record["observation"]
-        if (_verified_2y(currency, current) and _monetary_score_matches(record)
+        if (_supported_2y(currency, current) and _monetary_score_matches(record)
                 and current["date"] >= floor["date"]):
             return record
         record = _blocked_record("Geldpolitik", "2J-Rendite älter als der letzte bestätigte Handelstag oder ungeprüft",
@@ -2065,7 +2094,7 @@ def _treasury_comparison(obs):
     if (not isinstance(url, str) or url not in urls or number(obs.get("yield_2y")) is None
             or not isinstance(obs.get("date"), str)):
         return None
-    values = {"yield_2y": obs["yield_2y"], **_curve_projection("USD", obs)}
+    values = {"yield_2y": obs["yield_2y"], **_nominal_curve("USD", obs)}
     # Retain equality information across failed runs, never a fallback value.
     return {"date": obs["date"], "format": urls[url],
             **{key: hashlib.sha256(float(value).hex().encode()).hexdigest()
@@ -2099,13 +2128,13 @@ def _protect_treasury_quotes(record, prior, checked_at, incoming):
            else _treasury_comparison(prior.get("observation")))
     obs = record.get("observation")
     verified = (record.get("validation") == "VALID" and isinstance(obs, dict)
-                and _verified_2y("USD", obs) and _monetary_score_matches(record))
+                and _supported_2y("USD", obs) and _monetary_score_matches(record))
     if marker and verified and obs["date"] > marker["date"]:
         return record
     years = set(marker["tenors"]) if marker else set()
     # The collector normally adds the unit only after the policy check passes.
     quote = {"unit": "percent per annum", **incoming}
-    current = (_treasury_comparison(quote) if _verified_2y("USD", quote)
+    current = (_treasury_comparison(quote) if _supported_2y("USD", quote)
                and _yield_frontier("USD", quote.get("date"), now) else None)
     if old and current and old["date"] == current["date"] and old["format"] != current["format"]:
         for year in (2, 5, 10):
@@ -2469,6 +2498,17 @@ def collect(app, path=PATH):
             "completed_at": data["completed_at"]}
 
 
+def _policy_check_limit(record, due):
+    # The collector stores the earliest limit, including verification + 1h.
+    # This alone cannot establish a separate publisher event. Read only the
+    # matching clock after expiry, when the display projection omits it.
+    raw = record.get("observation")
+    if record.get("factor") != "Geldpolitik" or due is None or not isinstance(raw, dict):
+        return False
+    verified = _strict_stamp(raw.get("policy_verified_at"))
+    return verified is not None and due - verified == timedelta(hours=1)
+
+
 def _freshness_check_label(record, observation, now):
     """Display the earliest existing freshness boundary, without qualifying data."""
     checked = _strict_stamp(record.get("checked_at"))
@@ -2479,10 +2519,13 @@ def _freshness_check_label(record, observation, now):
                    for item in (record, observation))):
         return "Nicht bestätigt"
     deadlines = [(expires, "Altersgrenze; neuerer Wert erforderlich")]
+    policy_check = _policy_check_limit(record, due)
     if due is not None:
-        deadlines.append((due, "Quellenfrist"))
+        deadlines.append((due, "stündliche Leitzinsprüfung" if policy_check else "Quellenfrist"))
     if record.get("next_due_at") is None or requires_hourly_check(record.get("factor"), observation):
-        deadlines.append((checked + timedelta(hours=1), "stündliche Prüfung"))
+        hourly = checked + timedelta(hours=1)
+        if not policy_check or hourly != due:
+            deadlines.append((hourly, "stündliche Prüfung"))
     deadline = min(at for at, _ in deadlines)
     reasons = " / ".join(reason for at, reason in deadlines if at == deadline)
     prefix = "Fällig seit " if now >= deadline else "Ab "
@@ -2539,6 +2582,55 @@ SUPPORTS_OFFICIAL_POLICY_DISPLAY = True
 
 
 ABS_SERIES_PAUSED = "Lokale Abrufpause für die ABS-Datenreihe. In diesem Versuch wurde keine Anfrage gesendet."
+
+
+def _abs_previous_plan(data, factor, now):
+    """Show an earlier ABS plan only for a failed attempt without current data."""
+    from zoneinfo import ZoneInfo
+    from official_macro import _period_end
+    from release_calendar import AU_DAY, BERLIN, DAY_ZONES, SCHEDULED
+    from shared_snapshot import _time, _validate_frontier
+    if factor not in ("GDP", "Arbeitsmarkt"):
+        return None
+    try:
+        now = _check_instant(now)
+        start, end = _time(data["last_attempt_at"]), _time(data["completed_at"])
+        record = data["currencies"]["AUD"][factor]
+        obs = record["observation"]
+        if (now is None or data["model_version"] != MODEL or data["status"] != "PARTIAL"
+                or not start <= end <= now or end - start > timedelta(hours=24)
+                or _time(record["last_attempt_at"]) != start or record.get("factor", factor) != factor
+                or record["validation"] not in ("UNVERIFIED", "SOURCE_UNAVAILABLE", "FAILED")
+                or record["score"] is not None or any(record.get(k) is not None for k in
+                    ("checked_at", "published_at", "next_due_at", "expires_at"))):
+            return None
+        plan = record["release_frontier"]
+        _validate_frontier(plan, "AUD", factor, end)
+        due = _time(plan["next_due_at"])
+        day = datetime.strptime(plan["date"], "%Y-%m-%d").date()
+        quarter = factor == "GDP"
+        period = f"{day.year}-Q{day.month // 3}" if quarter else day.strftime("%Y-%m")
+        if (plan["latest_date"] != plan["date"] or _period_end(period, "Q" if quarter else "M") != day
+                or due <= now or due.second or due.microsecond
+                or obs.get("source") != plan["source"] or obs.get("series_id") not in (None, plan["series_id"])
+                or obs.get("frequency") not in (("quarterly", "Q") if quarter else ("monthly", "M"))
+                or any(v is not None for k, v in obs.items()
+                       if k not in ("source", "series_id", "frequency", "freshness"))):
+            return None
+        if plan["next_due_precision"] == SCHEDULED:
+            when = f"{due.astimezone(BERLIN):%d.%m.%Y um %H:%M} Uhr (Berlin)"
+        elif plan["next_due_precision"] == AU_DAY:
+            local = due.astimezone(ZoneInfo(DAY_ZONES[AU_DAY][0]))
+            if local.hour or local.minute:
+                return None
+            when = f"{local:%d.%m.%Y} (Sydney, ohne Uhrzeit)"
+        else:
+            return None
+        label = "BIP" if quarter else "Arbeitsmarkt"
+        return (f"Australien · {label} · Früher bestätigter ABS-Plantermin für die Folgeausgabe "
+                f"nach {period} · {when}. Der Termin ist aktuell unbestätigt. Der Wert bleibt gesperrt.")
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def _abs_notice(data, status):
@@ -2706,6 +2798,8 @@ def _overview_gap(row):
         if factor not in ("Arbeitsmarkt", "GDP"):
             return None
         label = "BIP" if factor == "GDP" else "Arbeitsmarkt"
+        if reason == "Bekannte Folge-Veröffentlichung fällig; neue Referenzperiode nicht bestätigt":
+            return label + " · Folgeausgabe fällig, neuer Stand unbestätigt"
         if reason == "ABS-Prüfzeiten passen nicht zum Datenlauf":
             return label + " · Prüfzeiten passen nicht zum Datenlauf"
         if attempt == "Keine bestätigte Prüfung":
@@ -3028,7 +3122,12 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
             day_start_labels = {"date_only_start_of_NZ_day": "Neuseeland", "date_only_start_of_JP_day": "Japan",
                                 "date_only_start_of_AU_day": "Australien", "date_only_start_of_CA_Eastern_day": "Kanada (Eastern Time)",
                                 "date_only_start_of_EU_day": "Luxemburg"}
-            if next_source_date != "Unbekannt" and observation.get("next_due_precision") in day_start_labels:
+            if (currency == "AUD" and factor in ("GDP", "Arbeitsmarkt") and not valid
+                    and source_due is not None and source_due <= now):
+                next_source_date = "Kein neuer Quellentermin bestätigt"
+            elif _policy_check_limit(record, source_due):
+                next_source_date = "Kein separater Quellentermin belegt"
+            elif next_source_date != "Unbekannt" and observation.get("next_due_precision") in day_start_labels:
                 day_label = day_start_labels[observation["next_due_precision"]]
                 next_source_date += f" (Prüffrist ab Tagesbeginn in {day_label}, keine Uhrzeit im Datensatz)"
             curve = (_curve_projection(currency, observation)
@@ -3176,6 +3275,10 @@ def render_status(st, authorized=False, base="USD", quote="EUR", *, return_rows=
                    "dieser Abgleich ändert keine Daten- oder Signal-Freigabe.")
         st.caption("Quellentermine können neue Veröffentlichungen oder bereits angekündigte wirksame Änderungen betreffen. "
                    "Die Aktualitätsprüfung kann früher fällig sein.")
+        for factor in ("GDP", "Arbeitsmarkt"):
+            plan = _abs_previous_plan(data, factor, now)
+            if plan:
+                st.caption(plan)
         render_table(st, rows, hide_index=True, use_container_width=True, title='Datenstatus und Quellen', key="fx_table_source_details", primary_columns=("Faktor", "Wert"))
         st.caption("This service uses API functions from e-Stat, however its contents are not guaranteed by government. "
                    "[e-Stat credit](https://www.e-stat.go.jp/api/en/api-info/credit/)")
@@ -3425,13 +3528,15 @@ def bond_table(rows, points=None):
         if row["Faktor"] != "Geldpolitik":
             continue
         value, status = _display_value(row)
+        if value is not None and not _bond_rate(row["Währung"], row["Wert"]):
+            value, status = None, "Gesperrt · Zweijahresrendite nicht bestätigt"
         precision = 3 if row["Währung"] == "JPY" else 2
         weekly, monthly, week_date, month_date = _bond_changes(row, value, points)
         from decimal import Decimal
         def tenor(year):
             rate = row.get(f"{year}Y (%)")
             if (value is not None and row["Währung"] in ("USD", "JPY")
-                    and type(rate) in (float, int) and (0 if row["Währung"] == "USD" else -5) <= rate <= 30):
+                    and _bond_rate(row["Währung"], rate)):
                 return rate
         five, ten = tenor(5), tenor(10)
         if value is not None and row.get("Aktualität") == "AGING":

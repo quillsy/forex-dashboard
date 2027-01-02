@@ -21,6 +21,18 @@ def _read(ui, base, quote):
         return None
 
 
+def _explain_holds(ui, row, newer=None):
+    """Read only fixed historical labels, including during a rolling update."""
+    import signal_history
+    labels = getattr(signal_history, "archived_gap_labels", None)
+    if not callable(labels):
+        return
+    newer_labels = labels(newer) if newer else ()
+    reasons = [reason for reason in labels(row) if reason not in newer_labels]
+    if reasons:
+        ui.caption(f"{row['currency']} am {_date(row['date'])} · " + " / ".join(reasons))
+
+
 def _date(day):
     return date.fromisoformat(day).strftime("%d.%m.%Y")
 
@@ -115,6 +127,9 @@ def render_history_comparison(ui, base, quote):
                "Die Punktänderung misst keine Wechselkursrendite.")
     day = ui.selectbox("Stichtag der Aufzeichnung (UTC)", dates, format_func=_date,
                        key="fx_history_as_of")
+    if date.fromisoformat(day).weekday() >= 5:
+        ui.caption("Wochenendstand · Das Datum bezeichnet die Archivprüfung in UTC. "
+                   "Es belegt keinen neuen Börsenschluss oder Kurs an diesem Tag.")
     for code, col in zip((base, quote), ui.columns(2)):
         records = by_code[code]
         current = records.get(day)
@@ -132,6 +147,9 @@ def render_history_comparison(ui, base, quote):
         if current["core_score"] is None and current["data_quality"] < 50:
             col.caption("Am gewählten Stichtag lag die Abdeckung unter 50 %. "
                         "Spätere Bestätigungen ändern den damaligen Stand nicht.")
+        _explain_holds(col, current)
+        if prior:
+            _explain_holds(col, prior, current)
         for dated in (current, prior):
             if dated and dated.get("provisional_factors"):
                 col.caption(f"{_date(dated['date'])} · Amtlich vorläufig · "
@@ -180,6 +198,7 @@ def render_forward_status(ui, base, quote):
                 missing = ", ".join(latest["missing_factors"]) or "keine"
                 ui.caption(f"{code} · Letzter archivierter Stand vom {_date(latest['date'])} · "
                            f"{latest['data_quality']:g} % Abdeckung · Fehlend {missing}")
+                _explain_holds(ui, latest)
                 if latest.get("provisional_factors"):
                     ui.caption(f"{code} · Amtlich vorläufig · " + ", ".join(latest["provisional_factors"]))
         if excluded["invalid_entry"]:

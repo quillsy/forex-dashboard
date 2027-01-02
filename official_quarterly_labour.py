@@ -5,6 +5,7 @@ Age limits and signal eligibility belong to the caller. Transport is injectable.
 """
 import calendar
 import csv
+import hashlib
 import html
 import io
 import json
@@ -22,6 +23,7 @@ NZ_BASE = 'https://www.stats.govt.nz/information-releases/'
 CH_CATALOG = 'https://ckan.opendata.swiss/api/3/action/package_search'
 CH_TITLE = ('Erwerbslosenquote gemäss ILO nach Geschlecht, Nationalität und Altersgruppen, '
             'brutto- und saisonbereinigte Werte. Durchschnittliche Quartalswerte')
+CH_TABLE = 'https://www.bfs.admin.ch/asset/de/ts-x-03.03.01.03b'
 CH_RIGHTS = 'https://opendata.swiss/terms-of-use#terms_by'
 MONTHS = {name: i for i, name in enumerate(calendar.month_name) if name}
 
@@ -184,39 +186,90 @@ def fetch_nz_labour(*, now=_SYSTEM_CLOCK, session=None):
 
 
 def select_ch_labour_resources(payload, *, now=_SYSTEM_CLOCK):
-    """Discover newest published official CSV, not a fixed release asset number."""
-    checked = _now(now)
-    if not isinstance(payload, dict):
+    """Keep the original three-field public projection, without resource hashes."""
+    return [row for row, _ in _ch_resources(payload, _now(now))]
+
+
+def _ch_resources(payload, checked, *, wire=False):
+    """Bind the latest published issue to a public BFS resource before downloading it."""
+    if not isinstance(payload, dict) or not isinstance(payload.get('result'), dict):
         raise ValueError('CH_LABOUR_CATALOG_INVALID')
-    result = payload.get('result', {})
+    result = payload['result']
     packages = result.get('results')
-    if payload.get('success') is not True or not isinstance(packages, list) or result.get('count') != len(packages):
+    if (payload.get('success') is not True or not isinstance(packages, list)
+            or type(result.get('count')) is not int or result['count'] != len(packages) or len(packages) > 100
+            or not all(isinstance(p, dict) for p in packages)):
         raise ValueError('CH_LABOUR_CATALOG_INCOMPLETE')
-    candidates = []
+    # Old, projected metadata lacks the CKAN envelope. Never downgrade a
+    # complete response to it, even if a newer package has missing fields.
+    full = wire or 'help' in payload or any('id' in p for p in packages)
+
+    def matches(row, **expected):
+        return isinstance(row, dict) and all(
+            type(row.get(k)) is type(v) and row[k] == v
+            for k, v in expected.items() if full or k in row)
+
+    def linked(parent, child, key):
+        if not full and key not in child:
+            return True
+        identifier = parent.get('id')
+        return isinstance(identifier, str) and bool(identifier.strip()) and child.get(key) == identifier
+
+    candidates = {}
     for package in packages:
-        if package.get('title', {}).get('de') != CH_TITLE:
+        title = package.get('title')
+        if not isinstance(title, dict) or title.get('de') != CH_TITLE:
+            if package.get('url') == CH_TABLE or (full and not package.get('url')):
+                raise ValueError('CH_LABOUR_TITLE_INVALID')
             continue
-        if package.get('organization', {}).get('name') != 'bundesamt-fur-statistik-bfs' or package.get('private') is True:
+        org = package.get('organization')
+        if (not matches(package, url=CH_TABLE, private=False, state='active')
+                or not matches(org, state='active', is_organization=True)
+                or org.get('name') != 'bundesamt-fur-statistik-bfs'
+                or not linked(org, package, 'owner_org')):
             raise ValueError('CH_LABOUR_PUBLISHER_INVALID')
-        slug = package.get('name', '')
-        if not re.fullmatch(r'[a-z0-9-]+', slug):
+        if full or 'publisher' in package:
+            publisher = package.get('publisher')
+            if (not isinstance(publisher, dict) or publisher.get('url') != 'https://www.bfs.admin.ch/'
+                    or not isinstance(publisher.get('name'), dict)
+                    or publisher['name'].get('de') != 'Bundesamt für Statistik'):
+                raise ValueError('CH_LABOUR_PUBLISHER_INVALID')
+        slug = package.get('name')
+        if not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9-]+', slug):
             raise ValueError('CH_LABOUR_DATASET_URL_INVALID')
         dataset_url = 'https://opendata.swiss/dataset/' + slug
-        for resource in package.get('resources', []):
-            if resource.get('format', '').upper() != 'CSV':
-                continue
-            url = resource.get('url', '')
-            if resource.get('rights') != CH_RIGHTS or not re.fullmatch(r'https://dam-api\.bfs\.admin\.ch/hub/api/dam/assets/\d+/master', url):
+        release = _timestamp(package.get('issued')) if full or 'issued' in package else None
+        resources = package.get('resources')
+        if not isinstance(resources, list) or not all(isinstance(r, dict) for r in resources):
+            raise ValueError('CH_LABOUR_RESOURCE_INVALID')
+        # A newer matching publication with no usable CSV must block an
+        # older issue. Non-CSV siblings are not evidence of availability.
+        files = [r for r in resources if str(r.get('format', '')).upper() == 'CSV']
+        if not files:
+            raise ValueError('CH_LABOUR_CSV_MISSING')
+        for resource in files:
+            url = resource.get('url')
+            if (resource.get('rights') != CH_RIGHTS or not isinstance(url, str)
+                    or not re.fullmatch(r'https://dam-api\.bfs\.admin\.ch/hub/api/dam/assets/[0-9]+/master', url)
+                    or not matches(resource, state='active', license=CH_RIGHTS, download_url=url, media_type='text/csv')
+                    or not linked(package, resource, 'package_id')):
                 raise ValueError('CH_LABOUR_RESOURCE_INVALID')
+            checksum = resource.get('hash')
+            if (full or 'hash' in resource) and (
+                    not isinstance(checksum, str) or not re.fullmatch('[a-f0-9]{32}', checksum)):
+                raise ValueError('CH_LABOUR_HASH_INVALID')
             issued = _timestamp(resource.get('issued'))
+            if release is not None and release != issued:
+                raise ValueError('CH_LABOUR_RELEASE_CONFLICT')
             if issued > checked:
                 continue
-            candidates.append((issued, url, dataset_url))
-    if not candidates:
-        return []
-    latest = max(issued for issued, _, _ in candidates)
-    return [{'issued': issued.isoformat(), 'url': url, 'source_url': dataset_url}
-            for issued, url, dataset_url in sorted(set(candidates)) if issued == latest]
+            key = issued, url, dataset_url
+            if key in candidates and candidates[key] != checksum:
+                raise ValueError('CH_LABOUR_HASH_CONFLICT')
+            candidates[key] = checksum
+    latest = max((key[0] for key in candidates), default=None)
+    return [({'issued': issued.isoformat(), 'url': url, 'source_url': dataset_url}, candidates[issued, url, dataset_url])
+            for issued, url, dataset_url in sorted(candidates) if issued == latest]
 
 
 def parse_ch_labour(content, *, published_at, source_url, now=_SYSTEM_CLOCK):
@@ -290,12 +343,25 @@ def fetch_ch_labour(*, now=_SYSTEM_CLOCK, session=None):
     # The asset timeout and the one-hour freshness limit are independent.
     response = transport.get(CH_CATALOG, params=params, timeout=(20, 30), allow_redirects=False)
     _check_ch_response(response, expected)
-    resources = select_ch_labour_resources(response.json(), now=checked)
+    # A real CKAN body is never a sparse, pre-parsed metadata projection.
+    def unique(fields):
+        row = dict(fields)
+        if len(row) != len(fields):
+            raise ValueError('CH_LABOUR_CATALOG_AMBIGUOUS')
+        return row
+
+    raw = getattr(response, 'content', None)
+    payload = json.loads(raw, object_pairs_hook=unique) if raw else response.json()
+    resources = _ch_resources(payload, checked, wire=bool(raw))
     observations = []
-    for resource in resources:
+    for resource, checksum in resources:
         response = swiss_asset_get(transport, resource['url'], timeout=20, operation='labour')
         _check_ch_response(response, resource['url'])
-        observations.append(parse_ch_labour(response.content, published_at=resource['issued'],
+        body = response.content
+        # CKAN reports this legacy checksum to identify the exact CSV bytes.
+        if checksum is not None and hashlib.md5(body, usedforsecurity=False).hexdigest() != checksum:
+            raise ValueError('CH_LABOUR_HASH_MISMATCH')
+        observations.append(parse_ch_labour(body, published_at=resource['issued'],
                                             source_url=resource['source_url'], now=checked))
     if not observations:
         return None

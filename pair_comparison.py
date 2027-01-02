@@ -292,6 +292,9 @@ def _gap_note(batch, code, factor, now):
                       "Neue Veröffentlichung oder Prüfung fällig", "Erfolgreiche Aktualitätsprüfung fehlt",
                       "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt"):
             return reason
+        if (code == "AUD" and factor in ("Arbeitsmarkt", "GDP")
+                and reason == "Bekannte Folge-Veröffentlichung fällig; neue Referenzperiode nicht bestätigt"):
+            return "Folgeausgabe fällig, neuer Stand unbestätigt"
         if bond and reason in (live._TREASURY_UNVERIFIED, live._TREASURY_NOT_FOUND, live._RBNZ_HOLD):
             return reason
         if record.get("last_error"):

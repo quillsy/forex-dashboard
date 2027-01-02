@@ -111,6 +111,89 @@ def _check_estimate(code, factor, observation, score, completed, checked, verifi
         _check(False)
 
 
+# Exact historical spellings, independent of today's eligibility rules. Each
+# output is a fixed description of the old hold, never text copied from a row.
+_HOURLY = "Aktualität seit über einer Stunde unbestätigt"
+_CONTRACT = "Amtlicher Datenvertrag oder Veröffentlichungsstand nicht bestätigt"
+_UNCONFIRMED = "Reihe oder Veröffentlichungsstand nicht bestätigt"
+_ARCHIVED_REASONS = (
+    ("Geldpolitik", ("AUD", "CHF", "GBP"),
+     "Keine aktuell geprüfte 2J-Rendite mit passender Definition verfügbar",
+     "Passende Zweijahresrendite nicht bestätigt"),
+    ("Geldpolitik", ("CHF", "EUR", "JPY", "USD"),
+     "Aktuelle Leitzinsprüfung fehlt", "Leitzinsprüfung fehlte"),
+    ("Geldpolitik", ("GBP",), "Auswahl und Wechsel der zweijährigen Referenzanleihe ungeklärt",
+     "Auswahl und Wechsel der Referenzanleihe ungeklärt"),
+    ("Geldpolitik", ("CHF",), "Die SNB-Spotkurve belegt keine zweijährige Schlussrendite",
+     "Zweijährige Schlussrendite nicht belegt"),
+    ("Geldpolitik", ("CAD",), "2J-Rendite: öffentliche Weiterverwendung der CanDeal/BoC-Reihe nicht geklärt",
+     "Öffentliche Nutzung der Zweijahresrendite ungeklärt"),
+    ("Geldpolitik", ("AUD",), "F2 erscheint wöchentlich. Berechnung der Zweijahresreihe ungeklärt",
+     "Wöchentliche F2-Reihe, Berechnung des Zweijahreswerts ungeklärt"),
+    ("Geldpolitik", ("AUD",), "Die RBA veröffentlicht den interpolierten Zweijahrespunkt in F2 wöchentlich. "
+     "Eine täglich bestätigte Referenzanleihe fehlt", "Tägliche Zweijahresrendite nicht bestätigt"),
+    ("Geldpolitik", ("NZD",), "RBNZ: Freigabe für automatisierten Zugriff fehlt; 2J-Rendite ebenfalls ungeprüft",
+     "Automatischer Zugriff nicht freigegeben und Zweijahresrendite ungeprüft"),
+    ("Geldpolitik", ("USD",), "Amtliche Treasury-Renditereihe widersprüchlich oder ungeprüft",
+     "Treasury-Rendite widersprüchlich oder ungeprüft"),
+    ("GDP", ("AUD", "CAD", "CHF"), _HOURLY, "Stündliche Bestätigung fehlte"),
+    ("Arbeitsmarkt", ("AUD", "CHF"), _HOURLY, "Stündliche Bestätigung fehlte"),
+    ("Inflation", ("CAD",), _HOURLY, "Stündliche Bestätigung fehlte"),
+    ("GDP", ("AUD", "CAD", "JPY", "USD"), _CONTRACT, _UNCONFIRMED),
+    ("Arbeitsmarkt", ("JPY",), _CONTRACT, _UNCONFIRMED),
+    ("Inflation", ("CAD",), "Daten fehlen oder Berechnung nicht bestätigt",
+     "Daten fehlten oder Berechnung nicht bestätigt"),
+    ("Inflation", ("CHF",), "Amtlicher Inflations-Datenvertrag nicht bestätigt",
+     "Amtliche Inflationsreihe nicht bestätigt"),
+    ("Inflation", ("USD",), "FRED-Periode entspricht nicht der neuesten amtlichen BLS-Ausgabe",
+     "FRED und amtliche Ausgabe betrafen unterschiedliche Zeiträume"),
+    ("Inflation", ("JPY",), "Neue nationale CPI-Veröffentlichung fällig; neue Referenzperiode noch unbestätigt",
+     "Neue Ausgabe fällig, Berichtsmonat unbestätigt"),
+)
+
+
+def _archive_notices(code, factor):
+    if factor == "PMI":
+        label = ("Nutzungsfreigabe für beide Original-Erhebungen noch nicht nachgewiesen"
+                 if code in ("CHF", "NZD")
+                 else "Anbieterfreigabe für automatisierten Abruf und öffentliche Nutzung fehlt")
+        yield "PMI: " + label, label
+    for field, codes, source, label in _ARCHIVED_REASONS:
+        if factor == field and code in codes:
+            yield source, label
+
+
+def _archived_hold(code, factor, status):
+    for source, label in _archive_notices(code, factor):
+        if status == "Gesperrt: " + source:
+            return "Gesperrt · " + label
+    return "Gesperrt"
+
+
+def archived_gap_labels(row):
+    """Use only the closed labels of this projected currency and missing factor."""
+    if (not isinstance(row, dict) or row.get("currency") not in CURRENCIES
+            or not isinstance(row.get("missing_factors"), list)
+            or not isinstance(row.get("observations"), dict)):
+        return []
+    labels = []
+    code = row["currency"]
+    for factor in FACTORS:
+        observation = row["observations"].get(factor)
+        if factor not in row["missing_factors"] or not isinstance(observation, dict):
+            continue
+        status = observation.get("_display_status")
+        for _, label in _archive_notices(code, factor):
+            if status == "Gesperrt · " + label:
+                name = "BIP" if factor == "GDP" else factor
+                if factor == "PMI":
+                    label = ("Nutzung der Originalumfragen nicht bestätigt" if code in ("CHF", "NZD")
+                             else "Freigabe für Abruf und Anzeige fehlte")
+                labels.append(name + " · " + label)
+                break
+    return labels
+
+
 def _currency(key, record, now):
     code = record["currency"]
     day = date.fromisoformat(record["date"]).isoformat()
@@ -131,12 +214,14 @@ def _currency(key, record, now):
     if "factor_checked_at" in record:
         _check(isinstance(checks, dict) and set(checks) == set(FACTORS).difference(missing))
     gaps, estimates = [], []
+    blocked = {}
     for factor in FACTORS:
         observation = record["observations"][factor]
         _check(isinstance(observation, dict))
         status = observation["_display_status"]
         if factor in missing:
             _check(isinstance(status, str) and status.startswith("Gesperrt:"))
+            blocked[factor] = {"_display_status": _archived_hold(code, factor, status)}
         else:
             if code == "USD" and factor == "Inflation":
                 _check(us_cpi_annual_error(observation, record) is None)
@@ -176,7 +261,7 @@ def _currency(key, record, now):
         "hourly_without_timestamp": gaps, "provisional_factors": estimates,
         "core_score": record["core_score"], "core_status": record["core_status"],
         "data_quality": record["data_quality"], "missing_factors": missing,
-        "observations": {factor: {"_display_status": "Gesperrt"} for factor in missing},
+        "observations": blocked,
         "factor_scores": {factor: record["factor_scores"][factor] for factor in FACTORS},
     }
 

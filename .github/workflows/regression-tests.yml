@@ -49,6 +49,8 @@ jobs:
           test_correlation_evidence test_cot_integrity test_fx_csv_transfer test_policy_csv test_gap_notes
           test_pair_dates test_ppi_display_guards test_ppi_exports test_small_observations
           test_treasury_month_start test_yield_direction test_german_curve_receipt test_macro_precision test_nominal_precision
+          test_bond_storage_precision test_policy_clock_display test_archived_pmi_status test_ch_labour_evidence
+          test_abs_plan_display test_archived_gap_labels
           """.split()
           violations = Counter()
 
