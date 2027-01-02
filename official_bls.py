@@ -36,10 +36,12 @@ REPORTS = {
         "archive_prefix": "cpi",
     },
 }
-# Verified BLS 2026 schedule rows. These are deadlines, not observations or
+# The 2027 dates were cross-checked against the BLS annual calendar on
+# 2027-01-02. These are deadlines for the original series, never observations or
 # evidence that an edition has appeared. No extrapolation beyond these rows.
 # https://www.bls.gov/schedule/news_release/empsit.htm
 # https://www.bls.gov/schedule/news_release/cpi.htm
+# https://www.bls.gov/schedule/2027/home.htm
 PINNED_DUES = {
     "Arbeitsmarkt": {
         "2026-07": "2026-08-07T12:30:00+00:00",
@@ -47,6 +49,18 @@ PINNED_DUES = {
         "2026-09": "2026-10-02T12:30:00+00:00",
         "2026-10": "2026-11-06T13:30:00+00:00",
         "2026-11": "2026-12-04T13:30:00+00:00",
+        "2026-12": "2027-01-08T13:30:00+00:00",
+        "2027-01": "2027-02-05T13:30:00+00:00",
+        "2027-02": "2027-03-05T13:30:00+00:00",
+        "2027-03": "2027-04-02T12:30:00+00:00",
+        "2027-04": "2027-05-07T12:30:00+00:00",
+        "2027-05": "2027-06-04T12:30:00+00:00",
+        "2027-06": "2027-07-02T12:30:00+00:00",
+        "2027-07": "2027-08-06T12:30:00+00:00",
+        "2027-08": "2027-09-03T12:30:00+00:00",
+        "2027-09": "2027-10-08T12:30:00+00:00",
+        "2027-10": "2027-11-05T12:30:00+00:00",
+        "2027-11": "2027-12-03T13:30:00+00:00",
     },
     "Inflation": {
         "2026-07": "2026-08-12T12:30:00+00:00",
@@ -54,6 +68,18 @@ PINNED_DUES = {
         "2026-09": "2026-10-14T12:30:00+00:00",
         "2026-10": "2026-11-10T13:30:00+00:00",
         "2026-11": "2026-12-10T13:30:00+00:00",
+        "2026-12": "2027-01-13T13:30:00+00:00",
+        "2027-01": "2027-02-11T13:30:00+00:00",
+        "2027-02": "2027-03-10T13:30:00+00:00",
+        "2027-03": "2027-04-13T12:30:00+00:00",
+        "2027-04": "2027-05-12T12:30:00+00:00",
+        "2027-05": "2027-06-10T12:30:00+00:00",
+        "2027-06": "2027-07-14T12:30:00+00:00",
+        "2027-07": "2027-08-11T12:30:00+00:00",
+        "2027-08": "2027-09-14T12:30:00+00:00",
+        "2027-09": "2027-10-14T12:30:00+00:00",
+        "2027-10": "2027-11-10T13:30:00+00:00",
+        "2027-11": "2027-12-10T13:30:00+00:00",
     },
 }
 USER_AGENT = "fx-dashboard-source-verification/1.0"
@@ -80,15 +106,6 @@ _EMBARGO = re.compile(
 
 class BlsInvalid(ValueError):
     """A BLS document does not prove the expected release contract."""
-
-
-def _text(html):
-    if not isinstance(html, str):
-        raise BlsInvalid("BLS_HTML_INVALID")
-    soup = BeautifulSoup(html, "html.parser")
-    for element in soup(["script", "style", "noscript"]):
-        element.decompose()
-    return soup.get_text(" ", strip=True)
 
 
 def _period(month, year):
@@ -120,28 +137,58 @@ def _parse_aware(value):
 
 
 def parse_schedule(html, factor):
-    """Return exact reference-month deadlines from one BLS report schedule."""
-    report = REPORTS[factor]
-    text = _text(html)
-    title = report["schedule_title"]
-    if text.count(title) != 1:
+    """Read one identified BLS schedule table. Calendar rows are never release proof."""
+    if not isinstance(html, str) or factor not in REPORTS:
+        raise BlsInvalid("BLS_HTML_INVALID")
+    soup = BeautifulSoup(html, "html.parser")
+    for element in soup(["script", "style", "noscript", "template"]):
+        element.decompose()
+    title = REPORTS[factor]["schedule_title"]
+    titles = soup.find_all("title")
+    headings = [node for node in soup.select("h1, h2, h3")
+                if node.get_text(" ", strip=True).startswith("Schedule of Releases for ")]
+    if (len(titles) > 1 or any(tag.get_text(" ", strip=True) != title for tag in titles)
+            or len(headings) != 1 or headings[0].get_text(" ", strip=True) != title):
         raise BlsInvalid("BLS_SCHEDULE_IDENTITY_INVALID")
-    section = text.split(title, 1)[1].split("Subscribe to the BLS Online Calendar", 1)[0]
-    if "Reference Month Release Date Release Time" not in section:
+    # Ignore page layout tables. Accept exactly one schedule after its heading.
+    headers = [tag for tag in soup.find_all("tr") if tag.find("table") is None
+               and [cell.get_text(" ", strip=True) for cell in tag.find_all(["td", "th"], recursive=False)]
+               == ["Reference Month", "Release Date", "Release Time"]]
+    if len(headers) != 1:
+        raise BlsInvalid("BLS_SCHEDULE_SCHEMA_INVALID")
+    table = headers[0].find_parent("table")
+    if (table is None or table.find("table") is not None or table.find("tr") is not headers[0]
+            or table.find_previous(["h1", "h2", "h3"]) is not headings[0]):
         raise BlsInvalid("BLS_SCHEDULE_SCHEMA_INVALID")
     rows = {}
-    for match in _ROW.finditer(section):
+    previous = None
+    for row in table.find_all("tr")[1:]:
+        fields = row.find_all(["td", "th"], recursive=False)
+        if any(cell.has_attr("colspan") or cell.has_attr("rowspan") for cell in fields):
+            raise BlsInvalid("BLS_SCHEDULE_SCHEMA_INVALID")
+        cells = [cell.get_text(" ", strip=True) for cell in fields]
+        match = _ROW.fullmatch(" ".join(cells))
+        if (len(cells) != 3 or not match or not all(c.isascii() for c in cells)
+                or not re.fullmatch(_MONTH + r" [0-9]{4}", cells[0])
+                or not re.fullmatch(r"[0-9]{1,2}:[0-9]{2}\s*(AM|PM)", cells[2])):
+            raise BlsInvalid("BLS_SCHEDULE_SCHEMA_INVALID")
         ref_month, ref_year, release_month, day, year, hour, minute, meridiem = match.groups()
         period = _period(ref_month, ref_year)
         try:
             release_number = datetime.strptime(release_month[:3], "%b").month
         except ValueError as exc:
             raise BlsInvalid("BLS_TIME_INVALID") from exc
-        hour = int(hour) % 12 + (12 if meridiem.upper() == "PM" else 0)
+        name = datetime(2000, release_number, 1).strftime("%B")
+        if (release_month not in (name, name[:3], "Sept" if release_number == 9 else name)
+                or not 1 <= int(hour) <= 12):
+            raise BlsInvalid("BLS_TIME_INVALID")
+        hour = int(hour) % 12 + (12 if meridiem == "PM" else 0)
         due = _eastern(year, release_number, day, hour, minute)
-        if period in rows or due <= datetime.strptime(period + "-01", "%Y-%m-%d").replace(tzinfo=timezone.utc):
+        if ((previous and _successor(previous) != period)
+                or due.astimezone(EASTERN).strftime("%Y-%m") != _successor(period)):
             raise BlsInvalid("BLS_SCHEDULE_CONFLICT")
         rows[period] = due
+        previous = period
     if not rows:
         raise BlsInvalid("BLS_SCHEDULE_EMPTY")
     return rows

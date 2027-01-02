@@ -154,6 +154,73 @@ class WeeklyFormatTests(unittest.TestCase):
         self.assertFalse(any(row["code"] == "1170E1" for row in snapshot["records"]))
         self.assert_actual_ui(snapshot, NOW)
 
+    @staticmethod
+    def other_contract(symbol="ANT0F1", name="ANTHROPIC", day="2026-12-28"):
+        row = weekly_row(as_of=day, long=777, short=888)
+        row[0] = f"{name} PERPETUAL - COINBASE DERIVATIVES, LLC"
+        row[3] = symbol
+        return row
+
+    def test_confirmed_letter_prefixes_do_not_block_or_add_fx(self):
+        names = [("ANT0F1", "ANTHROPIC"), ("NVDAF1", "NVIDIA"),
+                 ("SPCXF1", "SPACEX"), ("MU00F1", "MICRON")]
+        stamp = NOW.replace(year=2027, month=1, day=2)
+        for day, size in (("2026-12-21", 3), ("2026-12-28", 4)):
+            tracked = [weekly_row(code, as_of=day, long=i, short=7 - i)
+                       for i, code in enumerate(MARKETS)]
+            reference = cot._csv_records(headerless(tracked), stamp, weekly=True)
+            extra = [self.other_contract(code, name, day) for code, name in names[:size]]
+            for rows in (extra + tracked, tracked + extra, tracked[:2] + extra + tracked[2:]):
+                with self.subTest(day=day, rows=len(rows)):
+                    parsed = cot._csv_records(headerless(rows), stamp, weekly=True)
+                    self.assertEqual(parsed, reference)
+                    self.assertEqual({row["code"] for row in parsed}, cot.LIVE_CODES)
+                    self.assertEqual(len(parsed), 7)
+            with self.assertRaisesRegex(ValueError, "COT_NO_LIVE_CODES"):
+                cot._csv_records(headerless(extra), stamp, weekly=True)
+
+    def test_unrelated_prefix_exception_is_bound_to_code_name_width_and_date(self):
+        stamp = NOW.replace(year=2027, month=1, day=2)
+        tracked = weekly_row("JPY", as_of="2026-12-28")
+        for field, value in ((0, MARKETS["EUR"][1]), (0, "OTHER MARKET"),
+                             (3, "ANT0F2"), (3, "A12345"), (3, "ant0f1"), (3, "SPCXF1"),
+                             (3, "099741"), (3, "ＡNT0F1"), (1, "261221"), (2, "2026-12-21")):
+            row = self.other_contract()
+            row[field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                cot._csv_records(headerless([row, tracked]), stamp, weekly=True)
+        for row in (self.other_contract(day="2026-12-21"), self.other_contract()[:-1],
+                    self.other_contract("MU00F1", "MICRON", "2026-12-21")):
+            with self.assertRaises(ValueError):
+                cot._csv_records(headerless([tracked, row]), stamp, weekly=True)
+        with self.assertRaises(ValueError):
+            cot._csv_records(headerless([weekly_row("JPY", as_of="2026-12-21"),
+                                         self.other_contract("MU00F1", "MICRON", "2026-12-21")]),
+                               stamp, weekly=True)
+
+    def test_verified_names_require_ascii_in_both_source_formats(self):
+        for currency in MARKETS:
+            row = weekly_row(currency)
+            row[0] = row[0].replace("CHICAGO", "CH\u0131CAGO")
+            named = [[row[i] for i in (0, 3, 1, 2, 8, 9)]]
+            with self.subTest(currency=currency), self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                self.parse([row])
+            with self.subTest(currency=currency), self.assertRaisesRegex(ValueError, "COT_MARKET_CONFLICT"):
+                cot._csv_records(csv_body(named, ANNUAL_HEADER), NOW)
+            row[0] = "   " + MARKETS[currency][1].lower().replace(" ", "   ")
+            self.assertEqual(self.parse([row]), self.parse([weekly_row(currency)]))
+
+    def test_verified_non_fx_labels_cannot_migrate_to_an_unrelated_numeric_code(self):
+        stamp = NOW.replace(year=2027, month=1, day=2)
+        tracked = weekly_row("JPY", as_of="2026-12-28")
+        for code, (name, _) in cot._OTHER_WEEKLY_MARKETS.items():
+            for other_code, label in ((code, name.replace("COINBASE", "COINBA\u017fE")),
+                                      ("555555", name), ("1170E1", name), ("13874+", name)):
+                other = self.other_contract()
+                other[0], other[3] = label, other_code
+                with self.subTest(code=code, other=other_code), self.assertRaises(ValueError):
+                    cot._csv_records(headerless([other, tracked]), stamp, weekly=True)
+
     def test_consolidated_index_codes_do_not_block_or_change_fx_records(self):
         # CFTC Historical Special Announcements, May 5, 2023. Synthetic positions.
         rows = [weekly_row(currency) for currency in MARKETS]

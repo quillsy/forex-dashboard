@@ -390,5 +390,32 @@ class SnapshotTests(unittest.TestCase):
         self.assertIsNotNone(cot.decode_context(snapshot, NOW))
 
 
+    def test_strict_utc_receipts_consistent_across_python_versions(self):
+        value = self.seed()
+        for field in ("last_attempt_at", "fetched_at", "calendar_checked_at"):
+            for suffix in ("-00:00", "+00:00:00", ".0000001Z", "+00", ""):
+                with self.subTest(field=field, suffix=suffix):
+                    self.assertIsNone(cot.decode_context(
+                        dict(value, **{field: "2026-12-04T20:45:00" + suffix}), NOW))
+        for fraction in ("1", "12", "123", "1234", "12345", "123456"):
+            self.assertEqual(cot._timestamp("2026-12-04T20:45:00." + fraction + "Z"),
+                             NOW.replace(microsecond=int(fraction.ljust(6, "0"))))
+
+    def test_invalid_instants_prevent_initial_request_and_state_creation(self):
+        from zoneinfo import ZoneInfo
+        for bad in (NOW.replace(tzinfo=None), NOW.astimezone(timezone(timedelta(hours=15))),
+                    NOW.astimezone(timezone(timedelta(seconds=1))),
+                    datetime(2026, 3, 29, 2, 30, tzinfo=ZoneInfo("Europe/Berlin"))):
+            client = Client()
+            self.assertEqual(self.collect(bad, client), {"status": "ERROR", "reason": "COT_INVALID_TIME"})
+            self.assertEqual(client.calls, [])
+            self.assertFalse(self.path.exists())
+
+    def test_both_real_autumn_hours_remain_distinct(self):
+        from zoneinfo import ZoneInfo
+        repeated = datetime(2026, 10, 25, 2, 30, tzinfo=ZoneInfo("Europe/Berlin"))
+        self.assertEqual(cot._now(repeated.replace(fold=1)) - cot._now(repeated), timedelta(hours=1))
+
+
 if __name__ == "__main__":
     unittest.main()

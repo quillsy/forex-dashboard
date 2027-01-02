@@ -23,9 +23,14 @@ def _aware(value):
     if not isinstance(value, datetime) or value.tzinfo is None:
         raise ValueError("An aware datetime is required")
     try:
-        if value.utcoffset() is None or not math.isfinite(value.timestamp()):
+        offset = value.utcoffset()
+        if (offset is None or abs(offset) > timedelta(hours=14) or offset % timedelta(minutes=1)
+                or getattr(value, "nanosecond", 0) or not math.isfinite(value.timestamp())):
             raise ValueError("Invalid datetime")
-        return value.astimezone(timezone.utc)
+        checked = value.astimezone(timezone.utc)
+        if checked.astimezone(value.tzinfo).replace(tzinfo=None) != value.replace(tzinfo=None):
+            raise ValueError("Nonexistent local time")
+        return checked
     except (ValueError, TypeError, OverflowError, OSError):
         raise ValueError("Invalid datetime") from None
 
@@ -63,6 +68,7 @@ _DUAL_MONTHS = (
 _DUAL_DATES = tuple(datetime(year, month, int(day.rstrip("*")), 15, 30, tzinfo=NEW_YORK)
                     for year, month, days in _DUAL_MONTHS for day in days.split())
 _DUAL_START = _DUAL_DATES[2]
+DUAL_AS_OF_START = _DUAL_START.date() - timedelta(days=2)
 
 
 @dataclass(frozen=True)
@@ -77,7 +83,12 @@ class ReleaseCalendar:
     dual: bool = False
 
     def covers_cadence(self, now):
-        return self.dual or _aware(now) < _DUAL_START
+        # A reviewed twice-weekly calendar still needs a valid check time.
+        try:
+            checked = _aware(now)
+        except ValueError:
+            return False
+        return self.dual or checked < _DUAL_START
 
     def report_day(self, release):
         if isinstance(release, datetime):
@@ -344,7 +355,7 @@ def check_cot_freshness(report_as_of: date | str, calendar: ReleaseCalendar, *,
         if type(report_as_of) is str and re.fullmatch(r"\d{4}-\d{2}-\d{2}", report_as_of):
             report_as_of = date.fromisoformat(report_as_of)
         if (type(report_as_of) is not date or report_as_of.weekday() not in
-                ((0, 2) if calendar.dual and report_as_of >= date(2026, 12, 14) else (1,))):
+                ((0, 2) if calendar.dual and report_as_of >= DUAL_AS_OF_START else (1,))):
             raise ValueError("Invalid report day")
         checked = _aware(now)
         if report_as_of > expectation.expected_as_of:

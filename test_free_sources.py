@@ -182,7 +182,7 @@ class FreeSources(unittest.TestCase):
             def now(cls, tz=None):
                 return pd.Timestamp(checked).tz_convert(tz) if tz else pd.Timestamp(checked).tz_localize(None)
 
-        frozen_pd = SimpleNamespace(**{name: getattr(pd, name) for name in ('Period', 'DataFrame', 'Timedelta', 'isna', 'to_datetime')},
+        frozen_pd = SimpleNamespace(**{name: getattr(pd, name) for name in ('Period', 'DataFrame', 'Timedelta', 'isna', 'to_datetime', 'offsets', 'notna')},
                                     Timestamp=Timestamp)
         self.n.update(pd=frozen_pd, datetime=Clock, live_data=live_data)
         original = self.nz_original_payload()
@@ -210,7 +210,7 @@ class FreeSources(unittest.TestCase):
         route = next(node for node in ast.parse(Path(__file__).with_name('app.py').read_text()).body
                      if isinstance(node, ast.FunctionDef) and node.name == 'get_cpi_yoy_details')
         exec(compile(ast.Module(body=[route], type_ignores=[]), '<nz-cpi-route>', 'exec'), core)
-        core.update(datetime=Clock, requests=requests, get_statsnz_cpi_data=self.n['get_statsnz_cpi_data'],
+        core.update(datetime=Clock, pd=frozen_pd, requests=requests, get_statsnz_cpi_data=self.n['get_statsnz_cpi_data'],
                     get_ons_cpi_data=Mock(side_effect=AssertionError('Unexpected ONS call')),
                     get_statcan_cpi_data=Mock(side_effect=AssertionError('Unexpected StatCan call')))
         previous = live_data.build_record('Inflation', 100, {

@@ -108,6 +108,48 @@ class BlsBulletinTests(unittest.TestCase):
             with self.subTest(broken=broken[:45]), self.assertRaises(BlsInvalid):
                 parse_pdf_release(broken, "Arbeitsmarkt", NOW)
 
+    def test_calendar_page_title_must_agree_with_the_unique_visible_heading(self):
+        title = "Schedule of Releases for the Employment Situation"
+        header = "<tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>"
+        row = "<tr><td>December 2026</td><td>Jan. 08, 2027</td><td>08:30 AM</td></tr>"
+        table = "<table>" + header + row + "</table>"
+        heading = f"<h2>{title}</h2>"
+        doc = f"<html><head><title>{title}</title></head><body>{heading}{table}</body></html>"
+        self.assertEqual(parse_schedule(doc, "Arbeitsmarkt")["2026-12"].isoformat(),
+                         "2027-01-08T13:30:00+00:00")
+        for bad in (doc.replace(title, "Wrong series", 1), doc.replace(heading, ""),
+                    doc.replace(heading, heading * 2), doc.replace(table, table * 2),
+                    doc.replace(row, row + row.replace("Jan.", "Fake")),
+                    doc.replace("Jan.", "Januaryextra"), doc.replace("Jan.", "Dec."),
+                    doc.replace("08:30", "00:30"), doc.replace("<td>08", "<td></td><td>08"),
+                    doc.replace("08:30", "08:3\u0660"),
+                    doc.replace("<td>Jan.", '<td colspan="3">Jan.'),
+                    doc.replace("AM</td>", "AM estimated</td>"),
+                    doc.replace(heading + table, table + heading)):
+            with self.subTest(bad=bad), self.assertRaises(BlsInvalid):
+                parse_schedule(bad, "Arbeitsmarkt")
+        with self.assertRaises(BlsInvalid):
+            parse_schedule(doc, "Inflation")
+
+    def test_2027_calendars_match_both_dst_transitions_and_do_not_prove_a_release(self):
+        for factor, january, november in (("Arbeitsmarkt", "08", "05T12:30"),
+                                           ("Inflation", "13", "10T13:30")):
+            dates = PINNED_DUES[factor]
+            self.assertEqual(dates["2026-12"], f"2027-01-{january}T13:30:00+00:00")
+            self.assertEqual(dates["2027-10"], f"2027-11-{november}:00+00:00")
+            for n in range(12):
+                period = "2026-12" if not n else f"2027-{n:02}"
+                at = datetime.fromisoformat(dates[period])
+                self.assertEqual((at.year, at.month), (2027, n + 1))
+                self.assertEqual(at.hour, 12 if 4 <= at.month <= 10 or
+                                 (at.month == 11 and factor == "Arbeitsmarkt") else 13)
+                client = Mock()
+                client.get.return_value = pdf_response(403)
+                error = "BLS_API_SCHEDULE_UNKNOWN" if n == 11 else "BLS_API_WAIT_24H"
+                with self.subTest(factor=factor, period=period), self.assertRaisesRegex(BlsInvalid, error):
+                    fetch_release_state(factor, session=client, now=at)
+                self.assertEqual(client.get.call_count, 2 if factor == "Arbeitsmarkt" else 1)
+
     def test_schedule_dst_and_duplicate_detection(self):
         head = ("<h1>Schedule of Releases for the Employment Situation</h1>"
                 "<table><tr><th>Reference Month</th><th>Release Date</th><th>Release Time</th></tr>")
@@ -251,7 +293,7 @@ class BlsBulletinTests(unittest.TestCase):
         client.get.return_value = pdf_response(403)
         with self.assertRaisesRegex(BlsInvalid, "BLS_API_SCHEDULE_UNKNOWN"):
             fetch_release_state("Arbeitsmarkt", session=client,
-                                now=datetime(2026, 12, 5, 15, tzinfo=timezone.utc))
+                                now=datetime(2027, 12, 30, 15, tzinfo=timezone.utc))
         self.assertEqual(client.get.call_count, 2)
 
     def test_api_is_not_used_for_unverified_pdf_content_or_unauthorized_http(self):
@@ -295,6 +337,8 @@ class BlsBulletinTests(unittest.TestCase):
                                 diagnostics=diagnostics)
         self.assertNotIn("pdf_attempted", diagnostics)
 
+    @patch.dict(PINNED_DUES["Arbeitsmarkt"], {k: v for k, v in PINNED_DUES["Arbeitsmarkt"].items()
+                                              if k <= "2026-11"}, clear=True)
     def test_prior_bulletin_can_derive_unpinned_successor_after_last_known_schedule(self):
         prior = {"period": "2026-11", "embargo_ends_at": PINNED_DUES["Arbeitsmarkt"]["2026-11"],
                  "next_due_at": "2027-01-08T13:30:00+00:00",

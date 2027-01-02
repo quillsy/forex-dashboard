@@ -16,7 +16,7 @@ import tempfile
 import zipfile
 
 from cot_freshness import (parse_cftc_release_calendar, expected_cot_report,
-                           check_cot_freshness)
+                           check_cot_freshness, _aware)
 
 
 WEEKLY_URL = "https://www.cftc.gov/dea/newcot/deafut.txt"
@@ -32,6 +32,16 @@ _WEEKLY_MARKETS = {
     "112741": "NZ DOLLAR - CHICAGO MERCANTILE EXCHANGE",
     "097741": "JAPANESE YEN - CHICAGO MERCANTILE EXCHANGE",
 }
+# CFTC Legacy Futures Only (6dca-aqww), verified 2027-01-02. These identifiers
+# occur in the all-markets weekly file. They never qualify as FX observations.
+# The dates are the first verified appearances in the December checks.
+_OTHER_WEEKLY_MARKETS = {
+    "ANT0F1": ("ANTHROPIC PERPETUAL - COINBASE DERIVATIVES, LLC", date(2026, 12, 21)),
+    "NVDAF1": ("NVIDIA PERPETUAL - COINBASE DERIVATIVES, LLC", date(2026, 12, 21)),
+    "SPCXF1": ("SPACEX PERPETUAL - COINBASE DERIVATIVES, LLC", date(2026, 12, 21)),
+    "MU00F1": ("MICRON PERPETUAL - COINBASE DERIVATIVES, LLC", date(2026, 12, 28)),
+}
+_OTHER_WEEKLY_CODES = {name: code for code, (name, _) in _OTHER_WEEKLY_MARKETS.items()}
 MAX_CALENDAR_BYTES = 200_000
 MAX_FILE_BYTES = 100_000_000
 MAX_ZIP_BYTES = 20_000_000
@@ -51,33 +61,53 @@ def market_name(code):
     return _WEEKLY_MARKETS.get(code)
 
 
+def matches_market_name(value, expected):
+    """Allow ASCII case and spacing only for a verified CFTC label."""
+    return (isinstance(value, str) and value.isascii()
+            and " ".join(value.upper().split()) == expected)
+
+
 def _now(value=None):
     value = datetime.now(timezone.utc) if value is None else value
-    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
-        raise ValueError("COT_INVALID_TIME")
-    return value.astimezone(timezone.utc)
+    try:
+        return _aware(value)
+    except ValueError:
+        raise ValueError("COT_INVALID_TIME") from None
 
 
 def _timestamp(value):
-    if not isinstance(value, str):
+    """The collector stores explicit UTC instants at most to microseconds."""
+    if type(value) is not str or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.][0-9]{1,6})?(?:Z|[+]00:00)", value):
         raise ValueError("COT_INVALID_TIME")
-    raw = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if raw.utcoffset() != timedelta(0):
-        raise ValueError("COT_INVALID_TIME")
-    return _now(raw)
+    # Older Python releases accept only 3 or 6 fractional digits.
+    value = re.sub(r"[.]([0-9]+)", lambda m: "." + m[1].ljust(6, "0"), value)
+    return _now(datetime.fromisoformat(value.replace("Z", "+00:00")))
 
 
 def _day(value):
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
-        raise ValueError("COT_INVALID_DATE")
-    return date.fromisoformat(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise ValueError("COT_INVALID_DATE")
 
 
 def _integer(value):
-    if type(value) is int and value >= 0:
+    # Keep the same lossless integer range as parse_live_cot_frames. A bad
+    # gross position must not silently disappear from the ranked sample.
+    if isinstance(value, str):
+        digits = value.strip()
+        if not re.fullmatch(r"[0-9]+", digits):
+            raise ValueError("COT_INVALID_POSITION")
+        digits = digits.lstrip("0") or "0"
+        if len(digits) > 16:
+            raise ValueError("COT_INVALID_POSITION")
+        value = int(digits)
+    if type(value) is int and 0 <= value < 2**53:
         return value
-    if isinstance(value, str) and re.fullmatch(r"\d+", value.strip()):
-        return int(value)
     raise ValueError("COT_INVALID_POSITION")
 
 
@@ -184,8 +214,8 @@ def decode_context(raw, now=None):
             return None
         if records:
             current = _day(raw["weekly_as_of"])
-            if (current > checked.date() or not codes or not html
-                    or raw["fetched_at"] is None or raw["calendar_checked_at"] is None
+            if (not codes or not html or raw["fetched_at"] is None or raw["calendar_checked_at"] is None
+                    or current > _timestamp(raw["fetched_at"]).date()
                     or not isinstance(raw["weekly_sha256"], str)
                     or not re.fullmatch(r"[0-9a-f]{64}", raw["weekly_sha256"])):
                 return None
@@ -253,9 +283,23 @@ def _get(client, url, limit):
     try:
         response.raise_for_status()
         # Never follow a redirect to another source, even inside a cached client.
-        final_url = getattr(response, "url", url)
-        if final_url and final_url != url or getattr(response, "status_code", 200) != 200:
+        if (getattr(response, "url", None) != url or getattr(response, "status_code", None) != 200
+                or getattr(response, "history", ())):
             raise ValueError("COT_SOURCE_REDIRECT")
+        # A partial response can end exactly at a CSV row boundary. A
+        # syntactically valid prefix cannot prove the weekly market set.
+        headers = {k.lower(): v for k, v in getattr(response, "headers", {}).items()}
+        if "content-range" in headers:
+            raise ValueError("COT_PARTIAL_RESPONSE")
+        length = headers.get("content-length")
+        if (length is not None and not headers.get("transfer-encoding")
+                and headers.get("content-encoding", "identity").lower() == "identity"):
+            if not re.fullmatch(r"[0-9]+", length) or not 0 < int(length) <= limit:
+                raise ValueError("COT_RESPONSE_SIZE")
+            length = int(length)
+        else:
+            # iter_content yields decoded bytes, not the compressed wire size.
+            length = None
         body = bytearray()
         for chunk in response.iter_content(chunk_size=65_536):
             if not isinstance(chunk, bytes):
@@ -263,7 +307,7 @@ def _get(client, url, limit):
             if len(body) + len(chunk) > limit:
                 raise ValueError("COT_RESPONSE_SIZE")
             body.extend(chunk)
-        if not body:
+        if not body or (length is not None and len(body) != length):
             raise ValueError("COT_RESPONSE_SIZE")
         return bytes(body)
     finally:
@@ -278,6 +322,7 @@ def _weekly_positional_records(text, now):
     positions from values or supply missing positions as zero.
     """
     records, width = [], None
+    other_day = None
     try:
         for row in csv.reader(io.StringIO(text), strict=True):
             if width is None:
@@ -289,6 +334,19 @@ def _weekly_positional_records(text, now):
             # equity indices (13874+, 20974+, 12460+, CFTC notice 2023-05-05).
             # The plus is literal. Only the exact seven FX codes qualify below.
             market = " ".join(row[0].upper().split())
+            if code in _OTHER_WEEKLY_MARKETS:
+                name, earliest = _OTHER_WEEKLY_MARKETS[code]
+                if not matches_market_name(row[0], name):
+                    raise ValueError("COT_INVALID_CONTRACT_FX" if market in _WEEKLY_MARKETS.values()
+                                     else "COT_INVALID_CONTRACT_PREFIX")
+                as_of = _day(row[2].strip())
+                if (as_of < earliest or row[1].strip() != as_of.strftime("%y%m%d")
+                        or (other_day is not None and as_of != other_day)):
+                    raise ValueError("COT_DATE_CONFLICT")
+                other_day = as_of
+                continue
+            if market in _OTHER_WEEKLY_CODES:
+                raise ValueError("COT_MARKET_CONFLICT_UNEXPECTED_CODE")
             if not re.fullmatch(r"[0-9][0-9A-Z]{5}|[0-9]{5}\+", code):
                 if market in _WEEKLY_MARKETS.values():
                     raise ValueError("COT_INVALID_CONTRACT_FX")
@@ -301,7 +359,7 @@ def _weekly_positional_records(text, now):
                 if market in _WEEKLY_MARKETS.values():
                     raise ValueError("COT_MARKET_CONFLICT_UNEXPECTED_CODE")
                 continue
-            if market != _WEEKLY_MARKETS[code]:
+            if not matches_market_name(row[0], _WEEKLY_MARKETS[code]):
                 raise ValueError("COT_MARKET_CONFLICT")
             short_date = row[1].strip()
             as_of = _day(row[2].strip())
@@ -314,6 +372,8 @@ def _weekly_positional_records(text, now):
         raise ValueError("COT_INVALID_CSV") from None
     if not records:
         raise ValueError("COT_NO_LIVE_CODES")
+    if other_day is not None and any(r["as_of"] != other_day.isoformat() for r in records):
+        raise ValueError("COT_WEEKLY_MIXED_DATES")
     return _merge(records, now)
 
 
@@ -370,14 +430,17 @@ def _csv_records(body, now, *, weekly=False):
         if len(set(codes)) != 1:
             raise ValueError("COT_CONTRACT_CONFLICT")
         for col in ("Market and Exchange Names", "Market_and_Exchange_Names"):
-            if col in row and " ".join(row[col].upper().split()) != _WEEKLY_MARKETS[codes[0]]:
+            if col in row and not matches_market_name(row[col], _WEEKLY_MARKETS[codes[0]]):
                 raise ValueError("COT_MARKET_CONFLICT")
         days = [_day(row[col].strip()) for col in present["iso"]]
         for col in present["shortdate"]:
             value = row[col].strip()
-            if not re.fullmatch(r"\d{6}", value):
+            if not re.fullmatch(r"[0-9]{6}", value):
                 raise ValueError("COT_INVALID_DATE")
-            days.append(datetime.strptime(value, "%y%m%d").date())
+            try:
+                days.append(datetime.strptime(value, "%y%m%d").date())
+            except ValueError:
+                raise ValueError("COT_INVALID_DATE") from None
         if len(set(days)) != 1:
             raise ValueError("COT_DATE_CONFLICT")
         values = {}

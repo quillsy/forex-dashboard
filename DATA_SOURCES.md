@@ -255,6 +255,20 @@ supply yields or refresh the score. The shared reader rejects a generation
 that drops a known dispute without a newer confirmed day. The data collector
 makes no additional requests for this check.
 
+### US publication deadlines
+
+On 2 January 2027 the [employment schedule](https://www.bls.gov/schedule/news_release/empsit.htm)
+and the [consumer price schedule](https://www.bls.gov/schedule/news_release/cpi.htm)
+matched the [2027 BLS calendar](https://www.bls.gov/schedule/2027/home.htm)
+for all twelve scheduled releases of each series. Each row is keyed by
+reference month. The 2027 calendar starts with the December 2026 reports.
+Times are converted from New York local time, including the US daylight
+saving transitions. The next deadline expires the previous report. It
+does not establish that a new report was released. The alternative API
+still requires verified transport failures, the 24-hour wait, the exact
+month, a known successor, the existing daily limit and a matching observation.
+No dates are extrapolated past the verified rows.
+
 ### US producer prices
 
 The research panel follows the [BLS PPI schedule](https://www.bls.gov/schedule/news_release/ppi.htm)
@@ -353,3 +367,13 @@ Up to 156 distinct observations are retained per market. After the change
 each rank uses only post-transition observations from the same weekday,
 with at least five such observations. Weekly changes require exactly seven
 days between comparable positions. Positioning remains outside CORE.
+
+The all-market [weekly file](https://www.cftc.gov/dea/newcot/deafut.txt)
+also includes non-FX contracts with letter-prefixed identifiers. A check
+against the [CFTC Legacy Futures Only dataset](https://publicreporting.cftc.gov/api/views/6dca-aqww.json)
+on 2 January 2027 confirmed three such contracts for 21 December 2026
+and four for 28 December. The weekly reader excludes only those specific
+letter-prefixed codes when their market names, report dates and column
+counts agree. An unknown prefix or conflicting label blocks the file.
+The seven FX market codes are unchanged. Metadata from the comparison
+dataset never supplies positions or replaces a missing weekly report.
